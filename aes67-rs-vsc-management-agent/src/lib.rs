@@ -17,6 +17,7 @@
 
 pub mod config;
 pub mod error;
+pub mod multicast_addr_pool;
 mod netinf_watcher;
 mod rest;
 

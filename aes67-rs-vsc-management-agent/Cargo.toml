@@ -25,6 +25,12 @@ tracing = { workspace = true }
 worterbuch = { workspace = true }
 worterbuch-client = { workspace = true }
 
+[dev-dependencies]
+miette = { workspace = true, features = ["fancy"] }
+clap = { workspace = true }
+dotenvy = { workspace = true }
+tracing-subscriber = { workspace = true }
+
 [features]
 tokio-metrics = []
 default = []

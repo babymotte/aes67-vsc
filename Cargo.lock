@@ -147,6 +147,7 @@ dependencies = [
  "axum",
  "axum-server",
  "clap",
+ "dotenvy",
  "libc",
  "miette",
  "pnet",
@@ -160,6 +161,7 @@ dependencies = [
  "tokio",
  "tosub",
  "tracing",
+ "tracing-subscriber",
  "worterbuch",
  "worterbuch-client",
 ]
