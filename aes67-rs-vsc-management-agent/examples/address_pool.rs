@@ -69,6 +69,14 @@ async fn evaluate_command(
             let address_pair = api.get().await?;
             info!("Got address pair: {:?}", address_pair);
         }
+        Some(cmd) if cmd.starts_with("commit ") => {
+            if let Some((primary, secondary)) = parse_address_pair(cmd) {
+                let result = api.commit(AddressPair { primary, secondary }).await?;
+                info!("Commit result: {:?}", result);
+            } else {
+                info!("Invalid commit command. Usage: commit <primary> <secondary>");
+            }
+        }
         Some(cmd) if cmd.starts_with("release ") => {
             if let Some((primary, secondary)) = parse_address_pair(cmd) {
                 let result = api.release(AddressPair { primary, secondary }).await?;

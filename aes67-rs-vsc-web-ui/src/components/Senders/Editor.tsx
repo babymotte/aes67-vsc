@@ -39,12 +39,12 @@ export default function Editor(props: { sender: [string, string] }) {
   );
 
   const [destinationIP, setDestinationIP] = createWbSignal<string, string>(
-    `/config/tx/${transceiverID(props.sender)}/destinationIP`,
+    `/config/tx/${transceiverID(props.sender)}/destination/primary/ip`,
     "",
   );
 
   const [destinationPort, setDestinationPort] = createWbSignal<string, number>(
-    `/config/tx/${transceiverID(props.sender)}/destinationPort`,
+    `/config/tx/${transceiverID(props.sender)}/destination/primary/port`,
     "0",
     [(s) => parseInt(s, 10) || 0, (n) => n.toString()],
   );

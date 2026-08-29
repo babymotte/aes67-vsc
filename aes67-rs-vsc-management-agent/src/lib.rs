@@ -710,7 +710,15 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             // IP was already set while finding a  free multicast address
             self.wb
                 .set_async(
-                    topic!(self.app_id, "config", "tx", id, "destinationPort"),
+                    topic!(
+                        self.app_id,
+                        "config",
+                        "tx",
+                        id,
+                        "destination",
+                        "primary",
+                        "port"
+                    ),
                     target.port(),
                 )
                 .await?;
@@ -792,14 +800,30 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         };
         let target_ip = self
             .config_param::<String>(
-                topic!(self.app_id, "config", "tx", id, "destinationIP"),
+                topic!(
+                    self.app_id,
+                    "config",
+                    "tx",
+                    id,
+                    "destination",
+                    "primary",
+                    "ip"
+                ),
                 "sender destination IP not configured",
             )
             .await?
             .parse()?;
         let target_port = self
             .config_param(
-                topic!(self.app_id, "config", "tx", id, "destinationPort"),
+                topic!(
+                    self.app_id,
+                    "config",
+                    "tx",
+                    id,
+                    "destination",
+                    "primary",
+                    "port"
+                ),
                 "sender destination port not configured",
             )
             .await?;
@@ -1123,7 +1147,15 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         let assigned_ips: Vec<IpAddr> = self
             .wb
-            .pget::<String>(topic!(self.app_id, "config", "tx", "?", "destinationIP"))
+            .pget::<String>(topic!(
+                self.app_id,
+                "config",
+                "tx",
+                "?",
+                "destination",
+                "primary",
+                "ip"
+            ))
             .await?
             .into_iter()
             .filter_map(|kvp| kvp.value.parse().ok())
@@ -1183,7 +1215,15 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         self.wb
             .set(
-                topic!(self.app_id, "config", "tx", id, "destinationIP"),
+                topic!(
+                    self.app_id,
+                    "config",
+                    "tx",
+                    id,
+                    "destination",
+                    "primary",
+                    "ip"
+                ),
                 candidate.to_string(),
             )
             .await?;
