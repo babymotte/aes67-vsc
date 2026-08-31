@@ -4,8 +4,8 @@ use aes67_rs_vsc_management_agent::multicast_addr_pool::{
 use std::{ops::ControlFlow, thread};
 use tokio::sync::mpsc;
 use tosub::SubsystemHandle;
+use totils::while_select;
 use tracing::info;
-use worterbuch_client::while_select;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> miette::Result<()> {

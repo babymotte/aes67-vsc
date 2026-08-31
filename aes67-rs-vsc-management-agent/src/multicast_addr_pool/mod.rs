@@ -7,8 +7,8 @@ use core::fmt;
 use std::{collections::BTreeSet, net::Ipv4Addr, ops::ControlFlow};
 use tokio::sync::{mpsc, oneshot};
 use tosub::SubsystemHandle;
+use totils::while_select;
 use tracing::{debug, warn};
-use worterbuch_client::while_select;
 
 const STATIC_SUBNET_PREFIX: u8 = 239;
 

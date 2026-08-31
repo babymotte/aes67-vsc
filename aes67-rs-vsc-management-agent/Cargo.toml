@@ -21,6 +21,7 @@ serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tosub = { workspace = true }
+totils = { version = "1.0.0", features = ["while_select"] }
 tracing = { workspace = true }
 worterbuch = { workspace = true }
 worterbuch-client = { workspace = true }
