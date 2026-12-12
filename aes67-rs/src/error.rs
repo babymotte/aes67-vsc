@@ -27,7 +27,7 @@ use std::{
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::error;
-use worterbuch_client::ConnectionError;
+use worterbuch_client::error::ConnectionError;
 
 pub enum ErrorCode {
     WorterbuchError = 0x10,
@@ -256,7 +256,7 @@ pub enum Aes67Vsc2Error {
     #[error("Alsa error: {0}")]
     AlsaError(#[from] Box<AlsaError>),
     #[error("Worterbuch error: {0}")]
-    WorterbuchError(#[from] Box<worterbuch_client::ConnectionError>),
+    WorterbuchError(#[from] Box<worterbuch_client::error::ConnectionError>),
     #[error("Error in child app{0}: {1}")]
     ChildAppError(String, Box<dyn std::error::Error + Send + Sync>),
 }

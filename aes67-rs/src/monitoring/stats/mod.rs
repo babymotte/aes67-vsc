@@ -27,11 +27,11 @@ use crate::monitoring::{
 };
 use std::collections::{HashMap, hash_map::Entry};
 use tokio::{select, sync::mpsc};
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::info;
 
 pub async fn stats(
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     rx: mpsc::Receiver<(MonitoringEvent, String)>,
     tx: mpsc::Sender<Report>,
 ) -> Result<(), &'static str> {
@@ -40,7 +40,7 @@ pub async fn stats(
 }
 
 struct StatsActor {
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     rx: mpsc::Receiver<(MonitoringEvent, String)>,
     tx: mpsc::Sender<Report>,
     senders: HashMap<String, SenderStats>,
@@ -50,7 +50,7 @@ struct StatsActor {
 
 impl StatsActor {
     fn new(
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         rx: mpsc::Receiver<(MonitoringEvent, String)>,
         tx: mpsc::Sender<Report>,
     ) -> Self {
@@ -65,13 +65,13 @@ impl StatsActor {
     }
 
     async fn run(mut self) {
-        info!("Stats SubsystemHandle started.");
+        info!("Stats Subsystem started.");
         loop {
             select! {
                 recv = self.rx.recv() => match recv {
                     Some((evt, src)) => self.process_event(evt,src).await,
                     None => {
-                        info!("Monitoring event channel closed; shutting down SubsystemHandle");
+                        info!("Monitoring event channel closed; shutting down Subsystem");
                         self.subsys.request_global_shutdown();
                         break;
                     }
@@ -79,7 +79,7 @@ impl StatsActor {
                 _ = self.subsys.shutdown_requested() => break,
             }
         }
-        info!("Stats SubsystemHandle stopped.");
+        info!("Stats Subsystem stopped.");
     }
 
     async fn process_event(&mut self, evt: MonitoringEvent, src: String) {

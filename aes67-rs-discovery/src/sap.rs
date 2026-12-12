@@ -20,22 +20,22 @@ use crate::{
     error::{DiscoveryError, DiscoveryResult},
 };
 use aes67_rs_sdp::SdpWrapper;
-use sap_rs::{Event, Sap};
+use sap_rs::{Event, Sap, SapConfig};
 use std::time::SystemTime;
 use tokio::select;
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{debug, info};
 use worterbuch_client::{Worterbuch, topic};
 
 pub async fn start_discovery(
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     app_id: String,
     wb: Worterbuch,
-    iface_name: String,
+    iface_name: &str,
 ) -> DiscoveryResult<Sap> {
     info!("Starting SAP discovery …");
 
-    let (sap, mut events) = Sap::new(subsys, iface_name).await?;
+    let (sap, mut events) = Sap::new(&iface_name, SapConfig::default()).await?;
 
     let sapc = sap.clone();
     subsys.spawn("sap", |s| async move {
@@ -80,6 +80,27 @@ async fn process_event(msg: Event, instance_name: &str, wb: &Worterbuch) -> Disc
 
             let session = Session {
                 description: SdpWrapper(sa.sdp),
+                timestamp: SystemTime::now(),
+            };
+
+            wb.set_async(key, session).await?;
+        }
+        Event::SessionUpdated { current, .. } => {
+            let key = topic!(
+                instance_name,
+                "discovery",
+                "sap",
+                current.originating_source.to_string(),
+                current.msg_id_hash
+            );
+
+            debug!(
+                "SDP {} was updated by {}:\n{}",
+                current.msg_id_hash, current.originating_source, current.sdp
+            );
+
+            let session = Session {
+                description: SdpWrapper(current.sdp),
                 timestamp: SystemTime::now(),
             };
 

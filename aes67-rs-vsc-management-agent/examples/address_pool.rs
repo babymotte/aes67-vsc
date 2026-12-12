@@ -3,7 +3,7 @@ use aes67_rs_vsc_management_agent::multicast_addr_pool::{
 };
 use std::{ops::ControlFlow, thread};
 use tokio::sync::mpsc;
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use totils::while_select;
 use tracing::info;
 
@@ -21,7 +21,7 @@ async fn main() -> miette::Result<()> {
     Ok(())
 }
 
-async fn run(subsys: SubsystemHandle) -> miette::Result<()> {
+async fn run(subsys: Subsystem) -> miette::Result<()> {
     let api = MulticastAddressPool::create(&subsys, 192, 193);
 
     let mut stdin_rx = read_stdin();

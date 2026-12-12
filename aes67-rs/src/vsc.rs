@@ -33,7 +33,7 @@ use pnet::datalink::NetworkInterface;
 use std::collections::HashMap;
 use tokio::select;
 use tokio::sync::{mpsc, oneshot};
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::info;
 use worterbuch_client::{Worterbuch, topic};
 
@@ -69,7 +69,7 @@ pub struct VirtualSoundCardApi {
 impl VirtualSoundCardApi {
     pub async fn new(
         name: String,
-        subsys: &SubsystemHandle,
+        subsys: &Subsystem,
         worterbuch_client: Worterbuch,
         clock: Clock,
         audio_nic: NetworkInterface,
@@ -83,7 +83,7 @@ impl VirtualSoundCardApi {
 
     async fn try_new(
         name: String,
-        subsys: &SubsystemHandle,
+        subsys: &Subsystem,
         worterbuch_client: Worterbuch,
         clock: Clock,
         audio_nic: NetworkInterface,
@@ -96,7 +96,7 @@ impl VirtualSoundCardApi {
 
     async fn create_vsc(
         name: String,
-        subsys: &SubsystemHandle,
+        subsys: &Subsystem,
         worterbuch_client: Worterbuch,
         clock: Clock,
         audio_nic: NetworkInterface,
@@ -193,7 +193,7 @@ struct VirtualSoundCard {
     // tx_names: HashMap<u32, String>,
     // rx_names: HashMap<u32, String>,
     monitoring: Monitoring,
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     wb: Worterbuch,
 }
 
@@ -201,7 +201,7 @@ impl VirtualSoundCard {
     fn new(
         name: String,
         api_rx: mpsc::Receiver<VscApiMessage>,
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         worterbuch_client: Worterbuch,
         clock: Clock,
         audio_nic: NetworkInterface,

@@ -22,12 +22,12 @@ use std::{
     time::Duration,
 };
 use tokio::{select, sync::mpsc};
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{debug, info, warn};
 use worterbuch_client::{TypedPStateEvent, Worterbuch, topic};
 
 pub async fn start(
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     instance_name: String,
     worterbuch_client: Worterbuch,
 ) -> DiscoveryResult<()> {
@@ -37,6 +37,7 @@ pub async fn start(
         .psubscribe::<Session>(
             topic![instance_name, "discovery", "sap", "?", "?"],
             true,
+            false,
             false,
             Some(Duration::from_millis(100)),
         )
@@ -64,7 +65,7 @@ struct ProcessLoop {
 impl ProcessLoop {
     async fn start(
         mut self,
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         mut all_sessions: mpsc::UnboundedReceiver<TypedPStateEvent<Session>>,
     ) -> DiscoveryResult<()> {
         loop {

@@ -18,7 +18,7 @@
 use pnet::datalink::{self, NetworkInterface};
 use std::{mem, time::Duration};
 use tokio::{select, sync::mpsc, time::interval};
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use worterbuch_client::{Worterbuch, topic};
 
 use crate::error::ManagementAgentResult;
@@ -54,7 +54,7 @@ impl Handle {
 }
 
 pub async fn start(
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     app_id: String,
     scan_period: Duration,
     wb: Worterbuch,
@@ -71,7 +71,7 @@ pub async fn start(
 }
 
 async fn watch(
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     app_id: String,
     wb: Worterbuch,
     mut interval: tokio::time::Interval,

@@ -30,7 +30,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::SystemTime};
 use tokio::{select, sync::broadcast};
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{info, warn};
 use worterbuch_client::{Worterbuch, topic};
 
@@ -84,7 +84,7 @@ struct ReceiverData {
 }
 
 pub async fn observability(
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     client_name: String,
     rx: broadcast::Receiver<Report>,
     worterbuch_client: Worterbuch,
@@ -96,7 +96,7 @@ pub async fn observability(
 }
 
 struct ObservabilityActor {
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     client_name: String,
     rx: broadcast::Receiver<Report>,
     wb: Worterbuch,
@@ -107,7 +107,7 @@ struct ObservabilityActor {
 
 impl ObservabilityActor {
     fn new(
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         client_name: String,
         rx: broadcast::Receiver<Report>,
         wb: Worterbuch,
@@ -124,7 +124,7 @@ impl ObservabilityActor {
     }
 
     async fn run(mut self) {
-        info!("Observability SubsystemHandle started.");
+        info!("Observability Subsystem started.");
         loop {
             select! {
                 recv = self.rx.recv() => match recv {
@@ -133,7 +133,7 @@ impl ObservabilityActor {
                         warn!("Observability receiver lagged behind; skipping events");
                     },
                     Err(broadcast::error::RecvError::Closed) => {
-                        info!("Observability event channel closed; shutting down SubsystemHandle");
+                        info!("Observability event channel closed; shutting down Subsystem");
                         self.subsys.request_global_shutdown();
                         break;
                     },
@@ -141,7 +141,7 @@ impl ObservabilityActor {
                 _ = self.subsys.shutdown_requested() => break,
             }
         }
-        info!("Observability SubsystemHandle stopped.");
+        info!("Observability Subsystem stopped.");
     }
 
     async fn re_publish(&self) {

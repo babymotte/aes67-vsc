@@ -52,7 +52,7 @@ use tokio::{
     select,
     sync::{mpsc, oneshot},
 };
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{debug, info, instrument, warn};
 #[cfg(feature = "tokio-metrics")]
 use worterbuch_client::Worterbuch;
@@ -67,7 +67,7 @@ pub(crate) async fn start_receiver(
     config: ReceiverConfig,
     clock: Clock,
     monitoring: Monitoring,
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     #[cfg(feature = "tokio-metrics")] wb: Worterbuch,
 ) -> ReceiverInternalResult<ReceiverApi> {
     let receiver_id = id.clone();
@@ -76,7 +76,7 @@ pub(crate) async fn start_receiver(
     let socket = create_rx_socket(&config, iface)?;
 
     let subsystem_name = id.clone();
-    let subsystem = async move |s: SubsystemHandle| {
+    let subsystem = async move |s: Subsystem| {
         let receiver = Receiver {
             id,
             label,
@@ -128,7 +128,7 @@ pub(crate) async fn start_receiver(
 struct Receiver {
     id: String,
     label: String,
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     config: ReceiverConfig,
     clock: Clock,
     api_rx: mpsc::Receiver<ReceiverApiMessage>,

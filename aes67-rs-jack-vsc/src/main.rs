@@ -24,7 +24,7 @@ use aes67_rs_vsc_management_agent::{
     init_management_agent,
 };
 use std::{net::IpAddr, time::Duration};
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::info;
 
 #[tokio::main(flavor = "current_thread")]
@@ -58,7 +58,7 @@ async fn main() -> miette::Result<()> {
 }
 
 async fn run(
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     id: String,
     args: Args,
     config: AppConfig,

@@ -43,7 +43,7 @@ use tokio::{
         mpsc::{self, error::TrySendError},
     },
 };
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::warn;
 use worterbuch_client::Worterbuch;
 
@@ -363,7 +363,7 @@ impl Monitoring {
 
 pub fn start_monitoring_service(
     root_id: String,
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     worterbuch_client: Worterbuch,
 ) -> ChildAppResult<Monitoring> {
     let (mon_tx, mon_rx) = mpsc::channel::<(MonitoringEvent, String)>(1024);
@@ -383,7 +383,7 @@ fn monitoring(
     client_name: String,
     mon_rx: mpsc::Receiver<(MonitoringEvent, String)>,
     start: impl Future<Output = ()> + Send + 'static,
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     worterbuch_client: Worterbuch,
 ) -> ChildAppResult<()> {
     #[cfg(feature = "tokio-metrics")]
@@ -398,7 +398,7 @@ fn monitoring(
     let wb = worterbuch_client.clone();
     let observability = async |s| observability(s, client_name, observ_rx, wb).await;
 
-    subsys.spawn(name, async move |s| {
+    subsys.spawn(name, async move |s: Subsystem| {
         spawn(start);
         s.spawn("stats", stats);
         s.spawn("health", health);

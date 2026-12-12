@@ -22,13 +22,13 @@ use aes67_rs::{
 use miette::IntoDiagnostic;
 use std::{env, io, thread, time::Duration};
 use supports_color::Stream;
-use tosub::{SubsystemHandle, SubsystemResult};
+use tosub::Subsystem;
 use tracing_subscriber::{
     EnvFilter, Layer, filter::filter_fn, fmt, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
 #[tokio::main]
-async fn main() -> SubsystemResult {
+async fn main() -> miette::Result<()> {
     tracing_subscriber::registry()
         .with(
             fmt::Layer::new()
@@ -41,14 +41,16 @@ async fn main() -> SubsystemResult {
         )
         .init();
 
-    tosub::build_root("phc-clock-demo")
+    let _ = tosub::build_root("phc-clock-demo")
         .catch_signals()
         .with_timeout(Duration::from_secs(1))
         .start(run)
-        .await
+        .await?;
+
+    Ok(())
 }
 
-async fn run(subsys: SubsystemHandle) -> miette::Result<()> {
+async fn run(subsys: Subsystem) -> miette::Result<()> {
     let Some(nic) = env::args().skip(1).next() else {
         return Err(miette::miette!(
             "Please provide a network interface as argument"

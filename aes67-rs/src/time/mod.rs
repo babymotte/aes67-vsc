@@ -41,7 +41,7 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant, SystemTime},
 };
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{error, info, warn};
 #[cfg(feature = "statime")]
 use worterbuch_client::{Worterbuch, topic};
@@ -69,7 +69,7 @@ pub enum ClockMode<'a> {
     System,
     Phc {
         nic: ClockNic,
-        subsys: &'a SubsystemHandle,
+        subsys: &'a Subsystem,
     },
     #[cfg(feature = "statime")]
     Internal {
@@ -339,7 +339,7 @@ fn create_system_clock(sample_rate: FramesPerSecond) -> ClockCreationResult<Unix
 }
 
 fn create_phc_clock(
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     sample_rate: FramesPerSecond,
     nic: String,
 ) -> ClockCreationResult<PhcClock> {

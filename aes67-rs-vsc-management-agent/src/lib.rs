@@ -50,7 +50,7 @@ use aes67_rs_discovery::{DiscoveryApi, start_discovery};
 use axum::routing::{get, post};
 use axum_server::Handle;
 use miette::{Context, IntoDiagnostic, Result};
-use pnet::datalink::NetworkInterface;
+use pnet::{datalink::NetworkInterface, transport::TransportProtocol::Ipv4};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::{
@@ -63,11 +63,11 @@ use tokio::{
     select,
     sync::{mpsc, oneshot},
 };
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{error, info, warn};
 use worterbuch::{
     PersistenceMode,
-    server::{CloneableWbApi, axum::build_worterbuch_router},
+    server::{axum::build_worterbuch_router, common::CloneableWbApi},
 };
 use worterbuch_client::{Key, KeyValuePair, Worterbuch, topic};
 
@@ -107,7 +107,7 @@ pub struct ManagementAgentApi {
 
 impl ManagementAgentApi {
     pub fn new(
-        subsys: &SubsystemHandle,
+        subsys: &Subsystem,
         app_id: String,
         wb: Worterbuch,
         io_handler: impl IoHandler + 'static,
@@ -253,7 +253,7 @@ impl ManagementAgentApi {
 }
 
 struct VscApiActor<IOH: IoHandler> {
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     rx: mpsc::Receiver<VscApiMessage>,
     wb: Worterbuch,
     app_id: String,
@@ -264,7 +264,7 @@ struct VscApiActor<IOH: IoHandler> {
 
 impl<IOH: IoHandler> VscApiActor<IOH> {
     fn new(
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         app_id: String,
         rx: mpsc::Receiver<VscApiMessage>,
         wb: Worterbuch,
@@ -1236,7 +1236,7 @@ pub trait IoHandler: Clone + Send + Sync + 'static {
     fn sender_created(
         &self,
         app_id: String,
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         sender: SenderApi,
         config: SenderConfig,
         clock: Clock,
@@ -1250,7 +1250,7 @@ pub trait IoHandler: Clone + Send + Sync + 'static {
     fn receiver_created(
         &self,
         app_id: String,
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         receiver: ReceiverApi,
         config: ReceiverConfig,
         clock: Clock,
@@ -1269,7 +1269,7 @@ pub trait IoHandler: Clone + Send + Sync + 'static {
 }
 
 pub async fn init_management_agent(
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     app_id: String,
     bind_address: IpAddr,
     port: u16,
@@ -1285,7 +1285,7 @@ pub async fn init_management_agent(
     wb_config.tcp_endpoint = None;
     wb_config.unix_endpoint = None;
     wb_config.extended_monitoring = true;
-    let worterbuch = worterbuch::spawn_worterbuch(subsys, wb_config).await?;
+    let worterbuch = worterbuch::spawn_worterbuch(subsys, wb_config, None).await?;
 
     let wb = worterbuch_client::local_client_wrapper(worterbuch.clone());
 
@@ -1316,7 +1316,7 @@ pub struct Aes67VscRestApi {}
 
 impl Aes67VscRestApi {
     pub async fn create(
-        subsys: &SubsystemHandle,
+        subsys: &Subsystem,
         app_id: String,
         bind_address: IpAddr,
         port: u16,
@@ -1351,7 +1351,7 @@ impl Aes67VscRestApi {
         let name = "aes67-rs-vsc-management-agent".to_owned();
 
         info!("Starting VSC management agent REST API …");
-        subsys.spawn(name, async move |s: SubsystemHandle| {
+        subsys.spawn(name, async move |s: Subsystem| {
             run_rest_api(s, app_id, bind_address, port, worterbuch, wbc, api).await
         });
 
@@ -1360,7 +1360,7 @@ impl Aes67VscRestApi {
 }
 
 async fn run_rest_api(
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     app_id: String,
     bind_address: IpAddr,
     port: u16,
@@ -1380,7 +1380,7 @@ async fn run_rest_api(
         worterbuch,
         false,
         port,
-        "127.0.0.1".to_owned(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
         true,
     )
     .await?

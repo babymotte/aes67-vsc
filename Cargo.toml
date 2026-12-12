@@ -44,7 +44,7 @@ regex = "1"
 reqwest = "0.13"
 rtp-rs = "0.6"
 safer-ffi = "0.1"
-sap-rs = "0.9"
+sap-rs = "1"
 scopeguard = "1"
 sdp = "0.17"
 serde = { version = "1", features = ["derive"] }
@@ -61,15 +61,15 @@ timerfd = "1.6.0"
 timestamped-socket = "0.2"
 tokio = "1"
 tokio-metrics = "0.5"
-tosub = "1"
+tosub = "4"
 tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.32"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-worterbuch = { version = "1.6", default-features = false, features = [
+worterbuch = { version = "1.7.0-rc.21", default-features = false, features = [
     "sqlite",
 ] }
-worterbuch-client = "1.6"
+worterbuch-client = "1.7.0-rc.21"
 
 [patch.crates-io]
 aes67-rs = { path = "./aes67-rs" }

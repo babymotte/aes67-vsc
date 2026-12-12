@@ -6,7 +6,7 @@ use crate::multicast_addr_pool::error::{
 use core::fmt;
 use std::{collections::BTreeSet, net::Ipv4Addr, ops::ControlFlow};
 use tokio::sync::{mpsc, oneshot};
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use totils::while_select;
 use tracing::{debug, warn};
 
@@ -96,7 +96,7 @@ enum MulticastAddrPoolApiMsg {
 
 #[derive(Debug)]
 pub struct MulticastAddressPoolActor {
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     api_rx: mpsc::Receiver<MulticastAddrPoolApiMsg>,
     pool: MulticastAddressPool,
 }
@@ -111,7 +111,7 @@ pub struct MulticastAddressPool {
 
 impl MulticastAddressPoolActor {
     fn new(
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         api_rx: mpsc::Receiver<MulticastAddrPoolApiMsg>,
         primary_subnet_prefix: u8,
         secondary_subnet_prefix: u8,
@@ -126,7 +126,7 @@ impl MulticastAddressPoolActor {
 
 impl MulticastAddressPool {
     pub fn create(
-        subsys: &SubsystemHandle,
+        subsys: &Subsystem,
         primary_subnet_prefix: u8,
         secondary_subnet_prefix: u8,
     ) -> MulticastAddrPoolApi {

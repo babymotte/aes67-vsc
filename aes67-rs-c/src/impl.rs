@@ -94,7 +94,7 @@ fn init_vsc() -> VscApiResult<Arc<VirtualSoundCardApi>> {
 //     };
 //     // runtime.block_on(init_future)?;
 //     block_on(init_future)?;
-//     info!("AES67 VSC SubsystemHandle initialized successfully.");
+//     info!("AES67 VSC Subsystem initialized successfully.");
 //     Ok(config)
 // }
 

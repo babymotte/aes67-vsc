@@ -30,7 +30,7 @@ use tokio::{
     select,
     sync::{mpsc, oneshot},
 };
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::info;
 use worterbuch_client::{Worterbuch, topic};
 
@@ -138,7 +138,7 @@ impl DiscoveryApi {
 }
 
 struct ApiActor {
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     api_rx: mpsc::Receiver<DiscoveryApiMessage>,
     app_id: String,
     wb: Worterbuch,
@@ -146,14 +146,14 @@ struct ApiActor {
     pending_sessions: HashMap<SessionVersion, SessionInfo>,
 }
 
-pub fn start_discovery(subsys: &SubsystemHandle, app_id: String, wb: Worterbuch) -> DiscoveryApi {
+pub fn start_discovery(subsys: &Subsystem, app_id: String, wb: Worterbuch) -> DiscoveryApi {
     let (api_tx, api_rx) = mpsc::channel(1024);
     subsys.spawn("discovery", |s| discovery(s, app_id, wb, api_rx));
     DiscoveryApi { tx: api_tx }
 }
 
 async fn discovery(
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     app_id: String,
     wb: Worterbuch,
     api_rx: mpsc::Receiver<DiscoveryApiMessage>,
@@ -177,17 +177,17 @@ async fn discovery(
     Ok(())
 }
 
-fn start_state_transformers(subsys: &SubsystemHandle, app_idc: String, wbc: Worterbuch) {
+fn start_state_transformers(subsys: &Subsystem, app_idc: String, wbc: Worterbuch) {
     subsys.spawn("state-transformers", |s| async {
         state_transformers::start(s, app_idc, wbc).await
     });
 }
 
 async fn start_sap_discovery(
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     app_id: String,
     wb: Worterbuch,
-    iface_name: String,
+    iface_name: &str,
 ) -> DiscoveryResult<Sap> {
     sap::start_discovery(subsys, app_id, wb, iface_name).await
 }
@@ -216,7 +216,7 @@ impl ApiActor {
                 tx.send(self.revoke_session(session_id).await).ok();
             }
             DiscoveryApiMessage::StartSapDiscovery { iface_name, tx } => {
-                tx.send(self.start_sap_discovery(iface_name).await).ok();
+                tx.send(self.start_sap_discovery(&iface_name).await).ok();
             }
         }
         Ok(())
@@ -260,7 +260,7 @@ impl ApiActor {
         Ok(())
     }
 
-    async fn start_sap_discovery(&mut self, iface_name: String) -> Result<(), DiscoveryError> {
+    async fn start_sap_discovery(&mut self, iface_name: &str) -> Result<(), DiscoveryError> {
         if self.sap.is_some() {
             return Err(DiscoveryError::SapAlreadyRunning);
         }

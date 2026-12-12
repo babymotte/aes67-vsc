@@ -18,7 +18,7 @@
 use crate::formats::FramesPerSecond;
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, time::Duration};
-use worterbuch_client::{ConnectionResult, Worterbuch, topic};
+use worterbuch_client::{Worterbuch, error::ConnectionResult, topic};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

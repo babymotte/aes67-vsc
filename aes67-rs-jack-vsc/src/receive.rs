@@ -32,7 +32,7 @@ use jack::{
 use miette::IntoDiagnostic;
 use std::{thread, time::Instant};
 use tokio::sync::mpsc;
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 #[cfg(debug_assertions)]
 use tracing::{error, info};
 
@@ -43,19 +43,19 @@ struct State {
     config: ReceiverConfig,
     muted: bool,
     monitoring: Monitoring,
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
 }
 
 impl State {}
 
 pub async fn start_playout(
     app_id: String,
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     receiver: ReceiverApi,
     config: ReceiverConfig,
     clock: Clock,
     monitoring: Monitoring,
-) -> miette::Result<SubsystemHandle> {
+) -> miette::Result<Option<Subsystem>> {
     // TODO evaluate client status
     let (client, _status) =
         Client::new(&config.label, ClientOptions::default()).into_diagnostic()?;

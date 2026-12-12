@@ -20,7 +20,7 @@ use std::time::SystemTimeError;
 use miette::Diagnostic;
 use thiserror::Error;
 use tokio::sync::oneshot;
-use worterbuch_client::ConnectionError;
+use worterbuch_client::error::ConnectionError;
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum DiscoveryError {

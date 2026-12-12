@@ -30,18 +30,18 @@ use tokio::{
     select,
     sync::{mpsc, oneshot},
 };
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{error, info, warn};
 
 pub struct JackIoHandlerActor {
-    subsys: SubsystemHandle,
-    tx_clients: HashMap<SessionId, SubsystemHandle>,
-    rx_clients: HashMap<SessionId, SubsystemHandle>,
+    subsys: Subsystem,
+    tx_clients: HashMap<SessionId, Subsystem>,
+    rx_clients: HashMap<SessionId, Subsystem>,
     rx: mpsc::Receiver<JackIoHandlerMessage>,
 }
 
 impl JackIoHandlerActor {
-    pub(crate) fn new(subsys: SubsystemHandle, rx: mpsc::Receiver<JackIoHandlerMessage>) -> Self {
+    pub(crate) fn new(subsys: Subsystem, rx: mpsc::Receiver<JackIoHandlerMessage>) -> Self {
         Self {
             subsys,
             tx_clients: HashMap::new(),
@@ -117,15 +117,18 @@ impl JackIoHandlerActor {
     async fn sender_created(
         &mut self,
         app_id: String,
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         sender: SenderApi,
         config: SenderConfig,
         clock: Clock,
         monitoring: Monitoring,
     ) -> IoHandlerResult<()> {
         let id = config.id;
-        let recording = start_recording(app_id, subsys, sender, config, clock, monitoring).await?;
-        self.tx_clients.insert(id, recording);
+        if let Some(recording) =
+            start_recording(app_id, subsys, sender, config, clock, monitoring).await?
+        {
+            self.tx_clients.insert(id, recording);
+        }
         Ok(())
     }
 
@@ -142,22 +145,25 @@ impl JackIoHandlerActor {
         // Wait for the JACK client to be fully deactivated before returning.
         // This prevents the sender's resources from being destroyed while
         // the JACK callback is still running.
-        recording.join().await;
+        let _ = recording.join().await;
         Ok(())
     }
 
     async fn receiver_created(
         &mut self,
         app_id: String,
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         receiver: ReceiverApi,
         config: ReceiverConfig,
         clock: Clock,
         monitoring: Monitoring,
     ) -> IoHandlerResult<()> {
         let id = config.id;
-        let playout = start_playout(app_id, subsys, receiver, config, clock, monitoring).await?;
-        self.rx_clients.insert(id, playout);
+        if let Some(playout) =
+            start_playout(app_id, subsys, receiver, config, clock, monitoring).await?
+        {
+            self.rx_clients.insert(id, playout);
+        }
         Ok(())
     }
 
@@ -174,14 +180,14 @@ impl JackIoHandlerActor {
         // Wait for the JACK client to be fully deactivated before returning.
         // This prevents the receiver's resources from being destroyed while
         // the JACK callback is still running.
-        playout.join().await;
+        let _ = playout.join().await;
         Ok(())
     }
 }
 
 impl Drop for JackIoHandlerActor {
     fn drop(&mut self) {
-        warn!("JACK I/O handler dropped. Shutting down all JACK client SubsystemHandles …");
+        warn!("JACK I/O handler dropped. Shutting down all JACK client Subsystems …");
         for (_, playout) in self.rx_clients.drain() {
             playout.request_local_shutdown();
         }
@@ -194,7 +200,7 @@ impl Drop for JackIoHandlerActor {
 pub(crate) enum JackIoHandlerMessage {
     SenderCreated(
         String,
-        SubsystemHandle,
+        Subsystem,
         SenderApi,
         SenderConfig,
         Clock,
@@ -205,7 +211,7 @@ pub(crate) enum JackIoHandlerMessage {
     SenderDeleted(SessionId, oneshot::Sender<IoHandlerResult<()>>),
     ReceiverCreated(
         String,
-        SubsystemHandle,
+        Subsystem,
         ReceiverApi,
         ReceiverConfig,
         Clock,
@@ -222,7 +228,7 @@ pub struct JackIoHandler {
 }
 
 impl JackIoHandler {
-    pub fn new(subsys: &SubsystemHandle) -> Self {
+    pub fn new(subsys: &Subsystem) -> Self {
         let (tx, rx) = mpsc::channel(1);
 
         subsys.spawn("jack_io_handler", |s| async {
@@ -238,7 +244,7 @@ impl IoHandler for JackIoHandler {
     async fn sender_created(
         &self,
         app_id: String,
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         sender: SenderApi,
         config: SenderConfig,
         clock: Clock,
@@ -272,7 +278,7 @@ impl IoHandler for JackIoHandler {
     async fn receiver_created(
         &self,
         app_id: String,
-        subsys: SubsystemHandle,
+        subsys: Subsystem,
         receiver: ReceiverApi,
         config: ReceiverConfig,
         clock: Clock,

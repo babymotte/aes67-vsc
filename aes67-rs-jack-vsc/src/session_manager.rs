@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
 };
 use tokio::{fs, select, sync::mpsc};
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::{debug, error, info, instrument, warn};
 
 pub enum Notification {
@@ -122,12 +122,12 @@ impl NotificationHandler for SessionManagerNotificationHandler {
 }
 
 pub fn start_session_manager<N, P>(
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     client: AsyncClient<N, P>,
     notifications: mpsc::Receiver<Notification>,
     app_id: String,
     transceiver_id: String,
-) -> SubsystemHandle
+) -> Option<Subsystem>
 where
     N: 'static + Send + Sync + NotificationHandler,
     P: 'static + Send + ProcessHandler,
@@ -138,7 +138,7 @@ where
 }
 
 async fn run<N, P>(
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     client: AsyncClient<N, P>,
     mut notifications: mpsc::Receiver<Notification>,
     app_id: String,

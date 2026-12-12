@@ -20,16 +20,16 @@ pub mod error;
 
 use crate::config::Config;
 use std::path::{Path, PathBuf};
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 use tracing::info;
 
 pub async fn start_ptpt4l(
-    subsys: &SubsystemHandle,
+    subsys: &Subsystem,
     executable_path: Option<impl Into<PathBuf>>,
     config: Config,
     interface: String,
     config_dir: impl Into<PathBuf>,
-) -> error::Result<SubsystemHandle> {
+) -> error::Result<Option<Subsystem>> {
     let executable_path = executable_path.map(Into::into);
     let config_dir = config_dir.into();
 
@@ -41,7 +41,7 @@ pub async fn start_ptpt4l(
 }
 
 async fn run_ptp4l(
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     executable_path: Option<PathBuf>,
     config: Config,
     interface: String,

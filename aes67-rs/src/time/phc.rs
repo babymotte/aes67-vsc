@@ -32,7 +32,7 @@ use std::{
 };
 use std::{sync::atomic::AtomicI64, time::Instant};
 use tokio::{select, time::MissedTickBehavior};
-use tosub::{SubsystemError, SubsystemHandle};
+use tosub::Subsystem;
 use tracing::{error, info, warn};
 
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ static CLOCK_ID: OnceLock<ClockCreationResult<CLockId>> = OnceLock::new();
 
 impl PhcClock {
     pub fn open(
-        subsys: &SubsystemHandle,
+        subsys: &Subsystem,
         path: impl AsRef<Path>,
         sample_rate: FramesPerSecond,
     ) -> ClockCreationResult<Self> {
@@ -84,10 +84,7 @@ impl PhcClock {
     }
 }
 
-fn init_phc_clock(
-    subsys: &SubsystemHandle,
-    path: impl AsRef<Path>,
-) -> ClockCreationResult<CLockId> {
+fn init_phc_clock(subsys: &Subsystem, path: impl AsRef<Path>) -> ClockCreationResult<CLockId> {
     let file = std::fs::OpenOptions::new()
         .write(true)
         .read(true)
@@ -122,8 +119,6 @@ fn init_phc_clock(
                     _ = interval.tick() => continue,
                 }
             }
-
-            Ok::<(), SubsystemError>(())
         },
     );
 

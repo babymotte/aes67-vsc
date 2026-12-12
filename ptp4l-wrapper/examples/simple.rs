@@ -15,7 +15,6 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use miette::IntoDiagnostic;
 use ptp4l_wrapper::config::{DelayMechanism, NetworkTransport, TimeStamping};
 use std::{env, time::Duration};
 use tracing::{error, info};
@@ -33,7 +32,6 @@ async fn main() -> miette::Result<()> {
         .with_timeout(Duration::from_secs(1))
         .start(move |subsys| run(subsys, iface_name))
         .await
-        .into_diagnostic()
     {
         error!("{e:?}");
         return Err(e);
@@ -42,10 +40,7 @@ async fn main() -> miette::Result<()> {
     Ok(())
 }
 
-async fn run(
-    subsys: tosub::SubsystemHandle,
-    iface_name: String,
-) -> ptp4l_wrapper::error::Result<()> {
+async fn run(subsys: tosub::Subsystem, iface_name: String) -> ptp4l_wrapper::error::Result<()> {
     let app_id = subsys.name().to_owned();
 
     let config_dir = dirs::config_dir()
@@ -80,7 +75,7 @@ async fn run(
         },
     };
 
-    ptp4l_wrapper::start_ptpt4l(
+    if let Some(subsys) = ptp4l_wrapper::start_ptpt4l(
         &subsys,
         Some("/usr/bin/ptp4l"),
         config,
@@ -88,8 +83,9 @@ async fn run(
         config_dir,
     )
     .await?
-    .shutdown_requested()
-    .await;
+    {
+        subsys.shutdown_requested().await;
+    }
 
     info!("ptp4l stopped.");
 

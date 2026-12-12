@@ -29,7 +29,7 @@ use jack::{
 };
 use miette::IntoDiagnostic;
 use tokio::sync::mpsc;
-use tosub::SubsystemHandle;
+use tosub::Subsystem;
 #[cfg(debug_assertions)]
 use tracing::{error, info};
 
@@ -37,7 +37,7 @@ struct State {
     sender: SenderApi,
     ports: Vec<Port<AudioIn>>,
     clock: JackClock,
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     config: SenderConfig,
 }
 
@@ -51,12 +51,12 @@ impl Drop for State {
 
 pub async fn start_recording(
     app_id: String,
-    subsys: SubsystemHandle,
+    subsys: Subsystem,
     sender: SenderApi,
     config: SenderConfig,
     clock: Clock,
     _monitoring: Monitoring,
-) -> miette::Result<SubsystemHandle> {
+) -> miette::Result<Option<Subsystem>> {
     // TODO evaluate client status
     let (client, _status) =
         Client::new(&config.label, ClientOptions::default()).into_diagnostic()?;

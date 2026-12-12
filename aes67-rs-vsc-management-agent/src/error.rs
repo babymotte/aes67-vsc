@@ -24,7 +24,7 @@ use miette::{Diagnostic, Report};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use worterbuch::error::WorterbuchAppError;
-use worterbuch_client::ConnectionError;
+use worterbuch_client::error::ConnectionError;
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum ManagementAgentError {
