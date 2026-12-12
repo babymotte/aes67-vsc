@@ -44,7 +44,7 @@ async fn main() -> miette::Result<()> {
 
     let app_idc = app_id.clone();
 
-    tosub::build_root(app_id.clone())
+    let _ = tosub::build_root(app_id.clone())
         .catch_signals()
         .with_timeout(Duration::from_secs(5))
         .start(|subsys| async move { run(subsys, app_idc, args, config).await })

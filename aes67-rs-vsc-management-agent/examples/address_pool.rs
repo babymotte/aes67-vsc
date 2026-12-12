@@ -14,7 +14,7 @@ async fn main() -> miette::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    tosub::build_default_root("multicast-address-pool")
+    let _ = tosub::build_default_root("multicast-address-pool")
         .start(run)
         .await?;
 

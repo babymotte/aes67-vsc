@@ -21,15 +21,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "aes67-rs"
 version = "0.1.0"
 dependencies = [
- "aes67-rs-sdp",
  "axum",
- "chrono",
  "clap",
  "clock-steering",
- "crossbeam",
- "dashmap",
- "futures-lite",
- "gethostname",
  "hex",
  "lazy_static",
  "libc",
@@ -103,10 +97,8 @@ dependencies = [
  "aes67-rs-discovery",
  "aes67-rs-vsc-management-agent",
  "console-subscriber",
- "directories",
  "dirs",
  "dotenvy",
- "futures-lite",
  "jack",
  "lazy_static",
  "miette",
@@ -145,7 +137,7 @@ dependencies = [
  "aes67-rs",
  "aes67-rs-discovery",
  "axum",
- "axum-server",
+ "axum-server 0.9.2",
  "clap",
  "dotenvy",
  "libc",
@@ -426,6 +418,23 @@ dependencies = [
  "http-body",
  "hyper",
  "hyper-util",
+ "tokio",
+ "tower-service",
+]
+
+[[package]]
+name = "axum-server"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3766086d344b8f8d2a9cf6fb211b581de5b160e052d7bc75a92e58cc41909054"
+dependencies = [
+ "bytes",
+ "either",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
+ "socket2",
  "tokio",
  "tower-service",
 ]
@@ -777,51 +786,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1137cd7e7fc0fb5d3c5a8678be38ec56e819125d8d7907411fe24ccb943faca8"
-dependencies = [
- "crossbeam-channel",
- "crossbeam-deque",
- "crossbeam-epoch",
- "crossbeam-queue",
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-channel"
 version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82b8f8f868b36967f9606790d1903570de9ceaf870a7bf9fbbd3016d636a2cb2"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-deque"
-version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dd111b7b7f7d55b72c0a6ae361660ee5853c9af73f70c3c2ef6858b950e2e51"
-dependencies = [
- "crossbeam-epoch",
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-epoch"
-version = "0.9.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-queue"
-version = "0.3.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f58bbc28f91df819d0aa2a2c00cd19754769c2fad90579b3592b1c9ba7a3115"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -960,19 +928,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "directories"
-version = "6.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16f5094c54661b38d03bd7e50df373292118db60b585c08a411c6d840017fe7d"
-dependencies = [
- "dirs-sys",
-]
-
-[[package]]
 name = "dirs"
-version = "6.0.0"
+version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e"
+checksum = "8d57d423b3c82e89b9a24ca3091fee61f456a26edbd28d26c65906f4bc1dcd8f"
 dependencies = [
  "dirs-sys",
 ]
@@ -1352,16 +1311,6 @@ dependencies = [
  "typenum",
  "version_check",
  "zeroize",
-]
-
-[[package]]
-name = "gethostname"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
-dependencies = [
- "rustix 1.1.4",
- "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2817,7 +2766,6 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "miette",
- "serde_yaml",
  "thiserror 2.0.18",
  "tokio",
  "tosub",
@@ -3214,7 +3162,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4934,15 +4882,6 @@ dependencies = [
 
 [[package]]
 name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
-dependencies = [
- "windows-targets 0.52.6",
-]
-
-[[package]]
-name = "windows-sys"
 version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2f500e4d28234f72040990ec9d39e3a6b950f9f22d3dba18416c35882612bcb"
@@ -5231,13 +5170,13 @@ dependencies = [
 
 [[package]]
 name = "worterbuch"
-version = "1.6.0-alpha.4"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2fc81b0db9cc8823723a21fd3aa92dc5f38df1f6154b9a414008764d2b7056c"
+checksum = "3e6336e556c7b726d22de5de1353b19e336fc115d151b4af40058540571c1e4c"
 dependencies = [
  "axum",
  "axum-extra",
- "axum-server",
+ "axum-server 0.8.0",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -5276,9 +5215,9 @@ dependencies = [
 
 [[package]]
 name = "worterbuch-client"
-version = "1.6.0-alpha.4"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bb23e0c41ae808a388a4ce711bd7ab814862e3c577aa2b4f23812a8fd80a2a1"
+checksum = "461e4f2fc38d9bbb6935219584642f964c29f54b345233ffcdd442ecfaf6c80f"
 dependencies = [
  "async-stream",
  "futures-util",
@@ -5294,9 +5233,9 @@ dependencies = [
 
 [[package]]
 name = "worterbuch-common"
-version = "1.6.0-alpha.4"
+version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e216d198bd8dda48b2344dc8bcd9b26f3aac681d3add6b710ce9743e8c4c9766"
+checksum = "7d3672e05efab72f499c21af8d26dbee184fef22ce7c828dfcfd030a6b41dc15"
 dependencies = [
  "axum",
  "hashbrown 0.17.1",

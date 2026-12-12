@@ -6,15 +6,9 @@ description = "AES67 compatiple RTP stream senders and receivers"
 license = "AGPL-3.0-or-later"
 
 [dependencies]
-aes67-rs-sdp = { workspace = true }
 axum = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true }
 clock-steering = { workspace = true }
-crossbeam = { workspace = true }
-dashmap = { workspace = true }
-futures-lite = { workspace = true }
-gethostname = { workspace = true }
 hex = { workspace = true }
 lazy_static = { workspace = true }
 libc = { workspace = true }
@@ -39,7 +33,6 @@ statime = { workspace = true, optional = true }
 statime-linux = { workspace = true, optional = true }
 thiserror = { workspace = true }
 thread-priority = { workspace = true }
-timerfd = { workspace = true }
 timestamped-socket = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "fs"] }
 tokio-metrics = { workspace = true, optional = true }
@@ -51,6 +44,7 @@ worterbuch-client = { workspace = true, optional = true }
 [dev-dependencies]
 supports-color = { workspace = true }
 tracing-subscriber = { workspace = true }
+timerfd = { workspace = true }
 
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]

@@ -9,10 +9,8 @@ aes67-rs = { workspace = true }
 aes67-rs-discovery = { workspace = true }
 aes67-rs-vsc-management-agent = { workspace = true }
 console-subscriber = { workspace = true, optional = true }
-directories = { workspace = true }
 dirs = { workspace = true }
 dotenvy = { workspace = true }
-futures-lite = { workspace = true }
 jack = { workspace = true }
 lazy_static = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
