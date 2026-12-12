@@ -183,6 +183,8 @@ pub fn prevent_deep_c_state() -> miette::Result<std::fs::File> {
     Ok(f)
 }
 
+/// Sleep for `duration`, counted from `now`, the `CLOCK_MONOTONIC` time at which the duration was
+/// calculated (see [`crate::time::Time::system_time`]).
 pub fn sleep_precise(duration: Duration, now: SystemTimestamp) {
     let target_ns =
         now.seconds as i64 * 1_000_000_000 + now.nanos as i64 + duration.as_nanos() as i64;
@@ -194,7 +196,7 @@ pub fn sleep_precise(duration: Duration, now: SystemTimestamp) {
 
     unsafe {
         libc::clock_nanosleep(
-            libc::CLOCK_TAI,
+            libc::CLOCK_MONOTONIC,
             libc::TIMER_ABSTIME,
             &target,
             std::ptr::null_mut(),

@@ -19,9 +19,8 @@ mod statime_linux;
 use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockResult},
     formats::FramesPerSecond,
-    time::{MediaClock, Time, Timestamp, get_time, to_media_time},
+    time::{MediaClock, Time, Timestamp, monotonic_time, to_media_time},
 };
-use libc::CLOCK_TAI;
 use pnet::datalink::NetworkInterface;
 use statime::Clock;
 pub use statime_linux::*;
@@ -55,17 +54,13 @@ impl StatimePtpMediaClock {
 
 impl MediaClock for StatimePtpMediaClock {
     fn current_time(&mut self) -> ClockResult<Time> {
-        let tp = get_time(CLOCK_TAI)?;
+        let system_time = monotonic_time()?;
         let ptp_time = self.statime_ptp_clock.now();
         let ptp_time = Timestamp {
             seconds: ptp_time.secs(),
             nanos: ptp_time.subsec_nanos(),
         };
         let media_time = to_media_time(ptp_time, self.sample_rate);
-        let system_time = Timestamp {
-            seconds: tp.tv_sec as u64,
-            nanos: tp.tv_nsec as u32,
-        };
         Ok(Time {
             media_time,
             ptp_time,

@@ -28,7 +28,7 @@ mod statime;
 use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockError, ClockResult},
     formats::{Frames, FramesPerSecond},
-    nic::{find_clock_nic_with_name, phc_device_for_interface_ethtool},
+    nic::{find_clock_nic_with_name, phc_device_for_interface},
     time::{phc::PhcClock, statime::StatimePtpMediaClock},
 };
 use clock_steering::{Clock as CSClock, unix::UnixClock};
@@ -110,6 +110,8 @@ impl From<clock_steering::Timestamp> for Timestamp {
 pub struct Time {
     pub media_time: Frames,
     pub ptp_time: Timestamp,
+    /// `CLOCK_MONOTONIC` at the time the clock was read. This is unaffected by steps of the system clock
+    /// and can be used to sleep until a given media time, see [`crate::utils::sleep_precise`].
     pub system_time: Timestamp,
 }
 
@@ -210,7 +212,7 @@ impl MediaClock for UnixMediaClock {
             Ok(it) => it.into(),
             Err(e) => return Err(ClockError::other(e)),
         };
-        let system_time = ptp_time;
+        let system_time = monotonic_time()?;
         let media_time = to_media_time(ptp_time, self.sample_rate);
         Ok(Time {
             media_time,
@@ -218,6 +220,15 @@ impl MediaClock for UnixMediaClock {
             system_time,
         })
     }
+}
+
+/// The current `CLOCK_MONOTONIC` time.
+pub fn monotonic_time() -> ClockResult<Timestamp> {
+    let tp = get_time(libc::CLOCK_MONOTONIC)?;
+    Ok(Timestamp {
+        seconds: tp.tv_sec as u64,
+        nanos: tp.tv_nsec as u32,
+    })
 }
 
 pub fn timestamp_to_duration(ts: Timestamp) -> Duration {
@@ -345,7 +356,7 @@ fn create_phc_clock(
 ) -> ClockCreationResult<PhcClock> {
     info!("Creating new PHC clock on NIC {nic} …");
     let iface = find_clock_nic_with_name(&nic)?;
-    let Some(path) = phc_device_for_interface_ethtool(&iface)? else {
+    let Some(path) = phc_device_for_interface(&iface)? else {
         return Err(ClockCreationError::PtpNotSupported(iface.name.clone()));
     };
     let clock = PhcClock::open(subsys, path, sample_rate)?;
