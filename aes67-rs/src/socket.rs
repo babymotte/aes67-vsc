@@ -147,7 +147,9 @@ pub fn create_ipv4_rx_socket(
         socket.join_multicast_v4_n(&ip_addr, &InterfaceIndexOrAddress::Index(iface.index))?;
         socket.bind(&SockAddr::from(SocketAddr::new(IpAddr::V4(ip_addr), port)))?;
     } else {
+        // fails if the address does not belong to this machine
         socket.bind_device_by_index_v4(NonZeroU32::new(iface.index))?;
+        socket.bind(&SockAddr::from(SocketAddr::new(IpAddr::V4(ip_addr), port)))?;
     }
     Ok(socket)
 }
@@ -176,10 +178,44 @@ pub fn create_ipv6_rx_socket(
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
 
     if ip_addr.is_multicast() {
-        socket.join_multicast_v6(&ip_addr, 0)?;
+        socket.join_multicast_v6(&ip_addr, iface.index)?;
         socket.bind(&SockAddr::from(SocketAddr::new(IpAddr::V6(ip_addr), port)))?;
     } else {
+        // fails if the address does not belong to this machine
         socket.bind_device_by_index_v6(NonZeroU32::new(iface.index))?;
+        socket.bind(&SockAddr::from(SocketAddr::new(IpAddr::V6(ip_addr), port)))?;
     }
     Ok(socket)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use pnet::datalink;
+
+    fn loopback() -> NetworkInterface {
+        datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback interface")
+    }
+
+    #[test]
+    fn unicast_ipv4_rx_socket_receives_data() {
+        let socket: UdpSocket = create_ipv4_rx_socket(Ipv4Addr::LOCALHOST, loopback(), 0)
+            .expect("socket created")
+            .into();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout set");
+        let addr = socket.local_addr().expect("socket is bound");
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender bound");
+        sender.send_to(b"rtp", addr).expect("packet sent");
+
+        let mut buf = [0u8; 16];
+        let (len, _) = socket.recv_from(&mut buf).expect("packet received");
+        assert_eq!(&buf[..len], b"rtp");
+    }
 }
