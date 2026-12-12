@@ -23,10 +23,7 @@ pub mod api;
 pub mod config;
 
 use crate::{
-    buffer::{
-        AudioBufferPointer,
-        receiver::{ReceiverBufferProducer, receiver_buffer_channel},
-    },
+    buffer::receiver::{ReceiverBufferProducer, receiver_buffer_channel},
     error::ReceiverInternalResult,
     monitoring::{Monitoring, ReceiverState, RxStats},
     receiver::{
@@ -147,7 +144,7 @@ impl Receiver {
 
         info!("Receiver '{}' started.", self.id);
 
-        self.report_receiver_created(AudioBufferPointer::from_slice(&receive_buffer));
+        self.report_receiver_created(self.tx.buffer_pointer());
 
         while !exit.load(Ordering::SeqCst) {
             // receive data from socket

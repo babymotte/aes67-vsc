@@ -19,10 +19,7 @@ pub mod api;
 pub mod config;
 
 use crate::{
-    buffer::{
-        AudioBufferPointer,
-        sender::{OutgoingPacketPointer, SenderBufferConsumer, sender_buffer_channel},
-    },
+    buffer::sender::{OutgoingPacketPointer, SenderBufferConsumer, sender_buffer_channel},
     error::{SenderInternalError, SenderInternalResult, WrappedRtpPacketBuildError},
     formats::{Frames, frames_to_duration},
     monitoring::Monitoring,
@@ -142,7 +139,7 @@ impl Sender {
     fn run(mut self, exit: Arc<AtomicBool>) -> SenderInternalResult<()> {
         info!("Sender '{}' started.", self.id);
 
-        self.report_sender_created(AudioBufferPointer::from_slice(&self.rx.buffer));
+        self.report_sender_created(self.rx.buffer_pointer());
 
         while !exit.load(Ordering::SeqCst) {
             // read packet data
@@ -209,7 +206,7 @@ impl Sender {
         self.sequence_number = seq.next();
         let timestamp = (ingress_time % U32_WRAP) as u32;
 
-        let payload = &self.rx.buffer[payload_range];
+        let payload = self.rx.payload(payload_range);
 
         let len = RtpPacketBuilder::new()
             .payload_type(payload_type)

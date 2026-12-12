@@ -313,6 +313,17 @@ pub struct Monitoring {
 }
 
 impl Monitoring {
+    /// A monitoring handle whose events go nowhere, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        let (parent_tx, _) = mpsc::channel(1);
+        let (tx, _) = mpsc::channel(1);
+        Monitoring {
+            parent: MonitoringParent(parent_tx),
+            tx,
+        }
+    }
+
     pub fn child(&self, id: String) -> Monitoring {
         self.parent.child(id)
     }

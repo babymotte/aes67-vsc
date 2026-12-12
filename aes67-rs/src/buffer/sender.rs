@@ -16,12 +16,12 @@
  */
 
 use crate::{
-    buffer::AudioBufferPointer,
+    buffer::{AudioBufferPointer, SharedBuffer},
     error::{SenderInternalError, SenderInternalResult},
     formats::{Frames, MilliSeconds, SampleWriter},
     sender::config::SenderConfig,
 };
-use std::{fmt::Debug, ops::Range};
+use std::{fmt::Debug, ops::Range, sync::Arc};
 use tokio::sync::mpsc;
 
 pub fn sender_buffer_channel(
@@ -34,8 +34,7 @@ pub fn sender_buffer_channel(
     let buffer_len = config
         .audio_format
         .bytes_per_buffer((max_producer_buffer_duration + max_ptime) * phases as MilliSeconds);
-    let buffer = vec![0u8; buffer_len].into_boxed_slice();
-    let buffer_pointer = AudioBufferPointer::from_slice(&buffer);
+    let buffer = SharedBuffer::new(buffer_len);
     let target_bytes_per_sample = config
         .audio_format
         .frame_format
@@ -43,7 +42,7 @@ pub fn sender_buffer_channel(
         .bytes_per_sample();
     (
         SenderBufferProducer {
-            buffer_pointer,
+            buffer: buffer.clone(),
             config: config.clone(),
             tx,
             unsent_frames: 0,
@@ -57,7 +56,7 @@ pub fn sender_buffer_channel(
 
 #[derive(Debug, Clone)]
 pub struct SenderBufferProducer {
-    buffer_pointer: AudioBufferPointer,
+    buffer: Arc<SharedBuffer<u8>>,
     config: SenderConfig,
     tx: mpsc::Sender<OutgoingPacketPointer>,
     unsent_frames: usize,
@@ -72,17 +71,17 @@ pub struct OutgoingPacketPointer {
 }
 
 pub struct SenderBufferConsumer {
-    pub buffer: Box<[u8]>,
+    buffer: Arc<SharedBuffer<u8>>,
     rx: mpsc::Receiver<OutgoingPacketPointer>,
 }
 
 impl SenderBufferProducer {
     pub fn write_channel(&mut self, channel: usize, offset_frames: usize, channel_buffer: &[f32]) {
-        let phase_len = self.buffer_pointer.len() / self.phases;
+        let phase_len = self.buffer.len() / self.phases;
         let phase_offset = self.phase * phase_len;
 
         debug_assert_eq!(
-            self.buffer_pointer.len(),
+            self.buffer.len(),
             self.phases * phase_len,
             "Buffer length is not divisible by number of phases"
         );
@@ -93,8 +92,10 @@ impl SenderBufferProducer {
         let bytes_per_frame = bytes_per_sample * channels;
         let channel_offset = channel * bytes_per_sample;
 
+        // SAFETY: the consumer may read concurrently; unsynchronized access is an intentional trade-off,
+        // see SharedBuffer. The Arc keeps the buffer alive even if the sender thread has exited.
         unsafe {
-            let audio_buffer = self.buffer_pointer.buffer_mut::<u8>();
+            let audio_buffer = self.buffer.slice_mut();
 
             for (frame_index, source_sample) in channel_buffer.iter().enumerate() {
                 let frame_offset = (frame_index + unsent_frames + offset_frames) * bytes_per_frame;
@@ -117,11 +118,11 @@ impl SenderBufferProducer {
         ingress_time: Frames,
         written_frames: usize,
     ) -> SenderInternalResult<()> {
-        let phase_len = self.buffer_pointer.len() / self.phases;
+        let phase_len = self.buffer.len() / self.phases;
         let phase_offset = self.phase * phase_len;
 
         debug_assert_eq!(
-            self.buffer_pointer.len(),
+            self.buffer.len(),
             self.phases * phase_len,
             "Buffer length is not divisible by number of phases"
         );
@@ -158,10 +159,11 @@ impl SenderBufferProducer {
             let end_index = start_index + spillover_bytes;
             let src_range = start_index..end_index;
 
-            let next_phase_offset = next_phase * self.buffer_pointer.len() / self.phases;
+            let next_phase_offset = next_phase * self.buffer.len() / self.phases;
 
+            // SAFETY: see write_channel
             unsafe {
-                let audio_buffer = self.buffer_pointer.buffer_mut::<u8>();
+                let audio_buffer = self.buffer.slice_mut();
                 audio_buffer.copy_within(src_range, next_phase_offset);
             }
         }
@@ -174,6 +176,18 @@ impl SenderBufferProducer {
 }
 
 impl SenderBufferConsumer {
+    /// Pointer to the shared audio buffer, for monitoring purposes.
+    pub fn buffer_pointer(&self) -> AudioBufferPointer {
+        self.buffer.pointer()
+    }
+
+    /// The payload bytes of an outgoing packet.
+    pub fn payload(&self, range: Range<usize>) -> &[u8] {
+        // SAFETY: the producer may write concurrently; unsynchronized access is an intentional trade-off,
+        // see SharedBuffer. The Arc keeps the buffer alive even if the producer has been dropped.
+        unsafe { &self.buffer.slice()[range] }
+    }
+
     pub fn recv(&mut self) -> SenderInternalResult<OutgoingPacketPointer> {
         let received = self.rx.blocking_recv();
 
@@ -182,5 +196,68 @@ impl SenderBufferConsumer {
         };
 
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::formats::{AudioFormat, FrameFormat, SampleFormat};
+
+    fn config() -> SenderConfig {
+        SenderConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 2,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            target: ([239, 69, 67, 1], 5004).into(),
+            packet_time: "1".parse().expect("valid packet time"),
+            payload_type: 98,
+            channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
+        }
+    }
+
+    #[test]
+    fn written_frames_are_sent_as_packets() {
+        let (mut tx, mut rx) = sender_buffer_channel(config(), 5);
+
+        tx.write_channel(0, 0, &[0.5; 48]);
+        tx.write_channel(1, 0, &[-0.5; 48]);
+        tx.send_packets(1000, 48).expect("packet queued");
+
+        let packet = rx.recv().expect("packet received");
+        assert_eq!(packet.ingress_time, 1000);
+        let payload = rx.payload(packet.payload_range);
+        assert_eq!(payload.len(), 48 * 2 * 3);
+        assert_eq!(&payload[..3], &[0x40, 0x00, 0x00]);
+        assert_eq!(&payload[3..6], &[0xC0, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn producer_outlives_consumer() {
+        let (mut tx, rx) = sender_buffer_channel(config(), 5);
+        // simulates the sender thread exiting while the JACK callback keeps writing
+        drop(rx);
+        tx.write_channel(0, 0, &[0.5; 48]);
+        tx.write_channel(1, 0, &[0.5; 48]);
+        assert!(tx.send_packets(1000, 48).is_err());
+    }
+
+    #[test]
+    fn consumer_outlives_producer() {
+        let (mut tx, mut rx) = sender_buffer_channel(config(), 5);
+        tx.write_channel(0, 0, &[0.25; 48]);
+        tx.write_channel(1, 0, &[0.25; 48]);
+        tx.send_packets(1000, 48).expect("packet queued");
+        drop(tx);
+
+        let packet = rx.recv().expect("queued packet is still delivered");
+        assert_eq!(&rx.payload(packet.payload_range)[..3], &[0x20, 0x00, 0x00]);
+        assert!(rx.recv().is_err());
     }
 }

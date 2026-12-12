@@ -21,12 +21,83 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt::Debug,
+    cell::UnsafeCell,
+    fmt::{self, Debug},
     slice::{from_raw_parts, from_raw_parts_mut},
+    sync::Arc,
 };
 
 pub mod receiver;
 pub mod sender;
+
+/// A fixed-size heap buffer that is shared between a real-time producer and a real-time consumer.
+///
+/// Access to the buffer contents is deliberately **not** synchronized: for audio data, low overhead and
+/// non-blocking access matter more than ruling out torn or stale samples (see the producer/consumer
+/// types in [`receiver`] and [`sender`]). What this type *does* guarantee is the buffer's lifetime: it
+/// is always held in an [`Arc`] by both sides, so the memory is only freed once both the producer and
+/// the consumer have been dropped. Cloning the `Arc` happens once at setup; the hot path only
+/// dereferences it and never touches the reference count.
+///
+/// Note that whichever side drops the last reference also frees the memory, which may be a real-time
+/// thread. This only happens during teardown.
+pub(crate) struct SharedBuffer<T> {
+    data: Box<[UnsafeCell<T>]>,
+}
+
+// SAFETY: the buffer is used to exchange plain sample data between threads. Concurrent unsynchronized
+// access is an intentional trade-off (see the type docs); all such access goes through the `unsafe`
+// accessors below, whose callers accept that contract.
+unsafe impl<T: Send> Sync for SharedBuffer<T> {}
+
+impl<T: Default> SharedBuffer<T> {
+    pub(crate) fn new(len: usize) -> Arc<Self> {
+        let data = (0..len).map(|_| UnsafeCell::new(T::default())).collect();
+        Arc::new(Self { data })
+    }
+}
+
+impl<T> SharedBuffer<T> {
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn as_mut_ptr(&self) -> *mut T {
+        // UnsafeCell<T> is #[repr(transparent)], so a slice of them has the same layout as a slice of T
+        UnsafeCell::raw_get(self.data.as_ptr())
+    }
+
+    /// Pointer to the buffer for monitoring/reporting purposes.
+    pub(crate) fn pointer(&self) -> AudioBufferPointer {
+        AudioBufferPointer::new(self.as_mut_ptr() as usize, self.len())
+    }
+
+    /// Get the buffer contents for reading.
+    /// # Safety
+    /// The other side of the buffer may write to it concurrently. Callers accept that the data they read
+    /// may be stale or partially overwritten; they must not rely on it for anything but audio samples.
+    pub(crate) unsafe fn slice(&self) -> &[T] {
+        unsafe { from_raw_parts(self.as_mut_ptr(), self.len()) }
+    }
+
+    /// Get the buffer contents for writing.
+    /// # Safety
+    /// The other side of the buffer may read from it concurrently, and there must be no other live
+    /// slice obtained from this buffer on the calling thread while the returned slice is in use.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn slice_mut(&self) -> &mut [T] {
+        unsafe { from_raw_parts_mut(self.as_mut_ptr(), self.len()) }
+    }
+}
+
+impl<T> Debug for SharedBuffer<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedBuffer")
+            .field("ptr", &self.as_mut_ptr())
+            .field("len", &self.len())
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BufferConfig {
@@ -47,38 +118,6 @@ impl AudioBufferPointer {
 
     pub fn from_slice<T>(slice: &[T]) -> Self {
         Self::new(slice.as_ptr() as usize, slice.len())
-    }
-
-    pub fn buffer<T>(&self) -> &[T] {
-        unsafe { from_raw_parts(self.ptr as *const T, self.len) }
-    }
-
-    /// Gets the actual audio buffer from the pointer as a mutable slice.
-    /// # Safety
-    /// The audio buffer this pointer refers to belongs to a different thread or process. It is only safe
-    /// to read from or write to this buffer if some kind of synchronization mechanism is in place. In the
-    /// receiver this is achieved by sending the pointer to the receiver through a channel along with a
-    /// tokio::sync::oneshot::Sender<DataState> that signals the owner of the buffer that write operation
-    /// is complete and it is now safe to read from the buffer.
-    pub unsafe fn buffer_mut<T>(&mut self) -> &mut [T] {
-        unsafe { from_raw_parts_mut(self.ptr as *mut T, self.len) }
-    }
-
-    /// Gets the actual audio buffer from the pointer as an AudioBuffer.
-    /// # Safety
-    /// The audio buffer this pointer refers to belongs to a different thread or process. It is only safe
-    /// to read from or write to this buffer if some kind of synchronization mechanism is in place. In the
-    /// receiver this is achieved by sending the pointer to the receiver through a channel along with a
-    /// tokio::sync::oneshot::Sender<DataState> that signals the owner of the buffer that write operation
-    /// is complete and it is now safe to read from the buffer.
-    pub unsafe fn audio_buffer<'a, 'b>(
-        &'a mut self,
-        config: &'b ReceiverConfig,
-    ) -> AudioBuffer<'a, 'b> {
-        unsafe {
-            let buf = self.buffer_mut();
-            AudioBuffer { buf, config }
-        }
     }
 
     pub fn len(&self) -> usize {
