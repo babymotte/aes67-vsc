@@ -202,7 +202,7 @@ impl FromStr for SampleFormat {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "L16" => Ok(SampleFormat::L24),
+            "L16" => Ok(SampleFormat::L16),
             "L24" => Ok(SampleFormat::L24),
             other => Err(ConfigError::UnsupportedSampleFormat(other.to_owned())),
         }
@@ -441,6 +441,13 @@ pub fn to_link_offset(samples: usize, sample_rate: FramesPerSecond) -> MilliSeco
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn sample_formats_are_parsed() {
+        assert_eq!("L16".parse::<SampleFormat>().ok(), Some(SampleFormat::L16));
+        assert_eq!("L24".parse::<SampleFormat>().ok(), Some(SampleFormat::L24));
+        assert!("L32".parse::<SampleFormat>().is_err());
+    }
 
     #[test]
     fn frames_per_link_offset_buffer_works() {
