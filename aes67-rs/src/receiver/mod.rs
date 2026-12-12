@@ -225,7 +225,10 @@ impl Receiver {
         };
 
         let seq = rtp.sequence_number();
-        let ts = rtp.timestamp();
+        // all timestamp tracking below happens in the media clock domain, i.e. with the stream's
+        // mediaclk offset already removed; otherwise wrap detection and calibration would be off
+        // for any stream with a non-zero offset
+        let ts = media_clock_timestamp(rtp.timestamp(), self.config.rtp_offset);
 
         let mut ts_wrapped = false;
         let mut seq_wrapped = false;
@@ -284,7 +287,7 @@ impl Receiver {
         self.last_sequence_number = Some(seq);
         self.last_timestamp = Some(ts);
 
-        let Some(ingress_time) = self.unwrapped_timestamp(&rtp) else {
+        let Some(ingress_time) = self.unwrapped_timestamp(ts) else {
             return Ok(());
         };
 
@@ -313,35 +316,26 @@ impl Receiver {
         Ok(())
     }
 
-    fn unwrapped_timestamp(&self, rtp: &RtpReader) -> Option<u64> {
+    /// Unwrapped media time of a packet, given its timestamp in the media clock domain.
+    fn unwrapped_timestamp(&self, media_clock_ts: u32) -> Option<u64> {
         self.timestamp_offset
-            .map(|ts_offset| ts_offset + rtp.timestamp() as u64 - self.config.rtp_offset as u64)
+            .map(|ts_offset| ts_offset + media_clock_ts as u64)
     }
 
+    /// Calibrate the offset that turns a 32-bit media clock timestamp into an unwrapped media time.
     #[instrument(skip(self))]
-    fn calibrate_timestamp_offset(&mut self, rtp_timestamp: u32) -> ReceiverInternalResult<()> {
+    fn calibrate_timestamp_offset(&mut self, media_clock_ts: u32) -> ReceiverInternalResult<()> {
         let media_time = self.clock.current_time()?.media_time;
 
-        let local_wrapped_timestamp = (media_time % U32_WRAP) as u32;
-
-        if local_wrapped_timestamp < rtp_timestamp {
-            // dbg!(rtp_timestamp - local_wrapped_timestamp);
-            // warn!(
-            //     "Either the clock has wrapped while packet was in flight or the local clock is not properly synced to PTP. Skipping calibration."
-            // );
+        let Some(offset) = timestamp_wrap_offset(media_time, media_clock_ts) else {
+            // Either the clock has wrapped while the packet was in flight or the local clock is not
+            // properly synced to PTP. Skipping calibration.
             return Ok(());
-        }
+        };
 
-        let timestamp_wraps = media_time / U32_WRAP;
+        debug!("Sender timestamp has wrapped {} times", offset / U32_WRAP);
 
-        debug!("Sender timestamp has wrapped {timestamp_wraps} times");
-
-        // the offset is the time of the last wrap in media time,
-        // i.e. offset + rtp.timestamp should give us an accurate
-        // unwrapped media clock timestamp of an rtp packet
-        let offset = timestamp_wraps * U32_WRAP;
-
-        self.report_media_clock_offset_changed(offset, rtp_timestamp);
+        self.report_media_clock_offset_changed(offset, media_clock_ts);
 
         self.timestamp_offset = Some(offset);
 
@@ -353,6 +347,25 @@ impl Receiver {
         self.last_timestamp = None;
         self.timestamp_offset = None;
     }
+}
+
+/// Convert an RTP timestamp into the local media clock's 32-bit timestamp domain by removing the
+/// stream's mediaclk offset (`a=mediaclk:direct=<offset>`, RFC 7273).
+fn media_clock_timestamp(rtp_timestamp: u32, rtp_offset: u32) -> u32 {
+    rtp_timestamp.wrapping_sub(rtp_offset)
+}
+
+/// The media time of the last 32-bit wrap before `media_time`, i.e. the value that needs to be added to
+/// a 32-bit media clock timestamp to get an unwrapped media time.
+///
+/// Returns `None` if the timestamp is ahead of the local clock's wrapped time, which means the local clock
+/// either wrapped while the packet was in flight or is not properly synced.
+fn timestamp_wrap_offset(media_time: u64, media_clock_ts: u32) -> Option<u64> {
+    let local_wrapped_timestamp = (media_time % U32_WRAP) as u32;
+    if local_wrapped_timestamp < media_clock_ts {
+        return None;
+    }
+    Some((media_time / U32_WRAP) * U32_WRAP)
 }
 
 mod monitoring {
@@ -444,5 +457,47 @@ mod monitoring {
                 id: self.id.clone(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    const WRAPS: u64 = 5;
+
+    /// Simulates a sender with the given mediaclk offset and returns the media time the receiver
+    /// reconstructs for a packet stamped at `sender_media_time`, received `delay` frames later.
+    fn reconstruct(sender_media_time: u64, rtp_offset: u32, delay: u64) -> Option<u64> {
+        let rtp_timestamp = ((sender_media_time + rtp_offset as u64) % U32_WRAP) as u32;
+        let ts = media_clock_timestamp(rtp_timestamp, rtp_offset);
+        let offset = timestamp_wrap_offset(sender_media_time + delay, ts)?;
+        Some(offset + ts as u64)
+    }
+
+    #[test]
+    fn zero_offset_is_reconstructed() {
+        let media_time = WRAPS * U32_WRAP + 0x1234_5678;
+        assert_eq!(reconstruct(media_time, 0, 48), Some(media_time));
+    }
+
+    #[test]
+    fn non_zero_offset_is_reconstructed() {
+        // RTP timestamp does not wrap: 0x1000 + 0x9000_0000
+        let media_time = WRAPS * U32_WRAP + 0x1000;
+        assert_eq!(reconstruct(media_time, 0x9000_0000, 48), Some(media_time));
+    }
+
+    #[test]
+    fn non_zero_offset_is_reconstructed_when_rtp_timestamp_wrapped() {
+        // RTP timestamp wraps although the media clock does not: 0x8000_0000 + 0x9000_0000
+        let media_time = WRAPS * U32_WRAP + 0x8000_0000;
+        assert_eq!(reconstruct(media_time, 0x9000_0000, 48), Some(media_time));
+    }
+
+    #[test]
+    fn calibration_is_skipped_when_local_clock_wrapped_in_flight() {
+        let media_time = (WRAPS + 1) * U32_WRAP - 10;
+        assert_eq!(reconstruct(media_time, 0x9000_0000, 48), None);
     }
 }
