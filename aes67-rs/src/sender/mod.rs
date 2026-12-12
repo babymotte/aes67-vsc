@@ -142,28 +142,47 @@ impl Sender {
         self.report_sender_created(self.rx.buffer_pointer());
 
         while !exit.load(Ordering::SeqCst) {
-            // read packet data
-            let recv = self.rx.recv();
-            if let Ok(OutgoingPacketPointer {
+            // read the next period's packets
+            let Ok(packets) = self.rx.recv() else {
+                break;
+            };
+
+            let ptime_frames = packets.ptime_frames();
+            let max_lead_frames = self.rx.max_lead_frames();
+            let mut discarded = 0;
+            let mut max_discarded_lead = 0;
+
+            for OutgoingPacketPointer {
                 ingress_time,
                 payload_range,
-            }) = recv
+            } in packets.iter()
             {
-                // packets may come in bursts if the system uses a large buffer, so we sleep to make sure we don't overrun the receiver's buffer
-                let ptime_frames = self.config.ptime_frames() as Frames;
                 let current_time = self.clock.current_time()?;
                 let frames_to_packet = ingress_time as i64 - current_time.media_time as i64;
-                if frames_to_packet > 10 * ptime_frames as i64 {
-                    let frames_to_sleep = frames_to_packet as Frames - ptime_frames;
-                    sleep_precise(
-                        frames_to_duration(frames_to_sleep, self.config.audio_format.sample_rate),
-                        current_time.system_time,
-                    );
+                match pacing(frames_to_packet, ptime_frames, max_lead_frames) {
+                    Pacing::SendNow => {}
+                    Pacing::Sleep(frames) => {
+                        // packets may come in bursts if the system uses a large buffer, so we sleep to make sure we don't overrun the receiver's buffer
+                        sleep_precise(
+                            frames_to_duration(frames, self.config.audio_format.sample_rate),
+                            current_time.system_time,
+                        );
+                    }
+                    Pacing::Discard => {
+                        discarded += 1;
+                        max_discarded_lead = max_discarded_lead.max(frames_to_packet);
+                        continue;
+                    }
                 }
 
                 self.send(ingress_time, payload_range)?;
-            } else {
-                break;
+            }
+
+            if discarded > 0 {
+                warn!(
+                    "Sender '{}' discarded {discarded} packets that were up to {max_discarded_lead} frames ahead of the media clock. The media clock has probably been stepped.",
+                    self.id
+                );
             }
 
             match self.api_rx.try_recv() {
@@ -241,6 +260,57 @@ impl Sender {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Pacing {
+    /// The packet is due (or overdue), send it right away.
+    SendNow,
+    /// The packet is due later, sleep for the given number of frames before sending it.
+    Sleep(Frames),
+    /// The packet's ingress time is too far ahead of the media clock to be valid, drop it.
+    Discard,
+}
+
+/// Decide when to send a packet whose ingress time is `frames_to_packet` frames ahead of the media clock.
+///
+/// Packets are sent up to ten packet times early; packets further ahead are held back so that a large
+/// burst does not overrun receivers. Packets more than `max_lead_frames` ahead are discarded: their
+/// timestamps belong to a time base that is no longer valid (e.g. the media clock was stepped backwards),
+/// and waiting for them could block the sender indefinitely.
+fn pacing(frames_to_packet: i64, ptime_frames: Frames, max_lead_frames: Frames) -> Pacing {
+    if frames_to_packet > max_lead_frames as i64 {
+        Pacing::Discard
+    } else if frames_to_packet > 10 * ptime_frames as i64 {
+        Pacing::Sleep(frames_to_packet as Frames - ptime_frames)
+    } else {
+        Pacing::SendNow
+    }
+}
+
+#[cfg(test)]
+mod pacing_test {
+    use super::*;
+
+    #[test]
+    fn due_and_overdue_packets_are_sent_now() {
+        assert_eq!(pacing(-1_000_000, 48, 40_000), Pacing::SendNow);
+        assert_eq!(pacing(0, 48, 40_000), Pacing::SendNow);
+        assert_eq!(pacing(480, 48, 40_000), Pacing::SendNow);
+    }
+
+    #[test]
+    fn packets_ahead_are_held_back() {
+        assert_eq!(pacing(481, 48, 40_000), Pacing::Sleep(433));
+        assert_eq!(pacing(40_000, 48, 40_000), Pacing::Sleep(39_952));
+    }
+
+    #[test]
+    fn packets_too_far_ahead_are_discarded() {
+        assert_eq!(pacing(40_001, 48, 40_000), Pacing::Discard);
+        // e.g. after the media clock was stepped back by years
+        assert_eq!(pacing(i64::MAX / 2, 48, 40_000), Pacing::Discard);
+    }
+}
+
 mod monitoring {
     use crate::{
         buffer::AudioBufferPointer,
@@ -285,5 +355,124 @@ mod monitoring {
                 id: self.id.clone(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod realtime_test {
+    use super::*;
+    use crate::{
+        formats::{AudioFormat, FrameFormat, SampleFormat},
+        time::UnixMediaClock,
+    };
+    use pnet::datalink;
+    use std::{collections::BTreeMap, time::Duration};
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-time test, takes a few seconds"]
+    async fn large_periods_are_sent_completely() {
+        let (received, errors) = run_sender(0, 0).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(received, 1706);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "real-time test, takes a few seconds"]
+    async fn sender_recovers_from_stale_time_base() {
+        // the first 3 periods carry timestamps years ahead of the clock, as after a large backwards step
+        let (received, errors) = run_sender(3, 48_000 * 3600 * 24 * 365 * 10).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(received, 1706 - 3 * PERIOD / 48);
+    }
+
+    const PERIOD: usize = 4096;
+    const PERIODS: usize = 20;
+
+    async fn run_sender(
+        stale_periods: usize,
+        stale_offset: Frames,
+    ) -> (usize, BTreeMap<String, usize>) {
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("receiver bound");
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("timeout set");
+        let target = receiver.local_addr().expect("local addr");
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+
+        let config = SenderConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 2,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            target,
+            packet_time: "1".parse().expect("valid packet time"),
+            payload_type: 98,
+            channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
+        };
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+
+        let result = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(1))
+            .start_raw(async move |s: Subsystem| {
+                let mut clock = Clock::System(UnixMediaClock::system_clock(48_000));
+                let mut api = start_sender(
+                    "app".to_owned(),
+                    "tx".to_owned(),
+                    "test".to_owned(),
+                    iface,
+                    config,
+                    Monitoring::disconnected(),
+                    &s,
+                    clock.clone(),
+                    #[cfg(feature = "tokio-metrics")]
+                    unreachable!(),
+                )
+                .await
+                .expect("sender started");
+
+                let producer = thread::spawn(move || {
+                    let mut errors = BTreeMap::<String, usize>::new();
+                    let samples = vec![0.1f32; PERIOD];
+                    for period in 0..PERIODS {
+                        let mut now = clock.current_time().expect("time").media_time;
+                        if period < stale_periods {
+                            now += stale_offset;
+                        }
+                        api.start_write(now, PERIOD, 0);
+                        api.write_channel(0, &samples);
+                        api.write_channel(1, &samples);
+                        if let Err(e) = api.end_write() {
+                            *errors.entry(e.to_string()).or_default() += 1;
+                        }
+                        thread::sleep(Duration::from_micros((PERIOD as u64 * 1_000_000) / 48_000));
+                    }
+                    errors
+                });
+
+                let mut received = 0;
+                let mut buf = [0u8; 2048];
+                while receiver.recv_from(&mut buf).is_ok() {
+                    received += 1;
+                }
+                let errors = producer.join().expect("producer");
+                s.request_global_shutdown();
+                println!("received {received} packets, producer errors: {errors:?}");
+                result_tx.send((received, errors)).ok();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        println!("{result:?}");
+        result_rx.recv().expect("test result")
     }
 }

@@ -15,7 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use crate::{buffer::sender::OutgoingPacketPointer, formats::SessionId};
+use crate::formats::{MilliSeconds, SessionId};
 use axum::{http::StatusCode, response::IntoResponse};
 use miette::Diagnostic;
 use rtp_rs::{RtpPacketBuildError, RtpReaderError};
@@ -25,7 +25,7 @@ use std::{
     net::AddrParseError,
 };
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tracing::error;
 use worterbuch_client::error::ConnectionError;
 
@@ -44,7 +44,6 @@ pub enum ErrorCode {
     SharedMemoryError = 0x1B,
     InvalidRtpData = 0x1C,
     RtpPacketBuildError = 0x1D,
-    JackError = 0x1E,
     Other = 0x1F,
 }
 
@@ -142,8 +141,21 @@ pub enum SenderInternalError {
     NoSuchSender(SessionId),
     #[error("No buffers provided.")]
     NoBuffersProvided,
-    #[error("Send error: {0}")]
-    TrySendError(#[from] mpsc::error::TrySendError<OutgoingPacketPointer>),
+    #[error("Sender is not ready, previous periods have not been sent yet. Dropping period.")]
+    SenderNotReady,
+    #[error("Sender has stopped.")]
+    SenderStopped,
+    #[error("Period of {frames} frames is too long, at most {max} frames can be sent at once.")]
+    PeriodTooLong { frames: usize, max: usize },
+    #[error(
+        "Invalid clock compensation of {compensation} frames for a period of {buffer_len} frames."
+    )]
+    InvalidCompensation {
+        compensation: i64,
+        buffer_len: usize,
+    },
+    #[error("Invalid packet time: {0} ms.")]
+    InvalidPacketTime(MilliSeconds),
 }
 
 #[derive(Error, Debug, Diagnostic)]
@@ -163,12 +175,6 @@ pub enum ReceiverInternalError {
     #[error("Receiver with ID {0} does not exist.")]
     NoSuchReceiver(SessionId),
 }
-
-#[derive(Error, Debug, Diagnostic)]
-pub enum JackError {}
-
-#[derive(Error, Debug, Diagnostic)]
-pub enum AlsaError {}
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum ConfigError {
@@ -251,10 +257,6 @@ pub enum Aes67Vsc2Error {
     SenderInternalError(#[from] Box<SenderInternalError>),
     #[error("Internal Receiver error: {0}")]
     ReceiverInternalError(#[from] Box<ReceiverInternalError>),
-    #[error("Jack error: {0}")]
-    JackError(#[from] Box<JackError>),
-    #[error("Alsa error: {0}")]
-    AlsaError(#[from] Box<AlsaError>),
     #[error("Worterbuch error: {0}")]
     WorterbuchError(#[from] Box<worterbuch_client::error::ConnectionError>),
     #[error("Error in child app{0}: {1}")]
@@ -268,8 +270,6 @@ pub type ReceiverApiResult<T> = Result<T, ReceiverApiError>;
 pub type VscInternalResult<T> = Result<T, VscInternalError>;
 pub type SenderInternalResult<T> = Result<T, SenderInternalError>;
 pub type ReceiverInternalResult<T> = Result<T, ReceiverInternalError>;
-pub type JackResult<T> = Result<T, JackError>;
-pub type AlsaResult<T> = Result<T, AlsaError>;
 pub type ConfigResult<T> = Result<T, ConfigError>;
 pub type ClockResult<T> = Result<T, ClockError>;
 
@@ -334,8 +334,6 @@ impl From<ReceiverInternalError> for VscApiError {
 //     InvalidRtpData(#[from] WrappedRtpError),
 //     #[error("RTP packet builder error: {0:?}")]
 //     RtpPacketBuildError(#[from] WrappedRtpPacketBuildError),
-//     #[error("Jack error: {0:?}")]
-//     JackError(#[from] jack::Error),
 //     #[error("General error: {0}")]
 //     Other(String),
 // }
@@ -357,7 +355,6 @@ impl From<ReceiverInternalError> for VscApiError {
 //             Aes67Vsc2Error::SharedMemoryError(_) => ErrorCode::SharedMemoryError as u8,
 //             Aes67Vsc2Error::InvalidRtpData(_) => ErrorCode::InvalidRtpData as u8,
 //             Aes67Vsc2Error::RtpPacketBuildError(_) => ErrorCode::RtpPacketBuildError as u8,
-//             Aes67Vsc2Error::JackError(_) => ErrorCode::JackError as u8,
 //             Aes67Vsc2Error::Other(_) => ErrorCode::Other as u8,
 //         }
 //     }

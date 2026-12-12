@@ -278,7 +278,7 @@ mod test {
     fn consumer_outlives_producer() {
         let (mut tx, mut rx) = receiver_buffer_channel(config(), Monitoring::disconnected());
         tx.write(&payload(), INGRESS_TIME);
-        // simulates the receiver thread exiting while the JACK callback keeps reading
+        // simulates the receiver thread exiting while the consumer keeps reading
         drop(tx);
 
         let (res, left, _) = read(&mut rx);

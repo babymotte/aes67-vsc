@@ -19,6 +19,8 @@ use crate::{
     common::{ClockState, JackClock},
     session_manager::{SessionManagerNotificationHandler, start_session_manager},
 };
+#[cfg(debug_assertions)]
+use aes67_rs::error::SenderInternalError;
 use aes67_rs::{
     monitoring::Monitoring,
     sender::{api::SenderApi, config::SenderConfig},
@@ -31,7 +33,7 @@ use miette::IntoDiagnostic;
 use tokio::sync::mpsc;
 use tosub::Subsystem;
 #[cfg(debug_assertions)]
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 struct State {
     sender: SenderApi,
@@ -39,6 +41,9 @@ struct State {
     clock: JackClock,
     subsys: Subsystem,
     config: SenderConfig,
+    /// Number of consecutive periods that could not be sent and the kind of the last error, for debug logging.
+    #[cfg(debug_assertions)]
+    failed_periods: Option<(usize, std::mem::Discriminant<SenderInternalError>)>,
 }
 
 impl Drop for State {
@@ -86,6 +91,8 @@ pub async fn start_recording(
         clock: JackClock::new(clock),
         subsys: subsys.clone(),
         config: config.clone(),
+        #[cfg(debug_assertions)]
+        failed_periods: None,
     };
     let process_handler =
         ClosureProcessHandler::with_state(process_handler_state, process, buffer_change);
@@ -149,9 +156,38 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
         state.sender.write_channel(ch, port.as_slice(ps));
     }
 
-    if let Err(_e) = state.sender.end_write() {
-        // TODO sender was not ready; send to monitoring
-    }
+    let _result = state.sender.end_write();
+    // TODO send errors to monitoring
+    #[cfg(debug_assertions)]
+    log_send_result(&mut state.failed_periods, &_result);
 
     Control::Continue
+}
+
+/// Log failed periods without flooding the log: only the first failure, every change of error kind and the
+/// recovery are logged.
+#[cfg(debug_assertions)]
+fn log_send_result(
+    failed_periods: &mut Option<(usize, std::mem::Discriminant<SenderInternalError>)>,
+    result: &Result<(), SenderInternalError>,
+) {
+    match (result, failed_periods.as_mut()) {
+        (Ok(()), None) => {}
+        (Ok(()), Some((count, _))) => {
+            warn!("Sender recovered after {count} periods could not be sent.");
+            *failed_periods = None;
+        }
+        (Err(e), None) => {
+            error!("Could not send period: {e}");
+            *failed_periods = Some((1, std::mem::discriminant(e)));
+        }
+        (Err(e), Some((count, last_kind))) => {
+            let kind = std::mem::discriminant(e);
+            if *last_kind != kind {
+                error!("Could not send period ({count} periods failed so far): {e}");
+                *last_kind = kind;
+            }
+            *count += 1;
+        }
+    }
 }

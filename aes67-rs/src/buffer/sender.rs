@@ -18,39 +18,56 @@
 use crate::{
     buffer::{AudioBufferPointer, SharedBuffer},
     error::{SenderInternalError, SenderInternalResult},
-    formats::{Frames, MilliSeconds, SampleWriter},
+    formats::{Frames, SampleWriter, max_packet_time},
     sender::config::SenderConfig,
 };
 use std::{fmt::Debug, ops::Range, sync::Arc};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 
+/// The largest period (in frames) a producer can hand over at once. Longer periods are rejected.
+pub const MAX_PERIOD_FRAMES: usize = 8192;
+
+/// Create the buffer that carries audio from a real-time producer (e.g. an audio callback) to the
+/// sender thread.
+///
+/// The buffer is split into `phases` equally sized phases. Each period (one producer callback) is written
+/// into one phase and then handed to the sender thread as a single [`OutgoingPackets`] message. The message
+/// queue holds at most `phases - 2` periods, so together with the period the sender thread is currently
+/// sending and the one the producer is currently writing, the producer can never overwrite data that has
+/// not been sent yet. If the sender thread falls behind, the producer drops periods instead.
 pub fn sender_buffer_channel(
     config: SenderConfig,
     phases: usize,
 ) -> (SenderBufferProducer, SenderBufferConsumer) {
-    let (tx, rx) = mpsc::channel(phases);
-    let max_ptime = 4.0;
-    let max_producer_buffer_duration = 100.0;
-    let buffer_len = config
-        .audio_format
-        .bytes_per_buffer((max_producer_buffer_duration + max_ptime) * phases as MilliSeconds);
-    let buffer = SharedBuffer::new(buffer_len);
-    let target_bytes_per_sample = config
-        .audio_format
-        .frame_format
-        .sample_format
-        .bytes_per_sample();
+    assert!(phases >= 3, "the sender buffer needs at least 3 phases");
+
+    let (tx, rx) = mpsc::channel(phases - 2);
+
+    let bytes_per_frame = config.audio_format.frame_format.bytes_per_frame();
+    let max_ptime_frames = config.audio_format.frames_in_buffer(max_packet_time()) as usize;
+    // a phase holds the frames left over from the previous period (less than one packet), the current
+    // period and some headroom for clock compensation
+    let phase_frames = MAX_PERIOD_FRAMES + 2 * max_ptime_frames;
+    let phase_len = phase_frames * bytes_per_frame;
+    let buffer = SharedBuffer::new(phases * phase_len);
+
     (
         SenderBufferProducer {
             buffer: buffer.clone(),
-            config: config.clone(),
+            config,
             tx,
             unsent_frames: 0,
-            target_bytes_per_sample,
+            bytes_per_frame,
             phase: 0,
             phases,
+            phase_frames,
+            phase_len,
         },
-        SenderBufferConsumer { buffer, rx },
+        SenderBufferConsumer {
+            buffer,
+            rx,
+            max_lead_frames: (phases * phase_frames) as Frames,
+        },
     )
 }
 
@@ -58,113 +75,188 @@ pub fn sender_buffer_channel(
 pub struct SenderBufferProducer {
     buffer: Arc<SharedBuffer<u8>>,
     config: SenderConfig,
-    tx: mpsc::Sender<OutgoingPacketPointer>,
+    tx: mpsc::Sender<OutgoingPackets>,
     unsent_frames: usize,
-    target_bytes_per_sample: usize,
+    bytes_per_frame: usize,
     phase: usize,
     phases: usize,
+    phase_frames: usize,
+    phase_len: usize,
 }
 
+/// A single RTP packet's payload within the sender buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingPacketPointer {
     pub ingress_time: Frames,
     pub payload_range: Range<usize>,
 }
 
+/// One period's worth of packets, laid out back to back in one phase of the sender buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingPackets {
+    first_ingress_time: Frames,
+    ptime_frames: Frames,
+    payload_start: usize,
+    payload_len: usize,
+    count: usize,
+}
+
+impl OutgoingPackets {
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Packet time of the packets in this period, in frames.
+    pub fn ptime_frames(&self) -> Frames {
+        self.ptime_frames
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = OutgoingPacketPointer> + '_ {
+        (0..self.count).map(|i| {
+            let start = self.payload_start + i * self.payload_len;
+            OutgoingPacketPointer {
+                ingress_time: self.first_ingress_time + i as Frames * self.ptime_frames,
+                payload_range: start..start + self.payload_len,
+            }
+        })
+    }
+}
+
 pub struct SenderBufferConsumer {
     buffer: Arc<SharedBuffer<u8>>,
-    rx: mpsc::Receiver<OutgoingPacketPointer>,
+    rx: mpsc::Receiver<OutgoingPackets>,
+    max_lead_frames: Frames,
 }
 
 impl SenderBufferProducer {
+    /// The number of frames that can still be written in the current period.
+    pub fn free_frames(&self) -> usize {
+        self.phase_frames - self.unsent_frames
+    }
+
+    pub fn channels(&self) -> usize {
+        self.config.audio_format.frame_format.channels
+    }
+
+    /// Write one channel's samples for the current period, starting `offset_frames` frames into the period.
+    ///
+    /// Samples that don't fit into the current phase and channels outside the configured channel count are
+    /// ignored; callers are expected to check [`free_frames`](Self::free_frames) and
+    /// [`channels`](Self::channels) first.
     pub fn write_channel(&mut self, channel: usize, offset_frames: usize, channel_buffer: &[f32]) {
-        let phase_len = self.buffer.len() / self.phases;
-        let phase_offset = self.phase * phase_len;
+        let channels = self.channels();
+        if channel >= channels {
+            return;
+        }
 
-        debug_assert_eq!(
-            self.buffer.len(),
-            self.phases * phase_len,
-            "Buffer length is not divisible by number of phases"
-        );
+        let first_frame = self.unsent_frames + offset_frames;
+        let frames = channel_buffer
+            .len()
+            .min(self.phase_frames.saturating_sub(first_frame));
 
-        let unsent_frames = self.unsent_frames;
-        let bytes_per_sample = self.target_bytes_per_sample;
-        let channels = self.config.audio_format.frame_format.channels;
-        let bytes_per_frame = bytes_per_sample * channels;
+        let bytes_per_sample = self
+            .config
+            .audio_format
+            .frame_format
+            .sample_format
+            .bytes_per_sample();
+        let bytes_per_frame = self.bytes_per_frame;
+        let phase_offset = self.phase * self.phase_len;
         let channel_offset = channel * bytes_per_sample;
 
         // SAFETY: the consumer may read concurrently; unsynchronized access is an intentional trade-off,
-        // see SharedBuffer. The Arc keeps the buffer alive even if the sender thread has exited.
-        unsafe {
-            let audio_buffer = self.buffer.slice_mut();
+        // see SharedBuffer. The Arc keeps the buffer alive even if the sender thread has exited. The phase
+        // written here is never one the consumer is reading from, see sender_buffer_channel.
+        let audio_buffer = unsafe { self.buffer.slice_mut() };
 
-            for (frame_index, source_sample) in channel_buffer.iter().enumerate() {
-                let frame_offset = (frame_index + unsent_frames + offset_frames) * bytes_per_frame;
-                let start_index = phase_offset + frame_offset + channel_offset;
-                let end_index = start_index + bytes_per_sample;
+        for (frame_index, source_sample) in channel_buffer[..frames].iter().enumerate() {
+            let frame_offset = (first_frame + frame_index) * bytes_per_frame;
+            let start_index = phase_offset + frame_offset + channel_offset;
+            let end_index = start_index + bytes_per_sample;
 
-                let dest_buf = &mut audio_buffer[start_index..end_index];
-
-                self.config
-                    .audio_format
-                    .frame_format
-                    .sample_format
-                    .write_sample(*source_sample, dest_buf);
-            }
+            self.config
+                .audio_format
+                .frame_format
+                .sample_format
+                .write_sample(*source_sample, &mut audio_buffer[start_index..end_index]);
         }
     }
 
+    /// Hand the current period over to the sender thread.
+    ///
+    /// `ingress_time` is the media time of the first newly written frame, `written_frames` the number of
+    /// frames written in this period. Frames that don't fill a complete packet are kept and sent with the
+    /// next period.
+    ///
+    /// If the sender thread has not caught up yet, the period is dropped and
+    /// [`SenderInternalError::SenderNotReady`] is returned.
     pub fn send_packets(
         &mut self,
         ingress_time: Frames,
         written_frames: usize,
     ) -> SenderInternalResult<()> {
-        let phase_len = self.buffer.len() / self.phases;
-        let phase_offset = self.phase * phase_len;
-
-        debug_assert_eq!(
-            self.buffer.len(),
-            self.phases * phase_len,
-            "Buffer length is not divisible by number of phases"
-        );
-
-        let payload_len = self.config.send_buffer_len();
         let ptime_frames = self.config.ptime_frames() as usize;
+        if ptime_frames == 0 {
+            return Err(SenderInternalError::InvalidPacketTime(
+                self.config.packet_time.get(),
+            ));
+        }
+
+        if written_frames > self.free_frames() {
+            return Err(SenderInternalError::PeriodTooLong {
+                frames: written_frames,
+                max: self.free_frames(),
+            });
+        }
+
         let available_frames = written_frames + self.unsent_frames;
         let packets = available_frames / ptime_frames;
-        let spillover_frames = available_frames % ptime_frames;
-        let first_packet_ingress_time = ingress_time - self.unsent_frames as Frames;
 
-        for i in 0..packets {
-            let ingress_time = first_packet_ingress_time + (i as Frames * ptime_frames as Frames);
+        if packets == 0 {
+            // not enough data for a packet yet; keep collecting in the same phase
+            self.unsent_frames = available_frames;
+            return Ok(());
+        }
 
-            let start_index = phase_offset + i * payload_len;
-            let end_index = start_index + payload_len;
-            let payload_range = start_index..end_index;
-            let packet_pointer = OutgoingPacketPointer {
-                ingress_time,
-                payload_range,
-            };
-            self.tx.try_send(packet_pointer)?;
+        let phase_offset = self.phase * self.phase_len;
+        let payload_len = ptime_frames * self.bytes_per_frame;
+
+        let outgoing = OutgoingPackets {
+            first_ingress_time: ingress_time - self.unsent_frames as Frames,
+            ptime_frames: ptime_frames as Frames,
+            payload_start: phase_offset,
+            payload_len,
+            count: packets,
+        };
+
+        match self.tx.try_send(outgoing) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                // drop this period; the phase was not handed over, so it can be reused for the next one
+                self.unsent_frames = 0;
+                return Err(SenderInternalError::SenderNotReady);
+            }
+            Err(TrySendError::Closed(_)) => return Err(SenderInternalError::SenderStopped),
         }
 
         let next_phase = (self.phase + 1) % self.phases;
+        let spillover_frames = available_frames % ptime_frames;
 
         if spillover_frames > 0 {
-            // copy spillover frames to beginning of next phase
-            let bytes_per_sample = self.target_bytes_per_sample;
-            let channels = self.config.audio_format.frame_format.channels;
-            let bytes_per_frame = bytes_per_sample * channels;
+            // copy spillover frames to the beginning of the next phase
             let start_index = phase_offset + packets * payload_len;
-            let spillover_bytes = spillover_frames * bytes_per_frame;
-            let end_index = start_index + spillover_bytes;
-            let src_range = start_index..end_index;
+            let end_index = start_index + spillover_frames * self.bytes_per_frame;
 
-            let next_phase_offset = next_phase * self.buffer.len() / self.phases;
-
-            // SAFETY: see write_channel
+            // SAFETY: see write_channel; neither the current nor the next phase is read by the consumer
+            // at this point except for the packets just handed over, which end before start_index.
             unsafe {
-                let audio_buffer = self.buffer.slice_mut();
-                audio_buffer.copy_within(src_range, next_phase_offset);
+                self.buffer
+                    .slice_mut()
+                    .copy_within(start_index..end_index, next_phase * self.phase_len);
             }
         }
 
@@ -176,6 +268,15 @@ impl SenderBufferProducer {
 }
 
 impl SenderBufferConsumer {
+    /// How far (in frames) a packet's ingress time can legitimately be ahead of the media clock.
+    ///
+    /// The producer hands over audio as it is produced and the buffer only holds `phases` periods, so
+    /// packets can never be further ahead than the whole buffer. A packet with a larger lead carries a
+    /// timestamp from a time base that is no longer valid, e.g. because the media clock was stepped.
+    pub fn max_lead_frames(&self) -> Frames {
+        self.max_lead_frames
+    }
+
     /// Pointer to the shared audio buffer, for monitoring purposes.
     pub fn buffer_pointer(&self) -> AudioBufferPointer {
         self.buffer.pointer()
@@ -188,21 +289,22 @@ impl SenderBufferConsumer {
         unsafe { &self.buffer.slice()[range] }
     }
 
-    pub fn recv(&mut self) -> SenderInternalResult<OutgoingPacketPointer> {
-        let received = self.rx.blocking_recv();
-
-        let Some(data) = received else {
-            return Err(SenderInternalError::ProducerClosed);
-        };
-
-        Ok(data)
+    /// Wait for the next period's packets.
+    pub fn recv(&mut self) -> SenderInternalResult<OutgoingPackets> {
+        self.rx
+            .blocking_recv()
+            .ok_or(SenderInternalError::ProducerClosed)
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::formats::{AudioFormat, FrameFormat, SampleFormat};
+    use crate::formats::{AudioFormat, FrameFormat, SampleFormat, SampleReader};
+
+    const PHASES: usize = 5;
+    const PTIME_FRAMES: usize = 48;
+    const BYTES_PER_FRAME: usize = 6;
 
     fn config() -> SenderConfig {
         SenderConfig {
@@ -222,41 +324,203 @@ mod test {
         }
     }
 
+    /// Sample value for the given absolute frame, so that the order of frames can be checked.
+    fn sample(frame: Frames) -> f32 {
+        (frame % 1000) as f32 / 1000.0
+    }
+
+    /// Write a period whose samples encode their absolute frame number on both channels.
+    fn write_period(
+        tx: &mut SenderBufferProducer,
+        ingress_time: Frames,
+        frames: usize,
+    ) -> SenderInternalResult<()> {
+        let samples: Vec<f32> = (0..frames as Frames)
+            .map(|i| sample(ingress_time + i))
+            .collect();
+        tx.write_channel(0, 0, &samples);
+        tx.write_channel(1, 0, &samples);
+        tx.send_packets(ingress_time, frames)
+    }
+
+    /// Check that each packet's payload contains the frames its ingress time says it does.
+    fn assert_payloads_match_ingress_times(rx: &SenderBufferConsumer, packets: &OutgoingPackets) {
+        for packet in packets.iter() {
+            let payload = rx.payload(packet.payload_range.clone());
+            assert_eq!(payload.len(), PTIME_FRAMES * BYTES_PER_FRAME);
+            for (i, frame) in payload.chunks(BYTES_PER_FRAME).enumerate() {
+                let expected = sample(packet.ingress_time + i as Frames);
+                let left: f32 = SampleFormat::L24.read_sample(&frame[..3]);
+                let right: f32 = SampleFormat::L24.read_sample(&frame[3..]);
+                assert!(
+                    (left - expected).abs() < 1e-4 && (right - expected).abs() < 1e-4,
+                    "packet at {} frame {i}: expected {expected}, got {left}/{right}",
+                    packet.ingress_time
+                );
+            }
+        }
+    }
+
+    fn ingress_times(packets: &OutgoingPackets) -> Vec<Frames> {
+        packets.iter().map(|p| p.ingress_time).collect()
+    }
+
     #[test]
     fn written_frames_are_sent_as_packets() {
-        let (mut tx, mut rx) = sender_buffer_channel(config(), 5);
+        let (mut tx, mut rx) = sender_buffer_channel(config(), PHASES);
 
         tx.write_channel(0, 0, &[0.5; 48]);
         tx.write_channel(1, 0, &[-0.5; 48]);
         tx.send_packets(1000, 48).expect("packet queued");
 
-        let packet = rx.recv().expect("packet received");
-        assert_eq!(packet.ingress_time, 1000);
-        let payload = rx.payload(packet.payload_range);
+        let packets = rx.recv().expect("packets received");
+        assert_eq!(ingress_times(&packets), vec![1000]);
+        let payload = rx.payload(packets.iter().next().expect("one packet").payload_range);
         assert_eq!(payload.len(), 48 * 2 * 3);
         assert_eq!(&payload[..3], &[0x40, 0x00, 0x00]);
         assert_eq!(&payload[3..6], &[0xC0, 0x00, 0x00]);
     }
 
     #[test]
+    fn spillover_frames_are_sent_with_next_period() {
+        let (mut tx, mut rx) = sender_buffer_channel(config(), PHASES);
+
+        write_period(&mut tx, 1000, 100).expect("period queued");
+        write_period(&mut tx, 1100, 100).expect("period queued");
+
+        let first = rx.recv().expect("first period");
+        let second = rx.recv().expect("second period");
+        assert_eq!(ingress_times(&first), vec![1000, 1048]);
+        assert_eq!(ingress_times(&second), vec![1096, 1144]);
+        assert_payloads_match_ingress_times(&rx, &first);
+        assert_payloads_match_ingress_times(&rx, &second);
+    }
+
+    #[test]
+    fn periods_shorter_than_a_packet_are_collected() {
+        let (mut tx, mut rx) = sender_buffer_channel(config(), PHASES);
+
+        for i in 0..6 {
+            write_period(&mut tx, 1000 + i * 16, 16).expect("period accepted");
+        }
+
+        let first = rx.recv().expect("first packet");
+        let second = rx.recv().expect("second packet");
+        assert_eq!(ingress_times(&first), vec![1000]);
+        assert_eq!(ingress_times(&second), vec![1048]);
+        assert_payloads_match_ingress_times(&rx, &first);
+        assert_payloads_match_ingress_times(&rx, &second);
+    }
+
+    #[test]
+    fn max_period_length_is_supported() {
+        let (mut tx, mut rx) = sender_buffer_channel(config(), PHASES);
+
+        for i in 0..2 {
+            write_period(
+                &mut tx,
+                1000 + (i * MAX_PERIOD_FRAMES) as Frames,
+                MAX_PERIOD_FRAMES,
+            )
+            .expect("period queued");
+        }
+
+        let first = rx.recv().expect("first period");
+        let second = rx.recv().expect("second period");
+        assert_eq!(first.len(), MAX_PERIOD_FRAMES / PTIME_FRAMES);
+        assert_eq!(
+            first.len() + second.len(),
+            2 * MAX_PERIOD_FRAMES / PTIME_FRAMES
+        );
+        assert_payloads_match_ingress_times(&rx, &first);
+        assert_payloads_match_ingress_times(&rx, &second);
+    }
+
+    #[test]
+    fn too_long_period_is_rejected() {
+        let (mut tx, _rx) = sender_buffer_channel(config(), PHASES);
+        let frames = tx.free_frames() + 1;
+
+        // must not panic
+        let res = write_period(&mut tx, 1000, frames);
+        assert!(matches!(
+            res,
+            Err(SenderInternalError::PeriodTooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn full_queue_drops_period_without_overwriting_queued_ones() {
+        let (mut tx, mut rx) = sender_buffer_channel(config(), PHASES);
+        let queue_len = PHASES - 2;
+
+        let mut ingress_time = 1000;
+        for _ in 0..queue_len {
+            write_period(&mut tx, ingress_time, 480).expect("period queued");
+            ingress_time += 480;
+        }
+
+        // the sender thread has not picked anything up yet, so further periods must be dropped
+        for _ in 0..2 * PHASES {
+            let res = write_period(&mut tx, ingress_time, 480);
+            assert!(matches!(res, Err(SenderInternalError::SenderNotReady)));
+            ingress_time += 480;
+        }
+
+        for i in 0..queue_len {
+            let packets = rx.recv().expect("queued period");
+            assert_eq!(packets.len(), 10);
+            assert_eq!(
+                packets.iter().next().map(|p| p.ingress_time),
+                Some(1000 + 480 * i as Frames)
+            );
+            assert_payloads_match_ingress_times(&rx, &packets);
+        }
+
+        // once the sender has caught up, periods are accepted again
+        write_period(&mut tx, ingress_time, 480).expect("period queued");
+        let packets = rx.recv().expect("new period");
+        assert_payloads_match_ingress_times(&rx, &packets);
+    }
+
+    #[test]
+    fn period_being_sent_is_not_overwritten() {
+        let (mut tx, mut rx) = sender_buffer_channel(config(), PHASES);
+
+        let mut ingress_time = 1000;
+        write_period(&mut tx, ingress_time, 480).expect("period queued");
+        ingress_time += 480;
+        // the sender thread picks up the first period and is still sending it ...
+        let in_flight = rx.recv().expect("first period");
+
+        // ... while the producer keeps writing as fast as it can
+        for _ in 0..4 * PHASES {
+            write_period(&mut tx, ingress_time, 480).ok();
+            ingress_time += 480;
+        }
+
+        assert_payloads_match_ingress_times(&rx, &in_flight);
+    }
+
+    #[test]
     fn producer_outlives_consumer() {
-        let (mut tx, rx) = sender_buffer_channel(config(), 5);
-        // simulates the sender thread exiting while the JACK callback keeps writing
+        let (mut tx, rx) = sender_buffer_channel(config(), PHASES);
+        // simulates the sender thread exiting while the producer keeps writing
         drop(rx);
-        tx.write_channel(0, 0, &[0.5; 48]);
-        tx.write_channel(1, 0, &[0.5; 48]);
-        assert!(tx.send_packets(1000, 48).is_err());
+        let res = write_period(&mut tx, 1000, 48);
+        assert!(matches!(res, Err(SenderInternalError::SenderStopped)));
     }
 
     #[test]
     fn consumer_outlives_producer() {
-        let (mut tx, mut rx) = sender_buffer_channel(config(), 5);
+        let (mut tx, mut rx) = sender_buffer_channel(config(), PHASES);
         tx.write_channel(0, 0, &[0.25; 48]);
         tx.write_channel(1, 0, &[0.25; 48]);
         tx.send_packets(1000, 48).expect("packet queued");
         drop(tx);
 
-        let packet = rx.recv().expect("queued packet is still delivered");
+        let packets = rx.recv().expect("queued packet is still delivered");
+        let packet = packets.iter().next().expect("one packet");
         assert_eq!(&rx.payload(packet.payload_range)[..3], &[0x20, 0x00, 0x00]);
         assert!(rx.recv().is_err());
     }
