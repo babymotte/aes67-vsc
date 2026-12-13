@@ -16,7 +16,7 @@
  */
 
 use crate::{
-    common::{ClockState, JackClock},
+    common::{ClockState, JackClock, NoCancellation},
     session_manager::{SessionManagerNotificationHandler, start_session_manager},
 };
 #[cfg(debug_assertions)]
@@ -112,6 +112,7 @@ pub async fn start_recording(
 }
 
 fn buffer_change(_: &mut State, _client: &Client, _buffer_len: jack::Frames) -> Control {
+    let _no_cancellation = NoCancellation::new();
     #[cfg(debug_assertions)]
     {
         use aes67_rs::time::MILLIS_PER_SEC_F;
@@ -122,6 +123,7 @@ fn buffer_change(_: &mut State, _client: &Client, _buffer_len: jack::Frames) -> 
 }
 
 fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
+    let _no_cancellation = NoCancellation::new();
     // Check for shutdown early to avoid accessing resources during teardown
     // and prevent logging races that can cause RefCell panics
     if state.subsys.is_shut_down() {

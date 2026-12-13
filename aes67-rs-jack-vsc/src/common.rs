@@ -22,6 +22,7 @@ use aes67_rs::{
     utils::AverageCalculationBuffer,
 };
 use jack::{Client, ProcessScope};
+use std::ffi::c_int;
 #[cfg(debug_assertions)]
 use tracing::{debug, info, warn};
 
@@ -195,5 +196,43 @@ impl JackClock {
             offset: updated_offset,
             compensation: slew,
         })
+    }
+}
+
+/// Defers cancellation of the current thread while it exists.
+///
+/// The JACK implementation may stop a client's process thread with `pthread_cancel` (PipeWire's JACK
+/// library does so in `jack_deactivate`). If the cancellation takes effect while the thread is inside
+/// one of our callbacks (e.g. in a sleep, or a write while logging), it unwinds the callback as a foreign
+/// exception, which the `catch_unwind` around the callback catches and does not rethrow, and the process
+/// aborts ("FATAL: exception not rethrown"). With cancellation disabled for the duration of the callback,
+/// a pending cancellation takes effect once the callback has returned to the JACK library instead.
+///
+/// Changing the cancel state is not a system call, so this is cheap enough for the process callback.
+pub struct NoCancellation {
+    previous: c_int,
+}
+
+// not exposed by the libc crate on Linux; the values are the same for glibc and musl
+const PTHREAD_CANCEL_DISABLE: c_int = 1;
+
+unsafe extern "C" {
+    fn pthread_setcancelstate(state: c_int, oldstate: *mut c_int) -> c_int;
+}
+
+impl NoCancellation {
+    pub fn new() -> Self {
+        let mut previous = PTHREAD_CANCEL_DISABLE;
+        // SAFETY: only changes the calling thread's cancel state, both arguments are valid
+        unsafe { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut previous) };
+        Self { previous }
+    }
+}
+
+impl Drop for NoCancellation {
+    fn drop(&mut self) {
+        let mut ignored = 0;
+        // SAFETY: see above
+        unsafe { pthread_setcancelstate(self.previous, &mut ignored) };
     }
 }
