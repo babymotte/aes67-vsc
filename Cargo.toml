@@ -86,3 +86,6 @@ codegen-units = 1
 # strip = true
 # debug = 0
 opt-level = 3
+
+[profile.dev.package.aes67-rs]
+opt-level = 3
