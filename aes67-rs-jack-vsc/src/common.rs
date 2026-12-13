@@ -28,8 +28,34 @@ use tracing::{debug, info, warn};
 
 const MAX_DRIFT_EXCEEDED_COUNT: u16 = 10;
 
+/// JACK's frame time, extended from 32 to 64 bits.
+///
+/// JACK counts frames in a `u32`, which wraps around after 2^32 frames (about 24.9 hours at 48 kHz). The
+/// extended time adds up the differences between consecutive cycles instead, so it keeps increasing across
+/// the wraparound.
+#[derive(Debug, Default)]
+struct ExtendedFrameTime {
+    /// The last frame time and its extended value
+    last: Option<(u32, i64)>,
+}
+
+impl ExtendedFrameTime {
+    fn extend(&mut self, frame_time: u32) -> i64 {
+        let extended = match self.last {
+            // consecutive cycles are far less than 2^31 frames apart, so the wrapping difference is exact
+            Some((last, last_extended)) => {
+                last_extended + frame_time.wrapping_sub(last) as i32 as i64
+            }
+            None => frame_time as i64,
+        };
+        self.last = Some((frame_time, extended));
+        extended
+    }
+}
+
 pub struct JackClock {
     ptp_clock: Clock,
+    frame_time: ExtendedFrameTime,
     jack_clock_offset: Option<i64>,
     drift_buffer: AverageCalculationBuffer<i64>,
     drift_exceeded_counter: u16,
@@ -52,6 +78,7 @@ impl JackClock {
     pub fn new(ptp_clock: Clock) -> Self {
         JackClock {
             ptp_clock,
+            frame_time: ExtendedFrameTime::default(),
             jack_clock_offset: None,
             drift_buffer: AverageCalculationBuffer::new([0i64; 100].into()),
             drift_exceeded_counter: 0,
@@ -73,33 +100,36 @@ impl JackClock {
             self.drift_buffer = AverageCalculationBuffer::new(vec![0i64; drift_buf_len].into());
         }
 
+        let cycle_start = self.frame_time.extend(ps.last_frame_time());
+
         let state = match self.jack_clock_offset {
-            Some(offset) => {
-                self.compensate_drift(offset, ps, max_drift, continuously_compensate_drift)?
-            }
-            None => self.init_clock(ps)?,
+            Some(offset) => self.compensate_drift(
+                offset,
+                cycle_start,
+                ps,
+                max_drift,
+                continuously_compensate_drift,
+            )?,
+            None => self.init_clock(cycle_start, ps)?,
         };
 
         Ok(match state {
             ClockOffset::Stable {
                 offset,
                 compensation,
-            } => {
-                ClockState::Stable {
-                    // TODO this might wrap, wrap needs to be detected and handled!
-                    current_time: (ps.last_frame_time() as i64 + offset) as Frames,
-                    compensation,
-                }
-            }
+            } => ClockState::Stable {
+                current_time: (cycle_start + offset) as Frames,
+                compensation,
+            },
             ClockOffset::Unstable => ClockState::Unstable,
         })
     }
 
-    fn init_clock(&mut self, ps: &ProcessScope) -> ClockResult<ClockOffset> {
+    fn init_clock(&mut self, cycle_start: i64, ps: &ProcessScope) -> ClockResult<ClockOffset> {
         let t1 = ps.frames_since_cycle_start();
         let ptp_time = self.ptp_clock.current_time()?.media_time as i64;
         let t3 = ps.frames_since_cycle_start();
-        let jack_time = (ps.last_frame_time() + (t1 + t3) / 2) as i64;
+        let jack_time = cycle_start + (t1 as i64 + t3 as i64) / 2;
 
         let diff = ptp_time - jack_time;
 
@@ -111,6 +141,7 @@ impl JackClock {
     fn compensate_drift(
         &mut self,
         offset: i64,
+        cycle_start: i64,
         ps: &ProcessScope,
         max_drift: Frames,
         continuously_compensate_drift: bool,
@@ -118,7 +149,7 @@ impl JackClock {
         let t1 = ps.frames_since_cycle_start();
         let ptp_time = self.ptp_clock.current_time()?.media_time as i64;
         let t3 = ps.frames_since_cycle_start();
-        let jack_time = (ps.last_frame_time() + (t1 + t3) / 2) as i64;
+        let jack_time = cycle_start + (t1 as i64 + t3 as i64) / 2;
 
         let jack_ptpt_time = jack_time + offset;
 
@@ -234,5 +265,34 @@ impl Drop for NoCancellation {
         let mut ignored = 0;
         // SAFETY: see above
         unsafe { pthread_setcancelstate(self.previous, &mut ignored) };
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn frame_time_keeps_increasing_across_wraparound() {
+        let mut time = ExtendedFrameTime::default();
+        let start = u32::MAX - 1500;
+        assert_eq!(time.extend(start), start as i64);
+        assert_eq!(time.extend(start + 1024), start as i64 + 1024);
+        // wraps around within the next cycle
+        assert_eq!(time.extend(start.wrapping_add(2048)), start as i64 + 2048);
+        assert_eq!(time.extend(start.wrapping_add(3072)), start as i64 + 3072);
+    }
+
+    #[test]
+    fn frame_time_follows_every_wraparound() {
+        let mut time = ExtendedFrameTime::default();
+        let period = 1 << 20;
+        let mut frame_time = 0u32;
+        time.extend(frame_time);
+        // three wraparounds
+        for cycle in 1..=(3u64 << 32) / period {
+            frame_time = frame_time.wrapping_add(period as u32);
+            assert_eq!(time.extend(frame_time), (cycle * period) as i64);
+        }
     }
 }
