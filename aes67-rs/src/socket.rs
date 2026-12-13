@@ -26,6 +26,7 @@ use socket2::{
     Domain, InterfaceIndexOrAddress, Protocol as SockProto, SockAddr, Socket, TcpKeepalive, Type,
 };
 use std::{
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
     num::NonZeroU32,
     time::Duration,
@@ -94,25 +95,33 @@ pub fn create_tx_socket(
     target: SocketAddr,
     iface: NetworkInterface,
 ) -> SenderInternalResult<UdpSocket> {
-    let v4_address = iface
-        .ips
-        .iter()
-        .filter_map(|it| match it.ip() {
-            IpAddr::V4(ip) => Some(ip),
-            _ => None,
-        })
-        .next();
-
-    let socket = if let Some(v4_address) = v4_address {
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SockProto::UDP))?;
-        socket.bind_device_by_index_v4(NonZeroU32::new(iface.index))?;
-        socket.set_multicast_if_v4(&v4_address)?;
-        socket
-    } else {
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(SockProto::UDP))?;
-        socket.bind_device_by_index_v6(NonZeroU32::new(iface.index))?;
-        socket.set_multicast_if_v6(iface.index)?;
-        socket
+    // the socket must match the target's address family, whatever addresses the interface has
+    let socket = match target {
+        SocketAddr::V4(_) => {
+            let v4_address = iface
+                .ips
+                .iter()
+                .find_map(|it| match it.ip() {
+                    IpAddr::V4(ip) => Some(ip),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        format!("interface {} has no IPv4 address", iface.name),
+                    )
+                })?;
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SockProto::UDP))?;
+            socket.bind_device_by_index_v4(NonZeroU32::new(iface.index))?;
+            socket.set_multicast_if_v4(&v4_address)?;
+            socket
+        }
+        SocketAddr::V6(_) => {
+            let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(SockProto::UDP))?;
+            socket.bind_device_by_index_v6(NonZeroU32::new(iface.index))?;
+            socket.set_multicast_if_v6(iface.index)?;
+            socket
+        }
     };
 
     socket.set_reuse_address(true)?;
@@ -198,6 +207,42 @@ mod test {
             .into_iter()
             .find(|it| it.is_loopback())
             .expect("loopback interface")
+    }
+
+    #[test]
+    fn tx_socket_matches_target_address_family() {
+        for local in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let receiver = UdpSocket::bind((local, 0)).expect("receiver bound");
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .expect("timeout set");
+            let target = receiver.local_addr().expect("receiver address");
+
+            // loopback has both IPv4 and IPv6 addresses
+            let socket = create_tx_socket(target, loopback()).expect("socket created");
+            let mut sent = false;
+            for _ in 0..100 {
+                // the socket is non-blocking
+                match socket.send_to(b"rtp", target) {
+                    Ok(_) => {
+                        sent = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(e) => panic!("sending to {target} failed: {e}"),
+                }
+            }
+            assert!(sent);
+
+            let mut buf = [0u8; 16];
+            let (len, _) = receiver.recv_from(&mut buf).expect("packet received");
+            assert_eq!(&buf[..len], b"rtp");
+        }
     }
 
     #[test]

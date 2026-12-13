@@ -42,37 +42,73 @@ use std::{
 };
 
 lazy_static! {
-    static ref MEDIA_REGEX: Regex =
-        Regex::new(r"audio (.+) (.+) (.+)").expect("no dynammic input, can't fail");
     static ref RTPMAP_REGEX: Regex = Regex::new(r"([0-9]+) (.+?[0-9]+)\/([0-9]+)\/([0-9]+)")
         .expect("no dynammic input, can't fail");
-    static ref TS_REFCLK_REGEX: Regex =
-        Regex::new(r"ptp=(.+):(.+):(.+)").expect("no dynammic input, can't fail");
     static ref MEDIACLK_REGEX: Regex =
         Regex::new(r"direct=([0-9]+)").expect("no dynammic input, can't fail");
     static ref CHANNELS_REGEX: Regex =
         Regex::new(r"([0-9]+) channels: (.+)").expect("no dynammic input, can't fail");
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The PTP version AES67 streams are referenced to.
+const DEFAULT_PTP_STANDARD: &str = "IEEE1588-2008";
+
+/// A stream's reference clock, as given by the `a=ts-refclk` attribute (RFC 7273).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefClk {
+    /// `ptp=<standard>:traceable`: referenced to a PTP clock traceable to TAI, grandmaster unspecified.
     Traceable,
+    /// `ptp=<standard>:<grandmaster id>[:<domain>]`
     Master {
         standard: String,
         mac: String,
         domain: u32,
     },
+    /// Any other reference clock (e.g. `localmac=…` or `ntp=…`), kept verbatim.
+    Other(String),
 }
 
 impl fmt::Display for RefClk {
+    /// Formats the value of the `a=ts-refclk` attribute.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RefClk::Traceable => "traceable".fmt(f),
+            RefClk::Traceable => write!(f, "ptp={DEFAULT_PTP_STANDARD}:traceable"),
             RefClk::Master {
                 standard,
                 mac,
                 domain,
-            } => write!(f, "{}:{}:{}", standard, mac, domain),
+            } => write!(f, "ptp={standard}:{mac}:{domain}"),
+            RefClk::Other(value) => value.fmt(f),
+        }
+    }
+}
+
+impl RefClk {
+    /// Parse the value of an `a=ts-refclk` attribute.
+    pub fn parse(value: &str) -> Self {
+        let value = value.trim();
+        let Some(ptp) = value.strip_prefix("ptp=") else {
+            return RefClk::Other(value.to_owned());
+        };
+        let mut parts = ptp.split(':');
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            // written by older versions of this crate
+            (Some("traceable"), None, None, None) => RefClk::Traceable,
+            (Some(_), Some("traceable"), None, None) => RefClk::Traceable,
+            (Some(standard), Some(gmid), domain, None)
+                if !standard.is_empty() && !gmid.is_empty() =>
+            {
+                match domain.map(str::parse).transpose() {
+                    Ok(domain) => RefClk::Master {
+                        standard: standard.to_owned(),
+                        mac: gmid.to_owned(),
+                        // the domain is optional and defaults to 0
+                        domain: domain.unwrap_or(0),
+                    },
+                    Err(_) => RefClk::Other(value.to_owned()),
+                }
+            }
+            _ => RefClk::Other(value.to_owned()),
         }
     }
 }
@@ -317,8 +353,11 @@ impl From<&SessionInfo> for SessionDescription {
             protos: vec!["RTP/AVP".to_owned()],
             formats: vec![value.payload_type.to_string()],
         };
-        // TODO get correct subnet mask
-        let subnet_mask = 32;
+        // IPv4 multicast addresses require a TTL (RFC 8866); unicast and IPv6 addresses must not have one
+        let ttl = match value.destination_ip {
+            IpAddr::V4(ip) if ip.is_multicast() => Some(MULTICAST_TTL),
+            _ => None,
+        };
         media.connection_information = Some(ConnectionInformation {
             network_type: "IN".to_owned(),
             address_type: if value.destination_ip.is_ipv4() {
@@ -327,8 +366,8 @@ impl From<&SessionInfo> for SessionDescription {
                 "IP6".to_owned()
             },
             address: Some(Address {
-                address: format!("{}/{}", value.destination_ip, subnet_mask),
-                ttl: None,
+                address: value.destination_ip.to_string(),
+                ttl,
                 range: None,
             }),
         });
@@ -345,7 +384,7 @@ impl From<&SessionInfo> for SessionDescription {
         ));
         media.attributes.push(Attribute::new(
             "ts-refclk".to_owned(),
-            Some(format!("ptp={}", value.refclk)),
+            Some(value.refclk.to_string()),
         ));
         media.attributes.push(Attribute::new(
             "mediaclk".to_owned(),
@@ -355,6 +394,30 @@ impl From<&SessionInfo> for SessionDescription {
 
         sd
     }
+}
+
+/// TTL used for IPv4 multicast addresses in generated SDP.
+const MULTICAST_TTL: isize = 32;
+
+/// Look up an attribute that may be given at media level or, as a default for all media, at session level
+/// (e.g. `ts-refclk` and `mediaclk`, RFC 7273).
+fn attribute<'a>(
+    sd: &'a SessionDescription,
+    media: &'a MediaDescription,
+    key: &str,
+) -> Option<&'a str> {
+    media
+        .attribute(key)
+        .flatten()
+        .or_else(|| sd.attribute(key).map(String::as_str))
+}
+
+/// Parse the address of a `c=` line: `<address>[/<ttl>][/<number of addresses>]` for IPv4,
+/// `<address>[/<number of addresses>]` for IPv6.
+fn parse_connection_address(address: &str) -> Result<IpAddr, ConfigError> {
+    let ip = address.split('/').next().unwrap_or_default();
+    ip.parse()
+        .map_err(|_| ConfigError::InvalidSdp(format!("invalid connection address: {address}")))
 }
 
 impl TryFrom<&SessionDescription> for SessionInfo {
@@ -377,12 +440,14 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             return Err(ConfigError::InvalidSdp("no media format found".to_owned()));
         };
 
-        // TODO make sure the right rtpmap is picked in case there is more than one
-        let rtpmap = if let Some(Some(it)) = media.attribute("rtpmap") {
-            it
-        } else {
-            return Err(ConfigError::InvalidSdp("no rtpmap found".to_owned()));
-        };
+        // there is one rtpmap per payload type, use the one for the (first) format of the media
+        let rtpmap = media
+            .attributes
+            .iter()
+            .filter(|a| a.key == "rtpmap")
+            .filter_map(|a| a.value.as_deref())
+            .find(|v| v.split_whitespace().next() == Some(fmt.as_str()))
+            .ok_or_else(|| ConfigError::InvalidSdp(format!("no rtpmap found for format {fmt}")))?;
 
         let (payload_type, sample_format, sample_rate, channels) =
             if let Some(caps) = RTPMAP_REGEX.captures(rtpmap) {
@@ -455,19 +520,8 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             .ok_or_else(|| ConfigError::InvalidSdp("no address for media".to_owned()))?
             .address
             .to_owned();
-        let mut split = destination_address.split('/');
-        let ip = split.next();
-        let prefix = split.next();
-        let destination_ip: IpAddr = if let (Some(ip), Some(_prefix)) = (ip, prefix) {
-            ip.parse()?
-        } else {
-            return Err(ConfigError::InvalidSdp(format!(
-                "invalid ip address: {destination_address}"
-            )));
-        };
-        let rtp_offset = media
-            .attribute("mediaclk")
-            .and_then(|it| it)
+        let destination_ip = parse_connection_address(&destination_address)?;
+        let rtp_offset = attribute(sd, media, "mediaclk")
             .and_then(|clk| {
                 if let Some(caps) = MEDIACLK_REGEX.captures(clk) {
                     caps[1].parse().ok()
@@ -483,23 +537,9 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             .parse()
             .map_err(|_| ConfigError::InvalidSdp("invalid payload type".to_owned()))?;
 
-        let refclk = media
-            .attribute("ts-refclk")
-            .and_then(|it| it)
-            .and_then(|refclk| {
-                if refclk == "ptp=traceable" {
-                    Some(RefClk::Traceable)
-                } else if let Some(caps) = TS_REFCLK_REGEX.captures(refclk) {
-                    Some(RefClk::from((
-                        caps[1].to_owned(),
-                        caps[2].to_owned(),
-                        caps[3].parse().ok()?,
-                    )))
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| ConfigError::InvalidSdp("invalid ts-refclk".to_owned()))?;
+        let refclk = attribute(sd, media, "ts-refclk")
+            .map(RefClk::parse)
+            .ok_or_else(|| ConfigError::InvalidSdp("no ts-refclk".to_owned()))?;
 
         Ok(SessionInfo {
             id: session_id,
@@ -516,5 +556,200 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             payload_type,
             refclk,
         })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::io::Cursor;
+
+    fn parse(sdp: &str) -> Result<SessionInfo, ConfigError> {
+        let sdp = sdp.replace('\n', "\r\n");
+        let sd = SessionDescription::unmarshal(&mut Cursor::new(&sdp)).expect("valid SDP syntax");
+        SessionInfo::try_from(&sd)
+    }
+
+    /// Media-level reference clock and offset, IPv4 multicast with TTL, as sent by most AES67 devices.
+    const TYPICAL: &str = "v=0
+o=- 1311738121 1311738122 IN IP4 192.168.1.1
+s=Stage left I/O
+i=2 channels: Left, Right
+t=0 0
+m=audio 5004 RTP/AVP 97
+c=IN IP4 239.69.1.1/32
+a=recvonly
+a=rtpmap:97 L24/48000/2
+a=ptime:1
+a=ts-refclk:ptp=IEEE1588-2008:39-A7-94-FF-FE-07-CB-D0:0
+a=mediaclk:direct=963214424
+";
+
+    #[test]
+    fn typical_sdp_is_parsed() {
+        let info = parse(TYPICAL).expect("valid AES67 SDP");
+        assert_eq!(info.destination_ip, IpAddr::from([239, 69, 1, 1]));
+        assert_eq!(info.destination_port, 5004);
+        assert_eq!(info.origin_ip, IpAddr::from([192, 168, 1, 1]));
+        assert_eq!(info.payload_type, 97);
+        assert_eq!(info.sample_format, SampleFormat::L24);
+        assert_eq!(info.sample_rate, 48_000);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.channel_labels, vec!["Left", "Right"]);
+        assert_eq!(info.rtp_offset, 963214424);
+        assert_eq!(
+            info.refclk,
+            RefClk::Master {
+                standard: "IEEE1588-2008".to_owned(),
+                mac: "39-A7-94-FF-FE-07-CB-D0".to_owned(),
+                domain: 0
+            }
+        );
+    }
+
+    #[test]
+    fn session_level_clock_attributes_unicast_and_multiple_formats_are_supported() {
+        let sdp = "v=0
+o=- 1 1 IN IP4 192.168.1.2
+s=Unicast
+t=0 0
+a=ts-refclk:ptp=IEEE1588-2008:traceable
+a=mediaclk:direct=1000
+m=audio 5006 RTP/AVP 98 96
+c=IN IP4 192.168.1.3
+a=rtpmap:96 L24/48000/8
+a=rtpmap:98 L16/96000/4
+a=ptime:0.125
+";
+        let info = parse(sdp).expect("valid SDP");
+        assert_eq!(info.destination_ip, IpAddr::from([192, 168, 1, 3]));
+        assert_eq!(info.refclk, RefClk::Traceable);
+        assert_eq!(info.rtp_offset, 1000);
+        // the rtpmap of the first format is used, not the first rtpmap
+        assert_eq!(info.payload_type, 98);
+        assert_eq!(info.sample_format, SampleFormat::L16);
+        assert_eq!(info.sample_rate, 96_000);
+        assert_eq!(info.channels, 4);
+    }
+
+    #[test]
+    fn media_level_attributes_override_session_level_ones() {
+        let sdp = TYPICAL.replace(
+            "t=0 0\n",
+            "t=0 0\na=mediaclk:direct=5\na=ts-refclk:ptp=IEEE1588-2008:traceable\n",
+        );
+        let info = parse(&sdp).expect("valid SDP");
+        assert_eq!(info.rtp_offset, 963214424);
+        assert!(matches!(info.refclk, RefClk::Master { .. }));
+    }
+
+    #[test]
+    fn ipv6_is_supported() {
+        let sdp = TYPICAL
+            .replace("c=IN IP4 239.69.1.1/32", "c=IN IP6 ff15::1:2")
+            .replace("IN IP4 192.168.1.1", "IN IP6 fd00::1");
+        let info = parse(&sdp).expect("valid SDP");
+        assert_eq!(
+            info.destination_ip,
+            "ff15::1:2".parse::<IpAddr>().expect("ip")
+        );
+        assert_eq!(info.origin_ip, "fd00::1".parse::<IpAddr>().expect("ip"));
+    }
+
+    #[test]
+    fn ts_refclk_forms_are_parsed() {
+        let master = |standard: &str, mac: &str, domain| RefClk::Master {
+            standard: standard.to_owned(),
+            mac: mac.to_owned(),
+            domain,
+        };
+        assert_eq!(
+            RefClk::parse("ptp=IEEE1588-2008:39-A7-94-FF-FE-07-CB-D0:3"),
+            master("IEEE1588-2008", "39-A7-94-FF-FE-07-CB-D0", 3)
+        );
+        // the domain is optional
+        assert_eq!(
+            RefClk::parse("ptp=IEEE802.1AS-2011:39-A7-94-FF-FE-07-CB-D0"),
+            master("IEEE802.1AS-2011", "39-A7-94-FF-FE-07-CB-D0", 0)
+        );
+        assert_eq!(
+            RefClk::parse("ptp=IEEE1588-2008:traceable"),
+            RefClk::Traceable
+        );
+        assert_eq!(RefClk::parse("ptp=traceable"), RefClk::Traceable);
+        assert_eq!(
+            RefClk::parse("localmac=7C-E9-D3-1B-9A-AF"),
+            RefClk::Other("localmac=7C-E9-D3-1B-9A-AF".to_owned())
+        );
+        assert_eq!(
+            RefClk::parse("ptp=IEEE1588-2008:39-A7-94-FF-FE-07-CB-D0:x"),
+            RefClk::Other("ptp=IEEE1588-2008:39-A7-94-FF-FE-07-CB-D0:x".to_owned())
+        );
+    }
+
+    fn session_info(destination_ip: IpAddr, refclk: RefClk) -> SessionInfo {
+        SessionInfo {
+            id: Session { id: 42, version: 7 },
+            name: "Test".to_owned(),
+            destination_ip,
+            destination_port: 5004,
+            channels: 2,
+            sample_format: SampleFormat::L16,
+            sample_rate: 48_000,
+            packet_time: "1".parse().expect("valid packet time"),
+            origin_ip: IpAddr::from([192, 168, 1, 10]),
+            channel_labels: vec!["L".to_owned(), "R".to_owned()],
+            rtp_offset: 12345,
+            payload_type: 97,
+            refclk,
+        }
+    }
+
+    fn round_trip(info: &SessionInfo) -> (String, SessionInfo) {
+        let text = SessionDescription::from(info).marshal();
+        let sd = SessionDescription::unmarshal(&mut Cursor::new(&text)).expect("valid SDP syntax");
+        (
+            text,
+            SessionInfo::try_from(&sd).expect("own SDP is accepted"),
+        )
+    }
+
+    #[test]
+    fn generated_sdp_round_trips() {
+        for (ip, refclk, expected_c, expected_refclk) in [
+            (
+                IpAddr::from([239, 69, 1, 1]),
+                RefClk::Traceable,
+                "c=IN IP4 239.69.1.1/32\r\n",
+                "a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n",
+            ),
+            (
+                IpAddr::from([192, 168, 1, 20]),
+                RefClk::Master {
+                    standard: "IEEE1588-2008".to_owned(),
+                    mac: "00-1D-C1-FF-FE-0F-FA-D0".to_owned(),
+                    domain: 0,
+                },
+                "c=IN IP4 192.168.1.20\r\n",
+                "a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-0F-FA-D0:0\r\n",
+            ),
+            (
+                "ff15::1".parse().expect("ip"),
+                RefClk::Traceable,
+                "c=IN IP6 ff15::1\r\n",
+                "a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n",
+            ),
+        ] {
+            let info = session_info(ip, refclk.clone());
+            let (text, parsed) = round_trip(&info);
+            assert!(text.contains(expected_c), "{text}");
+            assert!(text.contains(expected_refclk), "{text}");
+            assert_eq!(parsed.destination_ip, ip);
+            assert_eq!(parsed.refclk, refclk);
+            assert_eq!(parsed.sample_format, SampleFormat::L16);
+            assert_eq!(parsed.rtp_offset, 12345);
+            assert_eq!(parsed.channel_labels, info.channel_labels);
+            assert_eq!(parsed.id, info.id);
+        }
     }
 }
