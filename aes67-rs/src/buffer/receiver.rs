@@ -227,7 +227,11 @@ mod monitoring {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::formats::{AudioFormat, FrameFormat, SampleFormat};
+    use crate::{
+        formats::{AudioFormat, FrameFormat, SampleFormat},
+        legs::Legs,
+        receiver::config::ReceiverLeg,
+    };
 
     const INGRESS_TIME: Frames = 1_000_000;
 
@@ -242,8 +246,10 @@ mod test {
                     sample_format: SampleFormat::L24,
                 },
             },
-            source: ([239, 69, 67, 1], 5004).into(),
-            origin_ip: [192, 168, 1, 1].into(),
+            legs: Legs::single(ReceiverLeg {
+                source: ([239, 69, 67, 1], 5004).into(),
+                origin_ip: [192, 168, 1, 1].into(),
+            }),
             rtp_offset: 0,
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
             link_offset: "4".parse().expect("valid link offset"),

@@ -19,6 +19,7 @@ pub mod buffer;
 pub mod config;
 pub mod error;
 pub mod formats;
+pub mod legs;
 pub mod monitoring;
 pub mod nic;
 pub mod receiver;

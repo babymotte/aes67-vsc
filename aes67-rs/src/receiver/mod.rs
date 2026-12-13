@@ -24,7 +24,8 @@ pub mod config;
 
 use crate::{
     buffer::receiver::{ReceiverBufferProducer, receiver_buffer_channel},
-    error::ReceiverInternalResult,
+    error::{ConfigError, ReceiverInternalResult},
+    legs::Legs,
     monitoring::{Monitoring, ReceiverState, RxStats},
     receiver::{
         api::{ReceiverApi, ReceiverApiMessage},
@@ -59,7 +60,7 @@ pub(crate) async fn start_receiver(
     app_id: String,
     id: String,
     label: String,
-    iface: NetworkInterface,
+    nics: Legs<NetworkInterface>,
     config: ReceiverConfig,
     clock: Clock,
     monitoring: Monitoring,
@@ -68,7 +69,10 @@ pub(crate) async fn start_receiver(
     let receiver_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
     let (tx, rx) = receiver_buffer_channel(config.clone(), monitoring.clone());
-    let socket = create_rx_socket(&config, iface)?;
+    if config.legs.is_redundant() {
+        return Err(ConfigError::RedundancyNotSupported.into());
+    }
+    let socket = create_rx_socket(config.legs.primary.source, nics.primary)?;
 
     let subsystem_name = id.clone();
     let subsystem = async move |s: Subsystem| {
@@ -222,7 +226,7 @@ impl Receiver {
         addr: SocketAddr,
         media_time_at_reception: u64,
     ) -> ReceiverInternalResult<()> {
-        if addr.ip() != self.config.origin_ip {
+        if addr.ip() != self.config.legs.primary.origin_ip {
             self.report_packet_from_wrong_sender(addr);
             return Ok(());
         }
@@ -479,6 +483,7 @@ mod monitoring {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::receiver::config::ReceiverLeg;
 
     /// The stop request is handled on the receiver thread, which is not a runtime thread; stopping must
     /// not panic there.
@@ -523,8 +528,10 @@ mod test {
                     sample_format: SampleFormat::L24,
                 },
             },
-            source,
-            origin_ip: [127, 0, 0, 1].into(),
+            legs: Legs::single(ReceiverLeg {
+                source,
+                origin_ip: [127, 0, 0, 1].into(),
+            }),
             rtp_offset: 0,
             channel_labels: vec![],
             link_offset: "4".parse().expect("valid link offset"),
@@ -541,7 +548,7 @@ mod test {
                     "app".to_owned(),
                     ID.to_owned(),
                     "test".to_owned(),
-                    iface,
+                    Legs::single(iface),
                     config,
                     Clock::System(UnixMediaClock::system_clock(48_000)),
                     Monitoring::disconnected(),

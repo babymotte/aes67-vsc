@@ -22,8 +22,9 @@ use crate::{
     buffer::sender::{
         OutgoingPacketPointer, OutgoingPackets, SenderBufferConsumer, sender_buffer_channel,
     },
-    error::{SenderInternalError, SenderInternalResult, WrappedRtpPacketBuildError},
+    error::{ConfigError, SenderInternalError, SenderInternalResult, WrappedRtpPacketBuildError},
     formats::{Frames, frames_to_duration, rtp_header_len},
+    legs::Legs,
     monitoring::Monitoring,
     sender::{
         api::{SenderApi, SenderApiMessage},
@@ -56,7 +57,7 @@ pub(crate) async fn start_sender(
     app_id: String,
     id: String,
     label: String,
-    iface: NetworkInterface,
+    nics: Legs<NetworkInterface>,
     config: SenderConfig,
     monitoring: Monitoring,
     subsys: &Subsystem,
@@ -67,8 +68,11 @@ pub(crate) async fn start_sender(
     let sender_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
     let (tx, rx) = sender_buffer_channel(config.clone(), 5);
-    let target = config.target;
-    let socket = create_tx_socket(target, iface)?;
+    if config.legs.is_redundant() {
+        return Err(ConfigError::RedundancyNotSupported.into());
+    }
+    let target = config.legs.primary.target;
+    let socket = create_tx_socket(target, nics.primary)?;
 
     let subsystem_name = id.clone();
     let subsystem = async move |s: Subsystem| {
@@ -307,7 +311,12 @@ fn max_rtp_packet_size(target: SocketAddr) -> usize {
 /// Check that packets with the configured format and packet time fit into a single UDP datagram.
 fn check_packet_size(config: &SenderConfig) -> SenderInternalResult<()> {
     let size = rtp_header_len() + config.send_buffer_len();
-    let max = max_rtp_packet_size(config.target);
+    // packets must fit on every leg
+    let max = config
+        .legs
+        .iter()
+        .map(|(_, leg)| max_rtp_packet_size(leg.target))
+        .fold(usize::MAX, usize::min);
     if size > max {
         return Err(SenderInternalError::MaxMTUExceeded { size, max });
     }
@@ -343,6 +352,7 @@ fn pacing(frames_to_packet: i64, ptime_frames: Frames, max_lead_frames: Frames) 
 #[cfg(test)]
 mod pacing_test {
     use super::*;
+    use crate::sender::config::SenderLeg;
 
     #[test]
     fn packet_size_is_checked_against_udp_limits() {
@@ -356,7 +366,9 @@ mod pacing_test {
                     sample_format: crate::formats::SampleFormat::L24,
                 },
             },
-            target: ([239, 69, 67, 1], 5004).into(),
+            legs: Legs::single(SenderLeg {
+                target: ([239, 69, 67, 1], 5004).into(),
+            }),
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec![],
@@ -377,13 +389,28 @@ mod pacing_test {
         config.audio_format.frame_format.channels = 81;
         config.packet_time = "0.125".parse().expect("valid packet time");
         assert!(check_packet_size(&config).is_ok());
-        config.target = "[ff02::1]:5004".parse().expect("valid address");
+        config.legs.primary.target = "[ff02::1]:5004".parse().expect("valid address");
         assert!(matches!(
             check_packet_size(&config),
             Err(SenderInternalError::MaxMTUExceeded {
                 size: 1470,
                 max: 1452
             })
+        ));
+
+        // packets must fit on every leg
+        let v4 = SenderLeg {
+            target: ([239, 69, 67, 1], 5004).into(),
+        };
+        let v6 = SenderLeg {
+            target: "[ff02::1]:5004".parse().expect("valid address"),
+        };
+        config.legs = Legs::redundant(v4, v4);
+        assert!(check_packet_size(&config).is_ok());
+        config.legs = Legs::redundant(v4, v6);
+        assert!(matches!(
+            check_packet_size(&config),
+            Err(SenderInternalError::MaxMTUExceeded { max: 1452, .. })
         ));
     }
 
@@ -458,6 +485,7 @@ mod monitoring {
 #[cfg(test)]
 mod realtime_test {
     use super::*;
+    use crate::sender::config::SenderLeg;
     use crate::{
         formats::{AudioFormat, FrameFormat, SampleFormat},
         time::UnixMediaClock,
@@ -505,7 +533,9 @@ mod realtime_test {
                     sample_format: SampleFormat::L24,
                 },
             },
-            target: receiver.local_addr().expect("address"),
+            legs: Legs::single(SenderLeg {
+                target: receiver.local_addr().expect("address"),
+            }),
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec![],
@@ -530,7 +560,7 @@ mod realtime_test {
                     "app".to_owned(),
                     "tx".to_owned(),
                     "test".to_owned(),
-                    iface,
+                    Legs::single(iface),
                     config,
                     Monitoring::disconnected(),
                     &s,
@@ -599,7 +629,9 @@ mod realtime_test {
                     sample_format: SampleFormat::L24,
                 },
             },
-            target: receiver.local_addr().expect("address"),
+            legs: Legs::single(SenderLeg {
+                target: receiver.local_addr().expect("address"),
+            }),
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec![],
@@ -616,7 +648,7 @@ mod realtime_test {
                     "app".to_owned(),
                     ID.to_owned(),
                     "test".to_owned(),
-                    iface,
+                    Legs::single(iface),
                     config,
                     Monitoring::disconnected(),
                     &s,
@@ -691,7 +723,7 @@ mod realtime_test {
                     sample_format: SampleFormat::L24,
                 },
             },
-            target,
+            legs: Legs::single(SenderLeg { target }),
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
@@ -709,7 +741,7 @@ mod realtime_test {
                     "app".to_owned(),
                     "tx".to_owned(),
                     "test".to_owned(),
-                    iface,
+                    Legs::single(iface),
                     config,
                     Monitoring::disconnected(),
                     &s,

@@ -18,7 +18,6 @@
 use crate::{
     config::SocketConfig,
     error::{ConfigResult, ReceiverInternalResult, SenderInternalResult},
-    receiver::config::ReceiverConfig,
 };
 use miette::{IntoDiagnostic, Result};
 use pnet::datalink::NetworkInterface;
@@ -68,20 +67,17 @@ pub fn init_tcp_socket(bind_addr: IpAddr, port: u16, config: SocketConfig) -> Re
 
 #[instrument]
 pub fn create_rx_socket(
-    config: &ReceiverConfig,
+    source: SocketAddr,
     iface: NetworkInterface,
 ) -> ReceiverInternalResult<UdpSocket> {
-    Ok(try_create_rx_socket(config, iface)?)
+    Ok(try_create_rx_socket(source, iface)?)
 }
 
-fn try_create_rx_socket(
-    config: &ReceiverConfig,
-    iface: NetworkInterface,
-) -> ConfigResult<UdpSocket> {
+fn try_create_rx_socket(source: SocketAddr, iface: NetworkInterface) -> ConfigResult<UdpSocket> {
     // TODO for unicast addresses check if the IP exists on this machine and reject otherwise
     // TODO for IPv4 check if the TTL allows packets to reach this machine and reject otherwise
 
-    let socket = match &config.source {
+    let socket = match &source {
         SocketAddr::V4(addr) => create_ipv4_rx_socket(*addr.ip(), iface, addr.port())?,
         SocketAddr::V6(addr) => create_ipv6_rx_socket(*addr.ip(), iface, addr.port())?,
     };

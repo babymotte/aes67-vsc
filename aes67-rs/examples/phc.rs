@@ -17,7 +17,8 @@
 
 use aes67_rs::{
     formats::{AudioFormat, FrameFormat, SampleFormat},
-    time::{ClockMode, ClockNic, MediaClock, Ptp4lSockets, get_primary_clock},
+    legs::Legs,
+    time::{ClockMode, MediaClock, PhcNic, get_primary_clock},
 };
 use miette::IntoDiagnostic;
 use std::{env, io, thread, time::Duration};
@@ -72,8 +73,7 @@ async fn run(subsys: Subsystem) -> miette::Result<()> {
     let mut phc_clock = get_primary_clock(
         "phc_clock".into(),
         Some(ClockMode::Phc {
-            nic: ClockNic::NonRedundant(nic.to_owned()),
-            ptp4l_sockets: Ptp4lSockets::default(),
+            nics: Legs::single(PhcNic::new(nic.clone())),
             subsys: &subsys,
         }),
         audio_format.sample_rate,
@@ -83,7 +83,7 @@ async fn run(subsys: Subsystem) -> miette::Result<()> {
     let mut statime_clock = get_primary_clock(
         "statime_clock".into(),
         Some(ClockMode::Internal {
-            nic: ClockNic::NonRedundant(nic.to_owned()),
+            nics: Legs::single(nic.to_owned()),
             wb: wb.clone(),
         }),
         audio_format.sample_rate,

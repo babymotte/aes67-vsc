@@ -180,6 +180,7 @@ mod test {
         formats::{AudioFormat, FrameFormat, SampleFormat, SampleReader},
         sender::config::SenderConfig,
     };
+    use crate::{legs::Legs, sender::config::SenderLeg};
 
     fn sender() -> (SenderApi, SenderBufferConsumer) {
         let config = SenderConfig {
@@ -192,7 +193,9 @@ mod test {
                     sample_format: SampleFormat::L24,
                 },
             },
-            target: ([239, 69, 67, 1], 5004).into(),
+            legs: Legs::single(SenderLeg {
+                target: ([239, 69, 67, 1], 5004).into(),
+            }),
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],

@@ -31,6 +31,7 @@ use crate::time::statime::StatimePtpMediaClock;
 use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockError, ClockResult},
     formats::{Frames, FramesPerSecond},
+    legs::Legs,
     nic::{find_clock_nic_with_name, phc_device_for_interface},
     time::{
         phc::{PhcClock, Ptp4lInstance},
@@ -76,7 +77,7 @@ static CLOCKS: Mutex<Option<CachedClocks>> = Mutex::new(None);
 
 struct CachedClocks {
     key: ClockKey,
-    clocks: Clocks,
+    clocks: Legs<Clock>,
 }
 
 /// The parts of a clock configuration that determine which clock is created.
@@ -86,14 +87,13 @@ enum ClockKey {
         sample_rate: FramesPerSecond,
     },
     Phc {
-        nic: ClockNic,
-        ptp4l_sockets: Ptp4lSockets,
+        nics: Legs<PhcNic>,
         sample_rate: FramesPerSecond,
     },
     #[cfg(feature = "statime")]
     Internal {
         app_name: String,
-        nic: ClockNic,
+        nics: Legs<String>,
         sample_rate: FramesPerSecond,
     },
 }
@@ -104,17 +104,14 @@ impl ClockKey {
     fn new(app_name: &str, mode: &Option<ClockMode>, sample_rate: FramesPerSecond) -> Self {
         match mode {
             None | Some(ClockMode::System) => ClockKey::System { sample_rate },
-            Some(ClockMode::Phc {
-                nic, ptp4l_sockets, ..
-            }) => ClockKey::Phc {
-                nic: nic.clone(),
-                ptp4l_sockets: ptp4l_sockets.clone(),
+            Some(ClockMode::Phc { nics, .. }) => ClockKey::Phc {
+                nics: nics.clone(),
                 sample_rate,
             },
             #[cfg(feature = "statime")]
-            Some(ClockMode::Internal { nic, .. }) => ClockKey::Internal {
+            Some(ClockMode::Internal { nics, .. }) => ClockKey::Internal {
                 app_name: app_name.to_owned(),
-                nic: nic.clone(),
+                nics: nics.clone(),
                 sample_rate,
             },
         }
@@ -127,49 +124,40 @@ pub type PtpTimestamp = Timestamp;
 pub enum ClockMode<'a> {
     System,
     Phc {
-        nic: ClockNic,
-        /// Management sockets of the ptp4l instances synchronizing the PHCs
-        ptp4l_sockets: Ptp4lSockets,
+        nics: Legs<PhcNic>,
         subsys: &'a Subsystem,
     },
     #[cfg(feature = "statime")]
     Internal {
-        nic: ClockNic,
+        nics: Legs<String>,
         wb: Worterbuch,
     },
 }
 
-#[derive(Debug, Clone)]
-pub enum Clocks {
-    NonRedundant(Clock),
-    Redundant { primary: Clock, secondary: Clock },
+/// A NIC whose PHC is synchronized by an external ptp4l instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhcNic {
+    /// The name of the network interface.
+    pub name: String,
+    /// Path of the management socket of the ptp4l instance synchronizing the PHC. `None` uses
+    /// `/run/ptp4lro-<interface>` if it exists, otherwise ptp4l's default read-only socket. When several
+    /// ptp4l instances run on the same machine, each needs its own socket, e.g.
+    /// `--uds_ro_address /run/ptp4lro-<interface>`.
+    pub ptp4l_socket: Option<PathBuf>,
 }
 
-impl Clocks {
-    fn is_tracking(&self) -> bool {
-        match self {
-            Clocks::NonRedundant(clock) => clock.is_tracking(),
-            Clocks::Redundant { primary, secondary } => {
-                primary.is_tracking() && secondary.is_tracking()
-            }
+impl PhcNic {
+    /// A NIC whose ptp4l instance's management socket is looked up automatically.
+    pub fn new(name: impl Into<String>) -> Self {
+        PhcNic {
+            name: name.into(),
+            ptp4l_socket: None,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClockNic {
-    NonRedundant(String),
-    Redundant { primary: String, secondary: String },
-}
-
-/// Paths of the management sockets of the ptp4l instances synchronizing the PHCs of the primary and
-/// secondary NIC. `None` uses `/run/ptp4lro-<interface>` if it exists, otherwise ptp4l's default read-only
-/// socket. When several ptp4l instances run on the same machine, each needs its own socket, e.g.
-/// `--uds_ro_address /run/ptp4lro-<interface>`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Ptp4lSockets {
-    pub primary: Option<PathBuf>,
-    pub secondary: Option<PathBuf>,
+fn all_tracking(clocks: &Legs<Clock>) -> bool {
+    clocks.iter().all(|(_, clock)| clock.is_tracking())
 }
 
 #[derive(
@@ -380,10 +368,7 @@ pub fn get_primary_clock(
     ptp_mode: Option<ClockMode>,
     sample_rate: FramesPerSecond,
 ) -> ClockCreationResult<Clock> {
-    Ok(match get_clocks(app_name, ptp_mode, sample_rate)? {
-        Clocks::NonRedundant(clock) => clock,
-        Clocks::Redundant { primary, .. } => primary,
-    })
+    Ok(get_clocks(app_name, ptp_mode, sample_rate)?.primary)
 }
 
 /// Get the secondary clock for the given configuration, see [`get_primary_clock`]. Without a redundant
@@ -393,22 +378,20 @@ pub fn get_secondary_clock(
     ptp_mode: Option<ClockMode>,
     sample_rate: FramesPerSecond,
 ) -> ClockCreationResult<Clock> {
-    Ok(match get_clocks(app_name, ptp_mode, sample_rate)? {
-        Clocks::NonRedundant(clock) => clock,
-        Clocks::Redundant { secondary, .. } => secondary,
-    })
+    let clocks = get_clocks(app_name, ptp_mode, sample_rate)?;
+    Ok(clocks.secondary.unwrap_or(clocks.primary))
 }
 
 fn get_clocks(
     app_name: String,
     ptp_mode: Option<ClockMode>,
     sample_rate: FramesPerSecond,
-) -> ClockCreationResult<Clocks> {
+) -> ClockCreationResult<Legs<Clock>> {
     let key = ClockKey::new(&app_name, &ptp_mode, sample_rate);
     let mut cache = CLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
 
     if let Some(cached) = cache.as_ref() {
-        if cached.key == key && cached.clocks.is_tracking() {
+        if cached.key == key && all_tracking(&cached.clocks) {
             return Ok(cached.clocks.clone());
         }
         // the internal PTP clock holds the PTP ports for the rest of the process' lifetime, a second
@@ -432,58 +415,42 @@ fn create_clocks(
     app_name: String,
     ptp_mode: Option<ClockMode>,
     sample_rate: FramesPerSecond,
-) -> ClockCreationResult<Clocks> {
+) -> ClockCreationResult<Legs<Clock>> {
     match ptp_mode {
-        Some(ClockMode::System) => create_system_clock(sample_rate)
+        None | Some(ClockMode::System) => create_system_clock(sample_rate)
             .map(Clock::System)
-            .map(Clocks::NonRedundant),
-        Some(ClockMode::Phc {
-            nic,
-            ptp4l_sockets,
-            subsys,
-        }) => match nic {
-            ClockNic::NonRedundant(nic) => {
-                create_phc_clock(subsys, sample_rate, nic, ptp4l_sockets.primary)
-                    .map(Clock::Phc)
-                    .map(Clocks::NonRedundant)
-            }
-            ClockNic::Redundant { primary, secondary } => {
-                let primary = create_phc_clock(subsys, sample_rate, primary, ptp4l_sockets.primary)
-                    .map(Clock::Phc)?;
-                let secondary =
-                    create_phc_clock(subsys, sample_rate, secondary, ptp4l_sockets.secondary)
-                        .map(Clock::Phc)?;
-                Ok(Clocks::Redundant { primary, secondary })
-            }
-        },
+            .map(Legs::single),
+        Some(ClockMode::Phc { nics, subsys }) => nics.try_map(|nic| {
+            create_phc_clock(subsys, sample_rate, nic.name, nic.ptp4l_socket).map(Clock::Phc)
+        }),
         #[cfg(feature = "statime")]
-        Some(ClockMode::Internal { nic, wb }) => match nic {
-            ClockNic::NonRedundant(nic) => {
-                create_statime_clock(topic!(app_name, "clock"), sample_rate, wb, nic)
+        Some(ClockMode::Internal { nics, wb }) => {
+            let redundant = nics.is_redundant();
+            let primary = create_statime_clock(
+                if redundant {
+                    topic!(app_name, "clock", "primary")
+                } else {
+                    topic!(app_name, "clock")
+                },
+                sample_rate,
+                wb.clone(),
+                nics.primary,
+            )
+            .map(Clock::Statime)?;
+            let secondary = nics
+                .secondary
+                .map(|nic| {
+                    create_statime_clock(
+                        topic!(app_name, "clock", "secondary"),
+                        sample_rate,
+                        wb,
+                        nic,
+                    )
                     .map(Clock::Statime)
-                    .map(Clocks::NonRedundant)
-            }
-            ClockNic::Redundant { primary, secondary } => {
-                let primary = create_statime_clock(
-                    topic!(app_name, "clock", "primary"),
-                    sample_rate,
-                    wb.clone(),
-                    primary,
-                )
-                .map(Clock::Statime)?;
-                let secondary = create_statime_clock(
-                    topic!(app_name, "clock", "secondary"),
-                    sample_rate,
-                    wb.clone(),
-                    secondary,
-                )
-                .map(Clock::Statime)?;
-                Ok(Clocks::Redundant { primary, secondary })
-            }
-        },
-        None => create_system_clock(sample_rate)
-            .map(Clock::System)
-            .map(Clocks::NonRedundant),
+                })
+                .transpose()?;
+            Ok(Legs { primary, secondary })
+        }
     }
 }
 
@@ -580,8 +547,7 @@ mod test {
             let failed = get_primary_clock(
                 "test".to_owned(),
                 Some(ClockMode::Phc {
-                    nic: ClockNic::NonRedundant("no-such-nic".to_owned()),
-                    ptp4l_sockets: Ptp4lSockets::default(),
+                    nics: Legs::single(PhcNic::new("no-such-nic")),
                     subsys: &s,
                 }),
                 48_000,
@@ -612,8 +578,7 @@ mod test {
         let nic_clone = nic.clone();
         in_root(async move |s| {
             let mode = || ClockMode::Phc {
-                nic: ClockNic::NonRedundant(nic_clone.clone()),
-                ptp4l_sockets: Ptp4lSockets::default(),
+                nics: Legs::single(PhcNic::new(nic_clone.clone())),
                 subsys: &s,
             };
             let Clock::Phc(a) =
@@ -639,8 +604,7 @@ mod test {
             let Clock::Phc(replacement) = get_primary_clock(
                 "test".to_owned(),
                 Some(ClockMode::Phc {
-                    nic: ClockNic::NonRedundant(nic),
-                    ptp4l_sockets: Ptp4lSockets::default(),
+                    nics: Legs::single(PhcNic::new(nic)),
                     subsys: &s,
                 }),
                 48_000,
@@ -668,11 +632,10 @@ mod test {
             let clock = get_primary_clock(
                 "test".to_owned(),
                 Some(ClockMode::Phc {
-                    nic: ClockNic::NonRedundant(nic),
-                    ptp4l_sockets: Ptp4lSockets {
-                        primary: socket,
-                        secondary: None,
-                    },
+                    nics: Legs::single(PhcNic {
+                        name: nic,
+                        ptp4l_socket: socket,
+                    }),
                     subsys: &s,
                 }),
                 48_000,

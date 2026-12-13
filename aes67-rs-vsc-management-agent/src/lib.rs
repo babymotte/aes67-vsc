@@ -33,17 +33,20 @@ use aes67_rs::{
     config::{Config, PtpMode, adjust_labels_for_channel_count},
     error::{ConfigError, VscApiError, VscApiResult},
     formats::{AudioFormat, FrameFormat, Seconds, Session, SessionId},
+    legs::Legs,
     monitoring::{Monitoring, MonitoringBackend},
     nic::find_nic_with_name,
     receiver::{
         api::ReceiverApi,
-        config::{PartialReceiverConfig, ReceiverConfig, RefClk, SessionInfo},
+        config::{
+            PartialReceiverConfig, ReceiverConfig, ReceiverLeg, RefClk, SessionInfo, SessionLeg,
+        },
     },
     sender::{
         api::SenderApi,
-        config::{PartialSenderConfig, SenderConfig},
+        config::{PartialSenderConfig, SenderConfig, SenderLeg},
     },
-    time::{Clock, ClockMode, ClockNic, Ptp4lSockets, PtpStatus, get_primary_clock},
+    time::{Clock, ClockMode, PhcNic, PtpStatus, get_primary_clock},
     vsc::VirtualSoundCardApi,
 };
 use aes67_rs_discovery::{DiscoveryApi, start_discovery};
@@ -370,22 +373,21 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         let clock_mode = config.ptp.map(|ptp| match ptp {
             PtpMode::System => ClockMode::System,
             PtpMode::Phc { nic, ptp4l_socket } => ClockMode::Phc {
-                nic: ClockNic::NonRedundant(nic),
-                ptp4l_sockets: Ptp4lSockets {
-                    primary: ptp4l_socket,
-                    secondary: None,
-                },
+                nics: Legs::single(PhcNic {
+                    name: nic,
+                    ptp4l_socket,
+                }),
                 subsys: &self.subsys,
             },
             PtpMode::Internal { nic } => ClockMode::Internal {
-                nic: ClockNic::NonRedundant(nic),
+                nics: Legs::single(nic),
                 wb: wb.clone(),
             },
         });
         let clock = get_primary_clock(name.clone(), clock_mode, config.audio.sample_rate)?;
         self.watch_ptp_status(&clock).await;
 
-        let audio_nic = find_nic_with_name(&config.audio.nic)?;
+        let audio_nics = Legs::single(find_nic_with_name(&config.audio.nic)?);
 
         self.discovery
             .start_sap_discovery(config.audio.nic.clone())
@@ -396,7 +398,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             &self.subsys,
             MonitoringBackend::Worterbuch(wb),
             clock,
-            audio_nic,
+            audio_nics,
         )
         .await?;
 
@@ -548,11 +550,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         let mut config = PartialSenderConfig::default();
 
         if let Some(multicast_address) = self.get_free_multicast_address(id).await? {
-            let multicast_address = SocketAddr::new(
-                multicast_address,
-                config.target.map(|a| a.port()).unwrap_or(5004),
-            );
-            config.target = Some(multicast_address);
+            let port = config
+                .legs
+                .map(|legs| legs.primary.target.port())
+                .unwrap_or(5004);
+            let target = SocketAddr::new(multicast_address, port);
+            config.legs = Some(Legs::single(SenderLeg { target }));
         }
 
         self.publish_sender_config(id, &config).await?;
@@ -794,7 +797,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 )
                 .await?;
         }
-        if let Some(target) = &config.target {
+        if let Some(Legs {
+            primary: SenderLeg { target },
+            ..
+        }) = &config.legs
+        {
             // IP was already set while finding a  free multicast address
             self.wb
                 .set_async(
@@ -915,7 +922,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 "sender destination port not configured",
             )
             .await?;
-        let target = SocketAddr::new(target_ip, target_port);
+        let legs = Legs::single(SenderLeg {
+            target: SocketAddr::new(target_ip, target_port),
+        });
         let payload_type = self
             .config_param(
                 topic!(self.app_id, "config", "tx", id, "payloadType"),
@@ -933,7 +942,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             id,
             label,
             audio_format,
-            target,
+            legs,
             payload_type,
             channel_labels,
             packet_time,
@@ -969,7 +978,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 )
                 .await?;
         }
-        if let Some(source) = &config.source {
+        if let Some(Legs {
+            primary: ReceiverLeg { source, origin_ip },
+            ..
+        }) = &config.legs
+        {
             self.wb
                 .set_async(
                     topic!(self.app_id, "config", "rx", id, "sourceIP"),
@@ -982,8 +995,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                     source.port(),
                 )
                 .await?;
-        }
-        if let Some(origin_ip) = &config.origin_ip {
             self.wb
                 .set_async(
                     topic!(self.app_id, "config", "rx", id, "originIP"),
@@ -1108,8 +1119,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             label,
             link_offset,
             rtp_offset,
-            source,
-            origin_ip,
+            legs: Legs::single(ReceiverLeg { source, origin_ip }),
         };
         Ok(config)
     }
@@ -1145,8 +1155,8 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         let id = Session { id, version };
         let name = config.label.clone();
-        let destination_ip = config.target.ip();
-        let destination_port = config.target.port();
+        let destination_ip = config.legs.primary.target.ip();
+        let destination_port = config.legs.primary.target.port();
         let channels = config.audio_format.frame_format.channels;
         let sample_format = config.audio_format.frame_format.sample_format;
         let sample_rate = config.audio_format.sample_rate;
@@ -1160,17 +1170,19 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         Ok(SessionInfo {
             id,
             name,
-            destination_ip,
-            destination_port,
+            legs: Legs::single(SessionLeg {
+                destination_ip,
+                destination_port,
+                origin_ip,
+                refclk,
+            }),
             channels,
             sample_format,
             sample_rate,
             packet_time,
-            origin_ip,
             channel_labels,
             rtp_offset,
             payload_type,
-            refclk,
         })
     }
 
@@ -1218,7 +1230,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             .pget::<SessionInfo>(topic!(self.app_id, "discovery", "sessions", "?", "config"))
             .await?
             .into_iter()
-            .map(|kvp| kvp.value.destination_ip)
+            .flat_map(|kvp| {
+                let legs = kvp.value.legs;
+                [Some(legs.primary), legs.secondary]
+            })
+            .flatten()
+            .map(|leg| leg.destination_ip)
             .collect();
 
         let assigned_ips: Vec<IpAddr> = self

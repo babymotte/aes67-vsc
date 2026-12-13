@@ -399,9 +399,7 @@ impl ReceiverStats {
         };
         debug!(
             "{}: Received packet from wrong sender: {} (expected {})",
-            self.id,
-            ip,
-            desc.source.ip()
+            self.id, ip, desc.legs.primary.origin_ip
         );
         // TODO collect stats + publish
     }

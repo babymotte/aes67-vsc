@@ -22,6 +22,7 @@ use crate::{
         self, AudioFormat, FrameFormat, Frames, FramesPerSecond, MilliSeconds, MutableDuration,
         SampleFormat, Seconds, Session, SessionId,
     },
+    legs::Legs,
     time::{ClockIdentity, MICROS_PER_MILLI_F},
 };
 use core::fmt;
@@ -144,8 +145,7 @@ impl From<(String, String, u32)> for RefClk {
 pub struct PartialReceiverConfig {
     pub label: Option<String>,
     pub audio_format: Option<AudioFormat>,
-    pub source: Option<SocketAddr>,
-    pub origin_ip: Option<IpAddr>,
+    pub legs: Option<Legs<ReceiverLeg>>,
     pub link_offset: Option<MilliSeconds>,
     pub rtp_offset: Option<u32>,
     pub channel_labels: Vec<String>,
@@ -187,11 +187,7 @@ impl PartialReceiverConfig {
                 sample_format: session_info.sample_format,
             },
         });
-        let source = Some(SocketAddr::from((
-            session_info.destination_ip,
-            session_info.destination_port,
-        )));
-        let origin_ip = Some(session_info.origin_ip);
+        let legs = Some(session_info.legs.as_ref().map(ReceiverLeg::from));
         let link_offset = Some(4.0);
         let rtp_offset = Some(session_info.rtp_offset);
         let channel_labels = session_info.channel_labels.clone();
@@ -199,8 +195,7 @@ impl PartialReceiverConfig {
         Self {
             label,
             audio_format,
-            source,
-            origin_ip,
+            legs,
             link_offset,
             rtp_offset,
             channel_labels,
@@ -219,8 +214,7 @@ impl Default for PartialReceiverConfig {
                     sample_format: SampleFormat::L24,
                 },
             }),
-            source: None,
-            origin_ip: None,
+            legs: None,
             link_offset: Some(4.0),
             rtp_offset: Some(0),
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
@@ -234,13 +228,32 @@ pub struct ReceiverConfig {
     pub id: SessionId,
     pub label: String,
     pub audio_format: AudioFormat,
-    pub source: SocketAddr,
-    pub origin_ip: IpAddr,
+    pub legs: Legs<ReceiverLeg>,
     pub rtp_offset: u32,
     pub channel_labels: Vec<String>,
     pub link_offset: MutableDuration,
     #[serde(default)]
     pub delay_calculation_interval: Option<Seconds>,
+}
+
+/// Where one leg of a stream is received from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiverLeg {
+    /// The address the stream is sent to, i.e. the multicast group (or the local unicast address)
+    /// and port to receive from.
+    pub source: SocketAddr,
+    /// The IP address of the sender. Packets from other senders are ignored.
+    pub origin_ip: IpAddr,
+}
+
+impl From<&SessionLeg> for ReceiverLeg {
+    fn from(leg: &SessionLeg) -> Self {
+        ReceiverLeg {
+            source: SocketAddr::new(leg.destination_ip, leg.destination_port),
+            origin_ip: leg.origin_ip,
+        }
+    }
 }
 
 impl ReceiverConfig {
@@ -307,21 +320,32 @@ impl ReceiverConfig {
 pub struct SessionInfo {
     pub id: Session,
     pub name: String,
-    pub destination_ip: IpAddr,
-    pub destination_port: u16,
+    pub legs: Legs<SessionLeg>,
     pub channels: usize,
     pub sample_format: SampleFormat,
     pub sample_rate: FramesPerSecond,
     pub packet_time: MutableDuration,
-    pub origin_ip: IpAddr,
     pub channel_labels: Vec<String>,
     pub rtp_offset: u32,
     pub payload_type: u8,
+}
+
+/// The parts of a session description that differ between the legs of a redundant stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLeg {
+    pub destination_ip: IpAddr,
+    pub destination_port: u16,
+    /// The IP address of the sender on this leg's network.
+    pub origin_ip: IpAddr,
     pub refclk: RefClk,
 }
 
 impl From<&SessionInfo> for SessionDescription {
     fn from(value: &SessionInfo) -> Self {
+        // TODO add the secondary leg (RFC 7104 DUP group)
+        let leg = &value.legs.primary;
+
         let mut sd = SessionDescription {
             version: 0,
             ..Default::default()
@@ -331,12 +355,12 @@ impl From<&SessionInfo> for SessionDescription {
         sd.origin.session_id = value.id.id;
         sd.origin.session_version = value.id.version;
         sd.origin.network_type = "IN".to_owned();
-        sd.origin.address_type = if value.origin_ip.is_ipv4() {
+        sd.origin.address_type = if leg.origin_ip.is_ipv4() {
             "IP4".to_owned()
         } else {
             "IP6".to_owned()
         };
-        sd.origin.unicast_address = value.origin_ip.to_string();
+        sd.origin.unicast_address = leg.origin_ip.to_string();
 
         let name = if value.name.trim().is_empty() {
             value.id.id.to_string()
@@ -366,26 +390,26 @@ impl From<&SessionInfo> for SessionDescription {
         media.media_name = MediaName {
             media: "audio".to_owned(),
             port: RangedPort {
-                value: value.destination_port as isize,
+                value: leg.destination_port as isize,
                 range: None,
             },
             protos: vec!["RTP/AVP".to_owned()],
             formats: vec![value.payload_type.to_string()],
         };
         // IPv4 multicast addresses require a TTL (RFC 8866); unicast and IPv6 addresses must not have one
-        let ttl = match value.destination_ip {
+        let ttl = match leg.destination_ip {
             IpAddr::V4(ip) if ip.is_multicast() => Some(MULTICAST_TTL),
             _ => None,
         };
         media.connection_information = Some(ConnectionInformation {
             network_type: "IN".to_owned(),
-            address_type: if value.destination_ip.is_ipv4() {
+            address_type: if leg.destination_ip.is_ipv4() {
                 "IP4".to_owned()
             } else {
                 "IP6".to_owned()
             },
             address: Some(Address {
-                address: value.destination_ip.to_string(),
+                address: leg.destination_ip.to_string(),
                 ttl,
                 range: None,
             }),
@@ -403,7 +427,7 @@ impl From<&SessionInfo> for SessionDescription {
         ));
         media.attributes.push(Attribute::new(
             "ts-refclk".to_owned(),
-            Some(value.refclk.to_string()),
+            Some(leg.refclk.to_string()),
         ));
         media.attributes.push(Attribute::new(
             "mediaclk".to_owned(),
@@ -564,16 +588,19 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             id: session_id,
             name,
             channels,
-            destination_ip,
-            destination_port,
+            // TODO parse the secondary leg (RFC 7104 DUP group)
+            legs: Legs::single(SessionLeg {
+                destination_ip,
+                destination_port,
+                origin_ip,
+                refclk,
+            }),
             packet_time,
             sample_format: audio_format.frame_format.sample_format,
             sample_rate: audio_format.sample_rate,
-            origin_ip,
             channel_labels,
             rtp_offset,
             payload_type,
-            refclk,
         })
     }
 }
@@ -622,10 +649,12 @@ a=mediaclk:direct=963214424
             let config = PartialReceiverConfig::from_sdp_content(&sdp).expect("valid AES67 SDP");
             assert_eq!(config.label.as_deref(), Some("Stage left I/O"));
             assert_eq!(
-                config.source,
-                Some(SocketAddr::from(([239, 69, 1, 1], 5004)))
+                config.legs,
+                Some(Legs::single(ReceiverLeg {
+                    source: SocketAddr::from(([239, 69, 1, 1], 5004)),
+                    origin_ip: IpAddr::from([192, 168, 1, 1]),
+                }))
             );
-            assert_eq!(config.origin_ip, Some(IpAddr::from([192, 168, 1, 1])));
             assert_eq!(config.rtp_offset, Some(963214424));
             assert_eq!(config.channel_labels, vec!["Left", "Right"]);
             let format = config.audio_format.expect("audio format");
@@ -646,9 +675,12 @@ a=mediaclk:direct=963214424
     #[test]
     fn typical_sdp_is_parsed() {
         let info = parse(TYPICAL).expect("valid AES67 SDP");
-        assert_eq!(info.destination_ip, IpAddr::from([239, 69, 1, 1]));
-        assert_eq!(info.destination_port, 5004);
-        assert_eq!(info.origin_ip, IpAddr::from([192, 168, 1, 1]));
+        assert_eq!(
+            info.legs.primary.destination_ip,
+            IpAddr::from([239, 69, 1, 1])
+        );
+        assert_eq!(info.legs.primary.destination_port, 5004);
+        assert_eq!(info.legs.primary.origin_ip, IpAddr::from([192, 168, 1, 1]));
         assert_eq!(info.payload_type, 97);
         assert_eq!(info.sample_format, SampleFormat::L24);
         assert_eq!(info.sample_rate, 48_000);
@@ -656,7 +688,7 @@ a=mediaclk:direct=963214424
         assert_eq!(info.channel_labels, vec!["Left", "Right"]);
         assert_eq!(info.rtp_offset, 963214424);
         assert_eq!(
-            info.refclk,
+            info.legs.primary.refclk,
             RefClk::Master {
                 standard: "IEEE1588-2008".to_owned(),
                 mac: "39-A7-94-FF-FE-07-CB-D0".to_owned(),
@@ -680,8 +712,11 @@ a=rtpmap:98 L16/96000/4
 a=ptime:0.125
 ";
         let info = parse(sdp).expect("valid SDP");
-        assert_eq!(info.destination_ip, IpAddr::from([192, 168, 1, 3]));
-        assert_eq!(info.refclk, RefClk::Traceable);
+        assert_eq!(
+            info.legs.primary.destination_ip,
+            IpAddr::from([192, 168, 1, 3])
+        );
+        assert_eq!(info.legs.primary.refclk, RefClk::Traceable);
         assert_eq!(info.rtp_offset, 1000);
         // the rtpmap of the first format is used, not the first rtpmap
         assert_eq!(info.payload_type, 98);
@@ -698,7 +733,7 @@ a=ptime:0.125
         );
         let info = parse(&sdp).expect("valid SDP");
         assert_eq!(info.rtp_offset, 963214424);
-        assert!(matches!(info.refclk, RefClk::Master { .. }));
+        assert!(matches!(info.legs.primary.refclk, RefClk::Master { .. }));
     }
 
     #[test]
@@ -708,10 +743,13 @@ a=ptime:0.125
             .replace("IN IP4 192.168.1.1", "IN IP6 fd00::1");
         let info = parse(&sdp).expect("valid SDP");
         assert_eq!(
-            info.destination_ip,
+            info.legs.primary.destination_ip,
             "ff15::1:2".parse::<IpAddr>().expect("ip")
         );
-        assert_eq!(info.origin_ip, "fd00::1".parse::<IpAddr>().expect("ip"));
+        assert_eq!(
+            info.legs.primary.origin_ip,
+            "fd00::1".parse::<IpAddr>().expect("ip")
+        );
     }
 
     #[test]
@@ -749,17 +787,19 @@ a=ptime:0.125
         SessionInfo {
             id: Session { id: 42, version: 7 },
             name: "Test".to_owned(),
-            destination_ip,
-            destination_port: 5004,
+            legs: Legs::single(SessionLeg {
+                destination_ip,
+                destination_port: 5004,
+                origin_ip: IpAddr::from([192, 168, 1, 10]),
+                refclk,
+            }),
             channels: 2,
             sample_format: SampleFormat::L16,
             sample_rate: 48_000,
             packet_time: "1".parse().expect("valid packet time"),
-            origin_ip: IpAddr::from([192, 168, 1, 10]),
             channel_labels: vec!["L".to_owned(), "R".to_owned()],
             rtp_offset: 12345,
             payload_type: 97,
-            refclk,
         }
     }
 
@@ -802,8 +842,8 @@ a=ptime:0.125
             let (text, parsed) = round_trip(&info);
             assert!(text.contains(expected_c), "{text}");
             assert!(text.contains(expected_refclk), "{text}");
-            assert_eq!(parsed.destination_ip, ip);
-            assert_eq!(parsed.refclk, refclk);
+            assert_eq!(parsed.legs.primary.destination_ip, ip);
+            assert_eq!(parsed.legs.primary.refclk, refclk);
             assert_eq!(parsed.sample_format, SampleFormat::L16);
             assert_eq!(parsed.rtp_offset, 12345);
             assert_eq!(parsed.channel_labels, info.channel_labels);

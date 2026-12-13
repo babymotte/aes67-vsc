@@ -15,9 +15,12 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use crate::formats::{
-    AudioFormat, FrameFormat, Frames, MilliSeconds, MutableDuration, PayloadType, SampleFormat,
-    SessionId, SessionVersion,
+use crate::{
+    formats::{
+        AudioFormat, FrameFormat, Frames, MilliSeconds, MutableDuration, PayloadType, SampleFormat,
+        SessionId, SessionVersion,
+    },
+    legs::Legs,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -27,7 +30,7 @@ use std::net::SocketAddr;
 pub struct PartialSenderConfig {
     pub label: Option<String>,
     pub audio_format: Option<AudioFormat>,
-    pub target: Option<SocketAddr>,
+    pub legs: Option<Legs<SenderLeg>>,
     pub payload_type: Option<PayloadType>,
     pub channel_labels: Vec<String>,
     pub packet_time: Option<MilliSeconds>,
@@ -45,7 +48,9 @@ impl Default for PartialSenderConfig {
                     sample_format: SampleFormat::L24,
                 },
             }),
-            target: Some(SocketAddr::from(([239, 69, 67, 1], 5004))),
+            legs: Some(Legs::single(SenderLeg {
+                target: SocketAddr::from(([239, 69, 67, 1], 5004)),
+            })),
             payload_type: Some(98),
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
             packet_time: Some(1.0),
@@ -60,10 +65,18 @@ pub struct SenderConfig {
     pub id: SessionId,
     pub label: String,
     pub audio_format: AudioFormat,
-    pub target: SocketAddr,
+    pub legs: Legs<SenderLeg>,
     pub packet_time: MutableDuration,
     pub payload_type: PayloadType,
     pub channel_labels: Vec<String>,
+}
+
+/// Where one leg of a stream is sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SenderLeg {
+    /// The multicast group (or unicast address) and port the stream is sent to.
+    pub target: SocketAddr,
 }
 
 impl SenderConfig {
