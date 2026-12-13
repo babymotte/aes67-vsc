@@ -50,7 +50,7 @@ use aes67_rs_discovery::{DiscoveryApi, start_discovery};
 use axum::routing::{get, post};
 use axum_server::Handle;
 use miette::{Context, IntoDiagnostic, Result};
-use pnet::{datalink::NetworkInterface, transport::TransportProtocol::Ipv4};
+use pnet::datalink::NetworkInterface;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::{

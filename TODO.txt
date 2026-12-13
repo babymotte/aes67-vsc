@@ -3,6 +3,19 @@ Next steps:
  - move senders (and probably receivers) to their own single-threaded runtime with realtime thread prioriy
 
 Backlog:
+- jack-vsc: drive the audio graph from the PTP clock instead of slewing the JACK clock
+  (currently every slew repeats/drops one sample, i.e. "JACK clock is 1 frames BEHIND")
+  - must work with all clock sources, incl. statime (default for most jack-vsc users)
+  - PHC alone could use PipeWire's built-in support.node.driver (clock.interface), but statime's clock
+    only exists in-process, so jack-vsc itself would have to be the PipeWire graph driver, timing each
+    cycle from aes67-rs' Clock; jack-vsc JACK clients join the driver's node.group, hardware devices
+    become followers resampled by PipeWire
+  - PipeWire only (JACK2 clients cannot drive the graph); adds a libpipewire dependency to jack-vsc
+  - open questions for a prototype: is a pw_stream with the DRIVER flag triggered at PTP-timed
+    instants enough, or is a lower-level node reporting rate_diff needed; does the pipewire crate
+    expose enough or are raw libspa bindings required
+  - alternative if JACK2 support is needed: adaptive resampling in jack-vsc (CPU cost with many
+    channels, a few samples of added latency)
 - check if configured receiver sample rates are consistent with VSC sample rate before starting receiver
 - detect and dynamically react to ptime changes in receivers
 - allow dynamic link offset changes in receivers

@@ -25,7 +25,6 @@ use crate::{
     time::{ClockIdentity, MICROS_PER_MILLI_F},
 };
 use core::fmt;
-use lazy_static::lazy_static;
 use regex::Regex;
 use sdp::{
     MediaDescription, SessionDescription,
@@ -37,18 +36,19 @@ use sdp::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    io::Cursor,
     net::{IpAddr, SocketAddr},
+    sync::LazyLock,
     time::Duration,
 };
 
-lazy_static! {
-    static ref RTPMAP_REGEX: Regex = Regex::new(r"([0-9]+) (.+?[0-9]+)\/([0-9]+)\/([0-9]+)")
-        .expect("no dynammic input, can't fail");
-    static ref MEDIACLK_REGEX: Regex =
-        Regex::new(r"direct=([0-9]+)").expect("no dynammic input, can't fail");
-    static ref CHANNELS_REGEX: Regex =
-        Regex::new(r"([0-9]+) channels: (.+)").expect("no dynammic input, can't fail");
-}
+static RTPMAP_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([0-9]+) (.+?[0-9]+)\/([0-9]+)\/([0-9]+)").expect("no dynamic input, can't fail")
+});
+static MEDIACLK_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"direct=([0-9]+)").expect("no dynamic input, can't fail"));
+static CHANNELS_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([0-9]+) channels: (.+)").expect("no dynamic input, can't fail"));
 
 /// The PTP version AES67 streams are referenced to.
 const DEFAULT_PTP_STANDARD: &str = "IEEE1588-2008";
@@ -160,8 +160,11 @@ impl PartialReceiverConfig {
         it
     }
 
-    pub fn from_sdp_content(_sdp_content: &str) -> Result<Self, ConfigError> {
-        todo!()
+    pub fn from_sdp_content(sdp_content: &str) -> Result<Self, ConfigError> {
+        let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp_content))
+            .map_err(|e| ConfigError::InvalidSdp(e.to_string()))?;
+        let session_info = SessionInfo::try_from(&sd)?;
+        Ok(Self::from_session_info(&session_info))
     }
 
     pub async fn from_sdp_url(sdp_url: &str) -> Result<Self, ConfigError> {
@@ -611,6 +614,31 @@ a=ptime:1
 a=ts-refclk:ptp=IEEE1588-2008:39-A7-94-FF-FE-07-CB-D0:0
 a=mediaclk:direct=963214424
 ";
+
+    #[test]
+    fn receiver_config_is_created_from_sdp_content() {
+        // pasted SDP often has plain line feeds
+        for sdp in [TYPICAL.to_owned(), TYPICAL.replace('\n', "\r\n")] {
+            let config = PartialReceiverConfig::from_sdp_content(&sdp).expect("valid AES67 SDP");
+            assert_eq!(config.label.as_deref(), Some("Stage left I/O"));
+            assert_eq!(config.source, Some(SocketAddr::from(([239, 69, 1, 1], 5004))));
+            assert_eq!(config.origin_ip, Some(IpAddr::from([192, 168, 1, 1])));
+            assert_eq!(config.rtp_offset, Some(963214424));
+            assert_eq!(config.channel_labels, vec!["Left", "Right"]);
+            let format = config.audio_format.expect("audio format");
+            assert_eq!(format.sample_rate, 48_000);
+            assert_eq!(format.frame_format.channels, 2);
+            assert_eq!(format.frame_format.sample_format, SampleFormat::L24);
+        }
+    }
+
+    #[test]
+    fn invalid_sdp_content_is_an_error() {
+        assert!(matches!(
+            PartialReceiverConfig::from_sdp_content("this is not an SDP"),
+            Err(ConfigError::InvalidSdp(_))
+        ));
+    }
 
     #[test]
     fn typical_sdp_is_parsed() {

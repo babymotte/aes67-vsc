@@ -26,6 +26,8 @@ mod ptp4l;
 #[cfg(feature = "statime")]
 mod statime;
 
+#[cfg(feature = "statime")]
+use crate::time::statime::StatimePtpMediaClock;
 use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockError, ClockResult},
     formats::{Frames, FramesPerSecond},
@@ -33,7 +35,6 @@ use crate::{
     time::{
         phc::{PhcClock, Ptp4lInstance},
         ptp4l::ExpectedInterface,
-        statime::StatimePtpMediaClock,
     },
 };
 use clock_steering::{Clock as CSClock, unix::UnixClock};
@@ -98,6 +99,8 @@ enum ClockKey {
 }
 
 impl ClockKey {
+    // the app name only distinguishes internal PTP clocks
+    #[cfg_attr(not(feature = "statime"), allow(unused_variables))]
     fn new(app_name: &str, mode: &Option<ClockMode>, sample_rate: FramesPerSecond) -> Self {
         match mode {
             None | Some(ClockMode::System) => ClockKey::System { sample_rate },
@@ -424,6 +427,7 @@ fn get_clocks(
     Ok(clocks)
 }
 
+#[cfg_attr(not(feature = "statime"), allow(unused_variables))]
 fn create_clocks(
     app_name: String,
     ptp_mode: Option<ClockMode>,

@@ -7,13 +7,11 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 axum = { workspace = true }
-clap = { workspace = true }
 clock-steering = { workspace = true }
-hex = { workspace = true }
-lazy_static = { workspace = true }
+hex = { workspace = true, optional = true }
 libc = { workspace = true }
 miette = { workspace = true }
-pin-project-lite = { workspace = true }
+pin-project-lite = { workspace = true, optional = true }
 pnet = { workspace = true }
 # statime-linux has a dependency on 0.8.5 so we can't use the workspace version here
 rand = { version = "0.8.5", default-features = false, features = [
@@ -34,24 +32,34 @@ statime-linux = { workspace = true, optional = true }
 thiserror = { workspace = true }
 ptp-management = { workspace = true }
 thread-priority = { workspace = true }
-timestamped-socket = { workspace = true }
+timestamped-socket = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "fs"] }
 tokio-metrics = { workspace = true, optional = true }
 tosub = { workspace = true }
-tower-http = { workspace = true }
 tracing = { workspace = true }
 worterbuch-client = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 supports-color = { workspace = true }
 tracing-subscriber = { workspace = true }
 timerfd = { workspace = true }
 
-[lib]
-crate-type = ["lib", "staticlib", "cdylib"]
+[[example]]
+name = "phc"
+# compares the PHC clock with the internal PTP clock
+required-features = ["statime"]
 
 [features]
-statime = ["dep:statime", "statime-linux"]
+# the internal PTP clock publishes its state through worterbuch
+statime = [
+    "dep:statime",
+    "statime-linux",
+    "worterbuch",
+    "dep:hex",
+    "dep:pin-project-lite",
+    "dep:timestamped-socket",
+]
 worterbuch = ["worterbuch-client"]
 tokio-metrics = ["dep:tokio-metrics"]
 default = ["worterbuch", "statime"]

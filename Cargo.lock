@@ -22,10 +22,8 @@ name = "aes67-rs"
 version = "0.1.0"
 dependencies = [
  "axum",
- "clap",
  "clock-steering",
  "hex",
- "lazy_static",
  "libc",
  "miette",
  "pin-project-lite",
@@ -51,7 +49,6 @@ dependencies = [
  "tokio",
  "tokio-metrics",
  "tosub",
- "tower-http 0.6.11",
  "tracing",
  "tracing-subscriber",
  "worterbuch-client",
@@ -101,7 +98,6 @@ dependencies = [
  "dirs",
  "dotenvy",
  "jack",
- "lazy_static",
  "miette",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -4406,7 +4402,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 

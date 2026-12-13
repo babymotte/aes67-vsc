@@ -372,7 +372,16 @@ pub trait GetErrorCode {
 
 impl GetErrorCode for ConfigError {
     fn error_code(&self) -> u8 {
-        todo!()
+        let code = match self {
+            ConfigError::YamlError(_) => ErrorCode::YamlError,
+            ConfigError::IoError(_) => ErrorCode::IoError,
+            ConfigError::InvalidSdp(_) => ErrorCode::InvalidSdp,
+            ConfigError::InvalidLocalIP(_) | ConfigError::InvalidIp(_) => ErrorCode::InvalidIp,
+            ConfigError::UnsupportedSampleFormat(_) => ErrorCode::UnknownSampleFormat,
+            ConfigError::InvalidPacketTimeFormat(_) => ErrorCode::ParseError,
+            _ => ErrorCode::Other,
+        };
+        code as u8
     }
 }
 
@@ -400,13 +409,20 @@ impl GetErrorCode for VscApiError {
 
 impl GetErrorCode for ReceiverApiError {
     fn error_code(&self) -> u8 {
-        todo!()
+        match self {
+            ReceiverApiError::Internal(e) => e.error_code(),
+            _ => ErrorCode::ApiError as u8,
+        }
     }
 }
 
 impl GetErrorCode for ReceiverInternalError {
     fn error_code(&self) -> u8 {
-        todo!()
+        match self {
+            ReceiverInternalError::ConfigError(e) => e.error_code(),
+            ReceiverInternalError::IoError(_) => ErrorCode::IoError as u8,
+            _ => ErrorCode::Other as u8,
+        }
     }
 }
 

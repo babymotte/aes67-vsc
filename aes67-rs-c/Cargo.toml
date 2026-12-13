@@ -15,6 +15,10 @@ tosub = { workspace = true }
 tracing = { workspace = true }
 worterbuch-client = { workspace = true }
 
+[lib]
+# "lib" for the header generator
+crate-type = ["lib", "staticlib", "cdylib"]
+
 [features]
 headers = ["safer-ffi/headers"]
 
