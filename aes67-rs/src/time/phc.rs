@@ -43,7 +43,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering, fence},
+        atomic::{AtomicBool, AtomicU64, Ordering, fence},
     },
     time::Duration,
 };
@@ -82,7 +82,9 @@ impl PhcClock {
         let phc = Arc::new(Phc::open(path)?);
 
         info!("Starting PHC clock sync task for {} …", path.display());
-        let sync_phc = phc.clone();
+        // the task only holds a weak reference, so it ends once no clock uses this PHC anymore
+        let sync_phc = Arc::downgrade(&phc);
+        let phc_path = phc.path.clone();
         subsys.spawn(
             format!("phc-clock-sync-{}", path.display()),
             move |s| async move {
@@ -96,14 +98,19 @@ impl PhcClock {
                         _ = interval.tick() => {},
                     }
 
-                    match sync_phc.sync() {
+                    let Some(phc) = sync_phc.upgrade() else {
+                        info!("PHC {phc_path} is no longer in use, stopping sync task.");
+                        break;
+                    };
+
+                    match phc.sync() {
                         Ok(Some(step)) => {
-                            warn!("PHC {} was stepped by {step} ns.", sync_phc.path)
+                            warn!("PHC {phc_path} was stepped by {step} ns.")
                         }
                         Ok(None) => {}
                         Err(e) => {
                             if !failing {
-                                error!("Failed to sample PHC {}: {e}", sync_phc.path);
+                                error!("Failed to sample PHC {phc_path}: {e}");
                             }
                             failing = true;
                             continue;
@@ -111,9 +118,13 @@ impl PhcClock {
                     }
 
                     if failing {
-                        info!("Sampling PHC {} works again.", sync_phc.path);
+                        info!("Sampling PHC {phc_path} works again.");
                         failing = false;
                     }
+                }
+
+                if let Some(phc) = sync_phc.upgrade() {
+                    phc.tracking.store(false, Ordering::Release);
                 }
 
                 Ok::<(), ClockError>(())
@@ -121,6 +132,18 @@ impl PhcClock {
         );
 
         Ok(Self { sample_rate, phc })
+    }
+
+    /// Whether the PHC is still being tracked. Once the sync task has stopped (e.g. because its
+    /// subsystem was shut down), the clock keeps extrapolating from the last sample but no longer
+    /// follows rate changes or steps of the PHC.
+    pub fn is_tracking(&self) -> bool {
+        self.phc.tracking.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_phc_with(&self, other: &PhcClock) -> bool {
+        Arc::ptr_eq(&self.phc, &other.phc)
     }
 }
 
@@ -145,6 +168,7 @@ struct Phc {
     clock_id: clockid_t,
     model: PublishedModel,
     estimator: std::sync::Mutex<Estimator>,
+    tracking: AtomicBool,
 }
 
 impl std::fmt::Debug for Phc {
@@ -171,6 +195,7 @@ impl Phc {
             clock_id,
             model: PublishedModel::new(estimator.model()),
             estimator: std::sync::Mutex::new(estimator),
+            tracking: AtomicBool::new(true),
         })
     }
 

@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io,
     ops::Sub,
-    sync::OnceLock,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 use tosub::Subsystem;
@@ -60,7 +60,50 @@ pub const NANOS_PER_MICRO_F: f64 = 1_000.0;
 pub const MILLIS_PER_SEC_F: f32 = 1_000.0;
 pub const MICROS_PER_SEC_F: f64 = 1_000_000.0;
 
-static CLOCKS: OnceLock<ClockCreationResult<Clocks>> = OnceLock::new();
+/// The clocks created last, together with the configuration they were created for. Clocks are shared
+/// by everything that requests the same configuration; a different configuration replaces them.
+static CLOCKS: Mutex<Option<CachedClocks>> = Mutex::new(None);
+
+struct CachedClocks {
+    key: ClockKey,
+    clocks: Clocks,
+}
+
+/// The parts of a clock configuration that determine which clock is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClockKey {
+    System {
+        sample_rate: FramesPerSecond,
+    },
+    Phc {
+        nic: ClockNic,
+        sample_rate: FramesPerSecond,
+    },
+    #[cfg(feature = "statime")]
+    Internal {
+        app_name: String,
+        nic: ClockNic,
+        sample_rate: FramesPerSecond,
+    },
+}
+
+impl ClockKey {
+    fn new(app_name: &str, mode: &Option<ClockMode>, sample_rate: FramesPerSecond) -> Self {
+        match mode {
+            None | Some(ClockMode::System) => ClockKey::System { sample_rate },
+            Some(ClockMode::Phc { nic, .. }) => ClockKey::Phc {
+                nic: nic.clone(),
+                sample_rate,
+            },
+            #[cfg(feature = "statime")]
+            Some(ClockMode::Internal { nic, .. }) => ClockKey::Internal {
+                app_name: app_name.to_owned(),
+                nic: nic.clone(),
+                sample_rate,
+            },
+        }
+    }
+}
 
 pub type SystemTimestamp = Timestamp;
 pub type PtpTimestamp = Timestamp;
@@ -84,6 +127,18 @@ pub enum Clocks {
     Redundant { primary: Clock, secondary: Clock },
 }
 
+impl Clocks {
+    fn is_tracking(&self) -> bool {
+        match self {
+            Clocks::NonRedundant(clock) => clock.is_tracking(),
+            Clocks::Redundant { primary, secondary } => {
+                primary.is_tracking() && secondary.is_tracking()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClockNic {
     NonRedundant(String),
     Redundant { primary: String, secondary: String },
@@ -162,6 +217,19 @@ pub enum Clock {
     Phc(PhcClock),
     #[cfg(feature = "statime")]
     Statime(StatimePtpMediaClock),
+}
+
+impl Clock {
+    /// Whether the clock still follows its time source. A clock that stopped doing so (e.g. because the
+    /// task tracking it was shut down) is replaced the next time a clock is requested.
+    fn is_tracking(&self) -> bool {
+        match self {
+            Clock::System(_) => true,
+            Clock::Phc(clock) => clock.is_tracking(),
+            #[cfg(feature = "statime")]
+            Clock::Statime(_) => true,
+        }
+    }
 }
 
 impl MediaClock for Clock {
@@ -263,34 +331,62 @@ pub fn get_time(clock_id: clockid_t) -> io::Result<timespec> {
     }
 }
 
+/// Get the primary clock for the given configuration.
+///
+/// Clocks are shared: as long as the configuration stays the same, every call returns the same clock.
+/// Requesting a different configuration creates a new clock; clocks handed out earlier keep working.
+/// Errors are not cached, so a failed attempt (e.g. because the PTP daemon was not running yet) can
+/// simply be repeated.
 pub fn get_primary_clock(
     app_name: String,
     ptp_mode: Option<ClockMode>,
     sample_rate: FramesPerSecond,
 ) -> ClockCreationResult<Clock> {
-    let clock = match CLOCKS
-        .get_or_init(|| create_clocks(app_name, ptp_mode, sample_rate))
-        .to_owned()?
-    {
+    Ok(match get_clocks(app_name, ptp_mode, sample_rate)? {
         Clocks::NonRedundant(clock) => clock,
         Clocks::Redundant { primary, .. } => primary,
-    };
-    Ok(clock)
+    })
 }
 
+/// Get the secondary clock for the given configuration, see [`get_primary_clock`]. Without a redundant
+/// configuration this is the primary clock.
 pub fn get_secondary_clock(
     app_name: String,
     ptp_mode: Option<ClockMode>,
     sample_rate: FramesPerSecond,
 ) -> ClockCreationResult<Clock> {
-    let clock = match CLOCKS
-        .get_or_init(|| create_clocks(app_name, ptp_mode, sample_rate))
-        .to_owned()?
-    {
+    Ok(match get_clocks(app_name, ptp_mode, sample_rate)? {
         Clocks::NonRedundant(clock) => clock,
         Clocks::Redundant { secondary, .. } => secondary,
-    };
-    Ok(clock)
+    })
+}
+
+fn get_clocks(
+    app_name: String,
+    ptp_mode: Option<ClockMode>,
+    sample_rate: FramesPerSecond,
+) -> ClockCreationResult<Clocks> {
+    let key = ClockKey::new(&app_name, &ptp_mode, sample_rate);
+    let mut cache = CLOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+
+    if let Some(cached) = cache.as_ref() {
+        if cached.key == key && cached.clocks.is_tracking() {
+            return Ok(cached.clocks.clone());
+        }
+        // the internal PTP clock holds the PTP ports for the rest of the process' lifetime, a second
+        // one could not be started
+        #[cfg(feature = "statime")]
+        if matches!(cached.key, ClockKey::Internal { .. }) {
+            return Err(ClockCreationError::InternalClockInUse);
+        }
+    }
+
+    let clocks = create_clocks(app_name, ptp_mode, sample_rate)?;
+    *cache = Some(CachedClocks {
+        key,
+        clocks: clocks.clone(),
+    });
+    Ok(clocks)
 }
 
 fn create_clocks(
@@ -378,4 +474,123 @@ fn create_statime_clock(
 
 pub fn to_nanos(tp: timespec) -> i128 {
     tp.tv_sec as i128 * NANOS_PER_SEC as i128 + tp.tv_nsec as i128
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// The clock cache is global, tests using it must not run concurrently.
+    static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn in_root<F>(f: impl FnOnce(Subsystem) -> F + Send + 'static)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        // panics inside the root are caught by it, so completion is reported separately
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = runtime
+            .block_on(
+                tosub::build_root("test")
+                    .catch_no_signals()
+                    .no_shutdown_on_stdin_close()
+                    .with_timeout(Duration::from_secs(1))
+                    .start_raw(async move |s: Subsystem| {
+                        f(s.clone()).await;
+                        done_tx.send(()).ok();
+                        s.request_global_shutdown();
+                        Ok::<(), ClockCreationError>(())
+                    }),
+            )
+            .expect("root ran");
+        done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+    }
+
+    fn media_time(clock: &mut Clock) -> Frames {
+        clock.current_time().expect("time").media_time
+    }
+
+    #[test]
+    fn errors_are_not_cached_and_configuration_changes_are_applied() {
+        let _lock = CACHE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        in_root(async |s| {
+            let failed = get_primary_clock(
+                "test".to_owned(),
+                Some(ClockMode::Phc {
+                    nic: ClockNic::NonRedundant("no-such-nic".to_owned()),
+                    subsys: &s,
+                }),
+                48_000,
+            );
+            assert!(matches!(failed, Err(ClockCreationError::NoSuchNIC(_))));
+
+            // a failed attempt does not prevent creating a clock afterwards
+            let mut clock_48k = get_primary_clock("test".to_owned(), None, 48_000).expect("clock");
+            // a different configuration yields a different clock
+            let mut clock_96k =
+                get_primary_clock("test".to_owned(), Some(ClockMode::System), 96_000)
+                    .expect("clock");
+
+            let ratio = media_time(&mut clock_96k) as f64 / media_time(&mut clock_48k) as f64;
+            assert!((ratio - 2.0).abs() < 1e-6, "{ratio}");
+        });
+    }
+
+    /// Run with `AES67_TEST_PHC_NIC=<interface> cargo test -- --ignored phc_clocks`.
+    #[test]
+    #[ignore = "needs a NIC with a PHC, set AES67_TEST_PHC_NIC"]
+    fn phc_clocks_are_shared_and_replaced_when_no_longer_tracked() {
+        let _lock = CACHE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let nic = std::env::var("AES67_TEST_PHC_NIC").expect("AES67_TEST_PHC_NIC is set");
+
+        let first = Arc::new(Mutex::new(None));
+        let first_clone = first.clone();
+        let nic_clone = nic.clone();
+        in_root(async move |s| {
+            let mode = || ClockMode::Phc {
+                nic: ClockNic::NonRedundant(nic_clone.clone()),
+                subsys: &s,
+            };
+            let Clock::Phc(a) =
+                get_primary_clock("test".to_owned(), Some(mode()), 48_000).expect("clock")
+            else {
+                panic!("not a PHC clock")
+            };
+            let Clock::Phc(b) =
+                get_primary_clock("test".to_owned(), Some(mode()), 48_000).expect("clock")
+            else {
+                panic!("not a PHC clock")
+            };
+            assert!(a.shares_phc_with(&b));
+            assert!(a.is_tracking());
+            *first_clone.lock().expect("lock") = Some(a);
+        });
+
+        // the subsystem running the sync task has shut down
+        let first = first.lock().expect("lock").take().expect("clock");
+        assert!(!first.is_tracking());
+
+        in_root(async move |s| {
+            let Clock::Phc(replacement) = get_primary_clock(
+                "test".to_owned(),
+                Some(ClockMode::Phc {
+                    nic: ClockNic::NonRedundant(nic),
+                    subsys: &s,
+                }),
+                48_000,
+            )
+            .expect("clock") else {
+                panic!("not a PHC clock")
+            };
+            assert!(!replacement.shares_phc_with(&first));
+            assert!(replacement.is_tracking());
+        });
+    }
 }

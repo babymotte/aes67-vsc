@@ -218,6 +218,10 @@ pub enum ClockCreationError {
     GetTime(String, String),
     #[error("NIC {0} has no IP address assigned")]
     NoIPAddressForNIC(String),
+    #[error(
+        "The internal PTP clock is already running with a different configuration; it cannot be replaced without restarting the application."
+    )]
+    InternalClockInUse,
 }
 pub type ClockCreationResult<T> = Result<T, ClockCreationError>;
 
