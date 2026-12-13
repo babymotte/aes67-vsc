@@ -19,9 +19,11 @@ pub mod api;
 pub mod config;
 
 use crate::{
-    buffer::sender::{OutgoingPacketPointer, SenderBufferConsumer, sender_buffer_channel},
+    buffer::sender::{
+        OutgoingPacketPointer, OutgoingPackets, SenderBufferConsumer, sender_buffer_channel,
+    },
     error::{SenderInternalError, SenderInternalResult, WrappedRtpPacketBuildError},
-    formats::{Frames, frames_to_duration},
+    formats::{Frames, frames_to_duration, rtp_header_len},
     monitoring::Monitoring,
     sender::{
         api::{SenderApi, SenderApiMessage},
@@ -29,7 +31,7 @@ use crate::{
     },
     socket::create_tx_socket,
     time::{Clock, MediaClock},
-    utils::{U32_WRAP, set_realtime_priority, sleep_precise},
+    utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority, sleep_precise},
 };
 use pnet::datalink::NetworkInterface;
 use rtp_rs::{RtpPacketBuilder, Seq};
@@ -63,6 +65,8 @@ pub(crate) async fn start_sender(
     clock: Clock,
     #[cfg(feature = "tokio-metrics")] wb: Worterbuch,
 ) -> SenderInternalResult<SenderApi> {
+    check_packet_size(&config)?;
+
     let sender_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
     let (tx, rx) = sender_buffer_channel(config.clone(), 5);
@@ -141,48 +145,20 @@ impl Sender {
 
         self.report_sender_created(self.rx.buffer_pointer());
 
+        let mut clock_errors = RepeatedErrorLog::default();
+        let mut send_errors = RepeatedErrorLog::default();
+
         while !exit.load(Ordering::SeqCst) {
-            // read the next period's packets
-            let Ok(packets) = self.rx.recv() else {
-                break;
+            // wait for the next period's packets, but not forever, so shutdown and API requests are
+            // noticed even when no audio is being produced
+            let packets = match self.rx.recv_timeout(IDLE_CHECK_INTERVAL) {
+                Ok(Some(packets)) => Some(packets),
+                Ok(None) => None,
+                Err(_) => break,
             };
 
-            let ptime_frames = packets.ptime_frames();
-            let max_lead_frames = self.rx.max_lead_frames();
-            let mut discarded = 0;
-            let mut max_discarded_lead = 0;
-
-            for OutgoingPacketPointer {
-                ingress_time,
-                payload_range,
-            } in packets.iter()
-            {
-                let current_time = self.clock.current_time()?;
-                let frames_to_packet = ingress_time as i64 - current_time.media_time as i64;
-                match pacing(frames_to_packet, ptime_frames, max_lead_frames) {
-                    Pacing::SendNow => {}
-                    Pacing::Sleep(frames) => {
-                        // packets may come in bursts if the system uses a large buffer, so we sleep to make sure we don't overrun the receiver's buffer
-                        sleep_precise(
-                            frames_to_duration(frames, self.config.audio_format.sample_rate),
-                            current_time.system_time,
-                        );
-                    }
-                    Pacing::Discard => {
-                        discarded += 1;
-                        max_discarded_lead = max_discarded_lead.max(frames_to_packet);
-                        continue;
-                    }
-                }
-
-                self.send(ingress_time, payload_range)?;
-            }
-
-            if discarded > 0 {
-                warn!(
-                    "Sender '{}' discarded {discarded} packets that were up to {max_discarded_lead} frames ahead of the media clock. The media clock has probably been stepped.",
-                    self.id
-                );
+            if let Some(packets) = packets {
+                self.send_period(packets, &mut clock_errors, &mut send_errors);
             }
 
             match self.api_rx.try_recv() {
@@ -204,6 +180,62 @@ impl Sender {
         info!("Sender '{}' stopped.", self.id);
 
         Ok(())
+    }
+
+    /// Send one period's packets, pacing them according to their ingress times. Errors are logged and the
+    /// affected packets dropped; they never stop the sender.
+    fn send_period(
+        &mut self,
+        packets: OutgoingPackets,
+        clock_errors: &mut RepeatedErrorLog,
+        send_errors: &mut RepeatedErrorLog,
+    ) {
+        let ptime_frames = packets.ptime_frames();
+        let max_lead_frames = self.rx.max_lead_frames();
+        let mut discarded = 0;
+        let mut max_discarded_lead = 0;
+
+        for OutgoingPacketPointer {
+            ingress_time,
+            payload_range,
+        } in packets.iter()
+        {
+            match self.clock.current_time() {
+                Ok(current_time) => {
+                    clock_errors.ok("Media clock of sender");
+                    let frames_to_packet = ingress_time as i64 - current_time.media_time as i64;
+                    match pacing(frames_to_packet, ptime_frames, max_lead_frames) {
+                        Pacing::SendNow => {}
+                        Pacing::Sleep(frames) => {
+                            // packets may come in bursts if the system uses a large buffer, so we sleep to make sure we don't overrun the receiver's buffer
+                            sleep_precise(
+                                frames_to_duration(frames, self.config.audio_format.sample_rate),
+                                current_time.system_time,
+                            );
+                        }
+                        Pacing::Discard => {
+                            discarded += 1;
+                            max_discarded_lead = max_discarded_lead.max(frames_to_packet);
+                            continue;
+                        }
+                    }
+                }
+                // without a clock, packets can't be paced; sending them right away is the best option
+                Err(e) => clock_errors.error("Could not read media clock of sender", &e),
+            }
+
+            match self.send(ingress_time, payload_range) {
+                Ok(()) => send_errors.ok("Sending RTP packets"),
+                Err(e) => send_errors.error("Could not send RTP packet", &e),
+            }
+        }
+
+        if discarded > 0 {
+            warn!(
+                "Sender '{}' discarded {discarded} packets that were up to {max_discarded_lead} frames ahead of the media clock. The media clock has probably been stepped.",
+                self.id
+            );
+        }
     }
 
     fn handle_api_message(&mut self, api_msg: SenderApiMessage) -> SenderInternalResult<()> {
@@ -236,28 +268,54 @@ impl Sender {
             .build_into(&mut self.rtp_buffer)
             .map_err(WrappedRtpPacketBuildError)?;
 
-        if len > 1500 {
-            return Err(SenderInternalError::MaxMTUExceeded(len));
+        let max = max_rtp_packet_size(self.target_address);
+        if len > max {
+            return Err(SenderInternalError::MaxMTUExceeded { size: len, max });
         }
 
-        let pre_send = self.clock.current_time()?;
+        let pre_send = self.clock.current_time();
 
         self.socket
             .send_to(&self.rtp_buffer[..len], self.target_address)?;
 
-        let post_send = self.clock.current_time()?;
+        let post_send = self.clock.current_time();
 
-        self.report_packet_sent(
-            self.config.ptime_frames(),
-            len,
-            ingress_time,
-            seq,
-            pre_send,
-            post_send,
-        );
+        // timing stats are optional, clock errors are already reported by the caller
+        if let (Ok(pre_send), Ok(post_send)) = (pre_send, post_send) {
+            self.report_packet_sent(
+                self.config.ptime_frames(),
+                len,
+                ingress_time,
+                seq,
+                pre_send,
+                post_send,
+            );
+        }
 
         Ok(())
     }
+}
+
+/// How often the sender thread checks for shutdown and API requests while no audio is being produced.
+const IDLE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The largest RTP packet that fits into a single, unfragmented UDP datagram on a standard Ethernet link
+/// (MTU 1500 bytes minus IP and UDP headers).
+fn max_rtp_packet_size(target: SocketAddr) -> usize {
+    match target {
+        SocketAddr::V4(_) => 1500 - 20 - 8,
+        SocketAddr::V6(_) => 1500 - 40 - 8,
+    }
+}
+
+/// Check that packets with the configured format and packet time fit into a single UDP datagram.
+fn check_packet_size(config: &SenderConfig) -> SenderInternalResult<()> {
+    let size = rtp_header_len() + config.send_buffer_len();
+    let max = max_rtp_packet_size(config.target);
+    if size > max {
+        return Err(SenderInternalError::MaxMTUExceeded { size, max });
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -289,6 +347,49 @@ fn pacing(frames_to_packet: i64, ptime_frames: Frames, max_lead_frames: Frames) 
 #[cfg(test)]
 mod pacing_test {
     use super::*;
+
+    #[test]
+    fn packet_size_is_checked_against_udp_limits() {
+        let mut config = SenderConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: crate::formats::AudioFormat {
+                sample_rate: 48_000,
+                frame_format: crate::formats::FrameFormat {
+                    channels: 8,
+                    sample_format: crate::formats::SampleFormat::L24,
+                },
+            },
+            target: ([239, 69, 67, 1], 5004).into(),
+            packet_time: "1".parse().expect("valid packet time"),
+            payload_type: 98,
+            channel_labels: vec![],
+        };
+        // 8 channels L24, 1 ms: 12 + 1152 bytes
+        assert!(check_packet_size(&config).is_ok());
+        // 11 channels: 12 + 1584 bytes, too large for any UDP datagram
+        config.audio_format.frame_format.channels = 11;
+        assert!(matches!(
+            check_packet_size(&config),
+            Err(SenderInternalError::MaxMTUExceeded {
+                size: 1596,
+                max: 1472
+            })
+        ));
+
+        // 81 channels L24, 0.125 ms (6 frames): 12 + 1458 = 1470 bytes, fits IPv4 but not IPv6
+        config.audio_format.frame_format.channels = 81;
+        config.packet_time = "0.125".parse().expect("valid packet time");
+        assert!(check_packet_size(&config).is_ok());
+        config.target = "[ff02::1]:5004".parse().expect("valid address");
+        assert!(matches!(
+            check_packet_size(&config),
+            Err(SenderInternalError::MaxMTUExceeded {
+                size: 1470,
+                max: 1452
+            })
+        ));
+    }
 
     #[test]
     fn due_and_overdue_packets_are_sent_now() {
@@ -383,6 +484,86 @@ mod realtime_test {
         let (received, errors) = run_sender(3, 48_000 * 3600 * 24 * 365 * 10).await;
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(received, 1706 - 3 * PERIOD / 48);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_sender_stops_on_shutdown() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("receiver bound");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout set");
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let config = SenderConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 2,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            target: receiver.local_addr().expect("address"),
+            packet_time: "1".parse().expect("valid packet time"),
+            payload_type: 98,
+            channel_labels: vec![],
+        };
+
+        let write_period = |api: &mut SenderApi, clock: &mut Clock| {
+            let now = clock.current_time().expect("time").media_time;
+            api.start_write(now, 48, 0);
+            api.write_channel(0, &[0.0; 48]);
+            api.write_channel(1, &[0.0; 48]);
+            api.end_write()
+        };
+
+        let (api_tx, api_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(1))
+            .start_raw(async move |s: Subsystem| {
+                let mut clock = Clock::System(UnixMediaClock::system_clock(48_000));
+                let mut api = start_sender(
+                    "app".to_owned(),
+                    "tx".to_owned(),
+                    "test".to_owned(),
+                    iface,
+                    config,
+                    Monitoring::disconnected(),
+                    &s,
+                    clock.clone(),
+                    #[cfg(feature = "tokio-metrics")]
+                    unreachable!(),
+                )
+                .await
+                .expect("sender started");
+
+                // make sure the sender thread is up and running
+                write_period(&mut api, &mut clock).expect("period sent");
+                let mut buf = [0u8; 2048];
+                tokio::task::spawn_blocking(move || {
+                    receiver.recv_from(&mut buf).expect("packet received");
+                })
+                .await
+                .expect("receiver");
+
+                api_tx.send((api, clock)).ok();
+                // from now on, no audio is produced
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+
+        let (mut api, mut clock) = api_rx.recv().expect("sender api");
+        thread::sleep(IDLE_CHECK_INTERVAL * 3);
+        assert!(matches!(
+            write_period(&mut api, &mut clock),
+            Err(SenderInternalError::SenderStopped)
+        ));
     }
 
     const PERIOD: usize = 4096;

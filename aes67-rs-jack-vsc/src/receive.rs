@@ -176,7 +176,7 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
                 ));
                 continue;
             }
-            Ok(ReadResult::TooLate) => {
+            Ok(ReadResult::TooLate) | Ok(ReadResult::InvalidChannel(_)) => {
                 muted(state, ps);
                 break;
             }

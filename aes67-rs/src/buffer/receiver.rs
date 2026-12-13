@@ -22,27 +22,38 @@ use crate::{
     monitoring::Monitoring,
     receiver::config::ReceiverConfig,
 };
-use std::{fmt::Debug, sync::Arc, time::Duration};
-use tokio::sync::watch;
-use tracing::{debug, warn};
+use std::{
+    fmt::Debug,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+/// How much audio the receive buffer holds per channel. Data older than this is reported as
+/// [`ReadResult::TooLate`].
+pub const RECEIVE_BUFFER_DURATION: Duration = Duration::from_secs(1);
 
 pub fn receiver_buffer_channel(
     config: ReceiverConfig,
     monitoring: Monitoring,
 ) -> (ReceiverBufferProducer, ReceiverBufferConsumer) {
-    let buffer_len = config.duration_to_frames(Duration::from_secs(10)) as usize;
-    let (tx, rx) = watch::channel(0);
-    let buffer = SharedBuffer::new(buffer_len);
+    let frames_per_channel = config.duration_to_frames(RECEIVE_BUFFER_DURATION).ceil() as usize;
+    let channels = config.audio_format.frame_format.channels;
+    let buffer = SharedBuffer::new(frames_per_channel * channels);
+    let latest_received_frame = Arc::new(AtomicU64::new(0));
     (
         ReceiverBufferProducer {
             buffer: buffer.clone(),
             config: config.clone(),
-            tx,
+            frames_per_channel,
+            latest_received_frame: latest_received_frame.clone(),
         },
         ReceiverBufferConsumer {
             buffer,
-            config,
-            rx,
+            frames_per_channel,
+            latest_received_frame,
             monitoring,
         },
     )
@@ -52,14 +63,17 @@ pub fn receiver_buffer_channel(
 pub struct ReceiverBufferProducer {
     buffer: Arc<SharedBuffer<f32>>,
     config: ReceiverConfig,
-    tx: watch::Sender<Frames>,
+    frames_per_channel: usize,
+    /// The last frame of the newest data in the buffer, 0 if there is none. Only moves forward until it
+    /// is reset.
+    latest_received_frame: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ReceiverBufferConsumer {
     buffer: Arc<SharedBuffer<f32>>,
-    config: ReceiverConfig,
-    rx: watch::Receiver<Frames>,
+    frames_per_channel: usize,
+    latest_received_frame: Arc<AtomicU64>,
     monitoring: Monitoring,
 }
 
@@ -67,6 +81,8 @@ pub enum ReadResult {
     Ok(usize),
     NotReady(usize),
     TooLate,
+    /// More output buffers were provided than the stream has channels.
+    InvalidChannel(usize),
 }
 
 impl ReceiverBufferProducer {
@@ -83,8 +99,7 @@ impl ReceiverBufferProducer {
         let buf = unsafe { self.buffer.slice_mut() };
         let sample_format = &self.config.audio_format.frame_format.sample_format;
         let channels = self.config.audio_format.frame_format.channels;
-        let chunk_size = buf.len() / channels;
-        let channel_partitions = buf.chunks_mut(chunk_size);
+        let channel_partitions = buf.chunks_mut(self.frames_per_channel);
 
         let bytes_per_input_sample: usize = self
             .config
@@ -105,14 +120,26 @@ impl ReceiverBufferProducer {
             }
         }
 
-        self.tx
-            .send(ingress_time + self.config.frames_in_buffer(payload.len()) - 1)
-            .ok();
+        let frames = self.config.frames_in_buffer(payload.len());
+        if frames > 0 {
+            // packets arriving out of order must not move this backwards, otherwise readers would wait
+            // for data that has already been received
+            self.latest_received_frame
+                .fetch_max(ingress_time + frames - 1, Ordering::Release);
+        }
+    }
+
+    /// Forget which data has been received, e.g. because the stream's timestamps have been recalibrated.
+    /// Until new data is written, readers get [`ReadResult::NotReady`].
+    pub fn reset(&mut self) {
+        self.latest_received_frame.store(0, Ordering::Release);
     }
 }
 
 impl ReceiverBufferConsumer {
-    /// Read data from the shared buffer. Before reading, this function will block until the requested data is available.
+    /// Read `buffer_size` frames starting at `ingress_time` from the shared buffer, one output buffer per
+    /// channel (`None` skips a channel). This never blocks: if the requested data has not been received
+    /// yet, [`ReadResult::NotReady`] is returned, if it is no longer in the buffer, [`ReadResult::TooLate`].
     pub fn read<'a>(
         &mut self,
         buffers: impl Iterator<Item = Option<&'a mut [f32]>>,
@@ -139,39 +166,24 @@ impl ReceiverBufferConsumer {
             );
 
             let last_requested_frame = ingress_time + output_buffer.len() as Frames - 1;
-            latest_received_frame = *self.rx.borrow();
+            latest_received_frame = self.latest_received_frame.load(Ordering::Acquire);
 
             // TODO allow partial buffer read?
 
             if latest_received_frame < last_requested_frame {
                 let missing = last_requested_frame - latest_received_frame;
-                debug!(
-                    "Requested frame {} has not been received yet (latest received frame is {}, need to wait for {} frames).",
-                    last_requested_frame, latest_received_frame, missing,
-                );
                 return Ok(ReadResult::NotReady(missing as usize));
             }
 
             let oldest_frame_in_buffer =
-                latest_received_frame - self.config.frames_in_buffer(buf.len()) + 1;
+                (latest_received_frame + 1).saturating_sub(self.frames_per_channel as Frames);
             if oldest_frame_in_buffer > ingress_time {
-                warn!(
-                    "The requested data is not in the receiver buffer anymore (requested frames: [{}; {}]; oldest frame in buffer: {}; {} frames late)!",
-                    ingress_time,
-                    last_requested_frame,
-                    oldest_frame_in_buffer,
-                    oldest_frame_in_buffer - ingress_time
-                );
                 return Ok(ReadResult::TooLate);
             }
 
-            let channels = self.config.audio_format.frame_format.channels;
-            let chunk_size = buf.len() / channels;
-            let mut channel_partitions = buf.chunks(chunk_size);
-
-            let rtp_buffer = channel_partitions
-                .nth(channel)
-                .expect("bug in buffer partitioning logic");
+            let Some(rtp_buffer) = buf.chunks(self.frames_per_channel).nth(channel) else {
+                return Ok(ReadResult::InvalidChannel(channel));
+            };
 
             let start_index = (ingress_time % rtp_buffer.len() as u64) as usize;
             let end_index: usize = start_index + output_buffer.len();
@@ -272,6 +284,74 @@ mod test {
         assert!(matches!(res, ReadResult::Ok(48)));
         assert!(left.iter().all(|s| (s - 0.5).abs() < 1e-6));
         assert!(right.iter().all(|s| (s + 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn each_channel_holds_the_full_buffer_duration() {
+        let mut config = config();
+        config.audio_format.frame_format.channels = 64;
+        let channel_payload =
+            |value: u8| -> Vec<u8> { (0..48 * 64).flat_map(|_| [value, 0, 0]).collect() };
+        let (mut tx, mut rx) = receiver_buffer_channel(config, Monitoring::disconnected());
+        let frames_per_channel = 48_000;
+
+        tx.write(&channel_payload(0x10), INGRESS_TIME);
+        // just under one buffer duration later, the first packet must still be readable
+        tx.write(
+            &channel_payload(0x20),
+            INGRESS_TIME + frames_per_channel - 48,
+        );
+
+        let mut out: Vec<Vec<f32>> = vec![vec![0.0; 48]; 64];
+        let res = rx
+            .read(out.iter_mut().map(|b| Some(&mut b[..])), INGRESS_TIME, 48)
+            .expect("read");
+        assert!(matches!(res, ReadResult::Ok(48)));
+        assert!(out.iter().flatten().all(|s| (s - 0.125).abs() < 1e-6));
+
+        // one more packet pushes it out
+        tx.write(&channel_payload(0x30), INGRESS_TIME + frames_per_channel);
+        let res = rx
+            .read(out.iter_mut().map(|b| Some(&mut b[..])), INGRESS_TIME, 48)
+            .expect("read");
+        assert!(matches!(res, ReadResult::TooLate));
+    }
+
+    #[test]
+    fn out_of_order_packets_do_not_move_latest_frame_backwards() {
+        let (mut tx, mut rx) = receiver_buffer_channel(config(), Monitoring::disconnected());
+        tx.write(&payload(), INGRESS_TIME);
+        tx.write(&payload(), INGRESS_TIME + 96);
+        // the packet in between arrives late
+        tx.write(&payload(), INGRESS_TIME + 48);
+
+        let (res, _, _) = read(&mut rx);
+        assert!(matches!(res, ReadResult::Ok(48)));
+        let mut buf = [0f32; 48];
+        let res = rx
+            .read([Some(&mut buf[..])].into_iter(), INGRESS_TIME + 96, 48)
+            .expect("read");
+        assert!(matches!(res, ReadResult::Ok(48)));
+    }
+
+    #[test]
+    fn reset_forgets_received_data() {
+        let (mut tx, mut rx) = receiver_buffer_channel(config(), Monitoring::disconnected());
+        tx.write(&payload(), INGRESS_TIME);
+        tx.reset();
+        let (res, _, _) = read(&mut rx);
+        assert!(matches!(res, ReadResult::NotReady(_)));
+    }
+
+    #[test]
+    fn too_many_channels_are_reported() {
+        let (mut tx, mut rx) = receiver_buffer_channel(config(), Monitoring::disconnected());
+        tx.write(&payload(), INGRESS_TIME);
+        let mut bufs = vec![vec![0f32; 48]; 3];
+        let res = rx
+            .read(bufs.iter_mut().map(|b| Some(&mut b[..])), INGRESS_TIME, 48)
+            .expect("read");
+        assert!(matches!(res, ReadResult::InvalidChannel(2)));
     }
 
     #[test]

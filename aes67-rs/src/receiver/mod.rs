@@ -32,18 +32,19 @@ use crate::{
     },
     socket::create_rx_socket,
     time::{Clock, MediaClock},
-    utils::{U32_WRAP, set_realtime_priority},
+    utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority},
 };
 use pnet::datalink::NetworkInterface;
 use rtp_rs::{RtpReader, Seq};
 use std::{
+    io,
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     select,
@@ -122,6 +123,9 @@ pub(crate) async fn start_receiver(
     Ok(ReceiverApi::new(api_tx, rx))
 }
 
+/// How long to wait before receiving again after an unexpected socket error.
+const SOCKET_ERROR_BACKOFF: Duration = Duration::from_millis(10);
+
 struct Receiver {
     id: String,
     label: String,
@@ -146,30 +150,42 @@ impl Receiver {
 
         self.report_receiver_created(self.tx.buffer_pointer());
 
+        let mut socket_errors = RepeatedErrorLog::default();
+        let mut clock_errors = RepeatedErrorLog::default();
+
         while !exit.load(Ordering::SeqCst) {
             // receive data from socket
 
-            let recv = self.socket.recv_from(&mut receive_buffer);
-
-            match recv {
+            match self.socket.recv_from(&mut receive_buffer) {
                 Ok((len, addr)) => {
-                    let time = self.clock.current_time()?.media_time;
-                    self.rtp_data_received(&receive_buffer[..len], addr, time)?;
-                }
-                Err(e) => {
-                    match e.kind() {
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-                            // this is expected if no one is actually sending data to this multicast group
+                    socket_errors.ok("Receiving RTP packets");
+                    // errors only affect this packet, they never stop the receiver
+                    match self.clock.current_time() {
+                        Ok(time) => {
+                            clock_errors.ok("Media clock of receiver");
+                            if let Err(e) = self.rtp_data_received(
+                                &receive_buffer[..len],
+                                addr,
+                                time.media_time,
+                            ) {
+                                clock_errors.error("Could not process RTP packet", &e);
+                            }
                         }
-                        _ => {
-                            warn!(
-                                "Socket receive error: {e:?}, shutting down receiver '{}'.",
-                                self.id
-                            );
-                            break;
-                        }
+                        Err(e) => clock_errors.error("Could not read media clock of receiver", &e),
                     }
                 }
+                Err(e) => match e.kind() {
+                    io::ErrorKind::WouldBlock
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::Interrupted => {
+                        // this is expected if no one is actually sending data to this multicast group
+                    }
+                    _ => {
+                        socket_errors.error("Could not receive RTP packets", &e);
+                        // don't spin on persistent errors
+                        thread::sleep(SOCKET_ERROR_BACKOFF);
+                    }
+                },
             }
 
             // check for API messages and shutdown requests
@@ -336,6 +352,11 @@ impl Receiver {
         debug!("Sender timestamp has wrapped {} times", offset / U32_WRAP);
 
         self.report_media_clock_offset_changed(offset, media_clock_ts);
+
+        if self.timestamp_offset != Some(offset) {
+            // data received so far was placed using a different offset
+            self.tx.reset();
+        }
 
         self.timestamp_offset = Some(offset);
 

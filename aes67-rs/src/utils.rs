@@ -203,3 +203,28 @@ pub fn sleep_precise(duration: Duration, now: SystemTimestamp) {
         );
     }
 }
+
+/// Logs a recurring error only when it first occurs and when it stops occurring, with the number of
+/// occurrences in between. Used by loops that should keep running on errors without flooding the log.
+#[derive(Debug, Default)]
+pub struct RepeatedErrorLog {
+    count: usize,
+}
+
+impl RepeatedErrorLog {
+    /// Report an occurrence of the error.
+    pub fn error(&mut self, context: &str, e: &dyn std::fmt::Display) {
+        if self.count == 0 {
+            tracing::error!("{context}: {e}");
+        }
+        self.count += 1;
+    }
+
+    /// Report that the operation succeeded.
+    pub fn ok(&mut self, context: &str) {
+        if self.count > 0 {
+            info!("{context}: recovered after {} errors.", self.count);
+            self.count = 0;
+        }
+    }
+}

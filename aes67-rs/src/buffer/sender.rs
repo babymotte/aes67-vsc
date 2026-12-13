@@ -21,8 +21,15 @@ use crate::{
     formats::{Frames, SampleWriter, max_packet_time},
     sender::config::SenderConfig,
 };
-use std::{fmt::Debug, ops::Range, sync::Arc};
-use tokio::sync::mpsc::{self, error::TrySendError};
+use std::{
+    fmt::Debug,
+    ops::Range,
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
+    },
+    time::Duration,
+};
 
 /// The largest period (in frames) a producer can hand over at once. Longer periods are rejected.
 pub const MAX_PERIOD_FRAMES: usize = 8192;
@@ -41,7 +48,7 @@ pub fn sender_buffer_channel(
 ) -> (SenderBufferProducer, SenderBufferConsumer) {
     assert!(phases >= 3, "the sender buffer needs at least 3 phases");
 
-    let (tx, rx) = mpsc::channel(phases - 2);
+    let (tx, rx) = sync_channel(phases - 2);
 
     let bytes_per_frame = config.audio_format.frame_format.bytes_per_frame();
     let max_ptime_frames = config.audio_format.frames_in_buffer(max_packet_time()) as usize;
@@ -75,7 +82,7 @@ pub fn sender_buffer_channel(
 pub struct SenderBufferProducer {
     buffer: Arc<SharedBuffer<u8>>,
     config: SenderConfig,
-    tx: mpsc::Sender<OutgoingPackets>,
+    tx: SyncSender<OutgoingPackets>,
     unsent_frames: usize,
     bytes_per_frame: usize,
     phase: usize,
@@ -128,7 +135,7 @@ impl OutgoingPackets {
 
 pub struct SenderBufferConsumer {
     buffer: Arc<SharedBuffer<u8>>,
-    rx: mpsc::Receiver<OutgoingPackets>,
+    rx: Receiver<OutgoingPackets>,
     max_lead_frames: Frames,
 }
 
@@ -240,7 +247,7 @@ impl SenderBufferProducer {
                 self.unsent_frames = 0;
                 return Err(SenderInternalError::SenderNotReady);
             }
-            Err(TrySendError::Closed(_)) => return Err(SenderInternalError::SenderStopped),
+            Err(TrySendError::Disconnected(_)) => return Err(SenderInternalError::SenderStopped),
         }
 
         let next_phase = (self.phase + 1) % self.phases;
@@ -292,8 +299,20 @@ impl SenderBufferConsumer {
     /// Wait for the next period's packets.
     pub fn recv(&mut self) -> SenderInternalResult<OutgoingPackets> {
         self.rx
-            .blocking_recv()
-            .ok_or(SenderInternalError::ProducerClosed)
+            .recv()
+            .map_err(|_| SenderInternalError::ProducerClosed)
+    }
+
+    /// Wait for the next period's packets for at most `timeout`. Returns `Ok(None)` on timeout.
+    pub fn recv_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> SenderInternalResult<Option<OutgoingPackets>> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(packets) => Ok(Some(packets)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(SenderInternalError::ProducerClosed),
+        }
     }
 }
 

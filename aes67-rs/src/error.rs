@@ -129,8 +129,10 @@ pub enum SenderInternalError {
         "Channel count mismatch: {configured} channels configured, but data for {provided} channels was provided."
     )]
     ChannelCountMismatch { configured: usize, provided: usize },
-    #[error("RTP packet is too large: {0}. MTU is 1500.")]
-    MaxMTUExceeded(usize),
+    #[error(
+        "RTP packets would be {size} bytes, at most {max} bytes fit into a UDP datagram. Reduce the packet time or the number of channels."
+    )]
+    MaxMTUExceeded { size: usize, max: usize },
     #[error("Producer closed.")]
     ProducerClosed,
     #[error("Shutdown triggered.")]
