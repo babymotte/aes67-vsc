@@ -106,10 +106,46 @@ pub(crate) struct ExpectedInterface {
     pub mac: Option<[u8; 6]>,
 }
 
-/// Start polling the ptp4l management socket at `socket` until `alive` can no longer be upgraded.
+/// Directory and name prefix of per-interface read-only management sockets, e.g.
+/// `/run/ptp4lro-eth0` for a ptp4l instance started with `--uds_ro_address /run/ptp4lro-eth0`.
+const PER_INTERFACE_SOCKET_PREFIX: &str = "/run/ptp4lro-";
+
+/// The management sockets to try for the ptp4l instance running on `interface`, in order of preference:
+/// only the configured one if there is one, otherwise the per-interface socket
+/// (`/run/ptp4lro-<interface>`) and then ptp4l's default read-only socket.
+fn socket_candidates(configured: Option<&Path>, interface: &str) -> Vec<PathBuf> {
+    match configured {
+        Some(socket) => vec![socket.to_owned()],
+        None => vec![
+            PathBuf::from(format!("{PER_INTERFACE_SOCKET_PREFIX}{interface}")),
+            PathBuf::from(ptp_management::DEFAULT_RO_SOCKET),
+        ],
+    }
+}
+
+/// The first of the `candidates` that exists. A single candidate is returned even if it does not exist,
+/// so connecting to it reports why it is not usable.
+fn choose_socket(
+    candidates: &[PathBuf],
+    exists: impl Fn(&Path) -> bool,
+) -> Result<&PathBuf, String> {
+    match candidates {
+        [single] => Ok(single),
+        _ => candidates.iter().find(|it| exists(it)).ok_or_else(|| {
+            let tried: Vec<_> = candidates
+                .iter()
+                .map(|it| it.display().to_string())
+                .collect();
+            format!("no ptp4l management socket found at {}", tried.join(" or "))
+        }),
+    }
+}
+
+/// Start polling the management socket of the ptp4l instance running on `interface` until `alive` can no
+/// longer be upgraded. `socket` overrides the socket to use, see [`socket_candidates`].
 pub(crate) fn spawn_monitor<T: Send + Sync + 'static>(
     subsys: &Subsystem,
-    socket: PathBuf,
+    socket: Option<PathBuf>,
     interface: ExpectedInterface,
     alive: Weak<T>,
 ) -> watch::Receiver<PtpStatus> {
@@ -175,7 +211,8 @@ fn log_change(previous: &PtpStatus, current: &PtpStatus) {
 }
 
 struct Monitor {
-    socket: PathBuf,
+    /// The configured socket, if any
+    socket: Option<PathBuf>,
     interface: ExpectedInterface,
     client: Option<Client>,
 }
@@ -196,11 +233,14 @@ impl Monitor {
         let client = match &mut self.client {
             Some(it) => it,
             None => {
-                let client = connect(&self.socket, &self.interface)?;
+                // resolved on every connection attempt, ptp4l may be started or reconfigured later
+                let candidates = socket_candidates(self.socket.as_deref(), &self.interface.name);
+                let socket = choose_socket(&candidates, Path::exists)?;
+                let client = connect(socket, &self.interface)?;
                 self.client.insert(client)
             }
         };
-        query(client).map_err(|e| format!("{}: {e}", self.socket.display()))
+        query(client).map_err(|e| format!("{}: {e}", client.path().display()))
     }
 }
 
@@ -257,8 +297,9 @@ fn verify_interface(client: &mut Client, interface: &ExpectedInterface) -> Resul
     } else {
         Err(format!(
             "the ptp4l instance at {socket} has clock identity {identity}, expected {expected} for {}. \
-             Configure a separate management socket for each ptp4l instance (uds_ro_address).",
-            interface.name
+             Give each ptp4l instance its own read-only management socket, e.g. \
+             `--uds_ro_address {PER_INTERFACE_SOCKET_PREFIX}{}`.",
+            interface.name, interface.name
         ))
     }
 }
@@ -281,4 +322,41 @@ fn query(client: &mut Client) -> ptp_management::Result<PtpInfo> {
         offset_from_master_ns: time_status.master_offset_ns,
         mean_path_delay_ns: current.mean_path_delay_ns,
     })
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn configured_socket_is_used_exclusively() {
+        let candidates = socket_candidates(Some(Path::new("/tmp/ptp4l-custom")), "eth0");
+        assert_eq!(candidates, vec![PathBuf::from("/tmp/ptp4l-custom")]);
+        // even if it does not exist, so the connection error explains what is wrong
+        assert_eq!(
+            choose_socket(&candidates, |_| false),
+            Ok(&PathBuf::from("/tmp/ptp4l-custom"))
+        );
+    }
+
+    #[test]
+    fn per_interface_socket_is_preferred_over_default() {
+        let candidates = socket_candidates(None, "eth0");
+        assert_eq!(
+            choose_socket(&candidates, |_| true),
+            Ok(&PathBuf::from("/run/ptp4lro-eth0"))
+        );
+    }
+
+    #[test]
+    fn default_socket_is_the_fallback() {
+        let candidates = socket_candidates(None, "eth0");
+        assert_eq!(
+            choose_socket(&candidates, |it| it == Path::new("/var/run/ptp4lro")),
+            Ok(&PathBuf::from("/var/run/ptp4lro"))
+        );
+        let none = choose_socket(&candidates, |_| false).expect_err("no socket exists");
+        assert!(none.contains("/run/ptp4lro-eth0"), "{none}");
+        assert!(none.contains("/var/run/ptp4lro"), "{none}");
+    }
 }

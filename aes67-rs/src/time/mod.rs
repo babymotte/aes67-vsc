@@ -160,8 +160,9 @@ pub enum ClockNic {
 }
 
 /// Paths of the management sockets of the ptp4l instances synchronizing the PHCs of the primary and
-/// secondary NIC. `None` uses ptp4l's default read-only socket. When several ptp4l instances run on the
-/// same machine, each needs its own socket (ptp4l's `uds_ro_address` option).
+/// secondary NIC. `None` uses `/run/ptp4lro-<interface>` if it exists, otherwise ptp4l's default read-only
+/// socket. When several ptp4l instances run on the same machine, each needs its own socket, e.g.
+/// `--uds_ro_address /run/ptp4lro-<interface>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ptp4lSockets {
     pub primary: Option<PathBuf>,
@@ -500,7 +501,7 @@ fn create_phc_clock(
         return Err(ClockCreationError::PtpNotSupported(iface.name.clone()));
     };
     let ptp4l = Ptp4lInstance {
-        socket: ptp4l_socket.unwrap_or_else(|| PathBuf::from(ptp_management::DEFAULT_RO_SOCKET)),
+        socket: ptp4l_socket,
         interface: ExpectedInterface {
             name: iface.name.clone(),
             mac: iface.mac.map(|mac| mac.octets()),

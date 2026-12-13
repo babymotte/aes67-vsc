@@ -76,7 +76,8 @@ pub enum PtpMode {
     Phc {
         nic: String,
         /// Management socket of the ptp4l instance synchronizing the PHC, used to monitor the PTP status
-        /// (e.g. the current grandmaster). Defaults to ptp4l's default read-only socket.
+        /// (e.g. the current grandmaster). Defaults to `/run/ptp4lro-<nic>` if it exists, otherwise to
+        /// ptp4l's default read-only socket.
         #[serde(default, rename = "ptp4lSocket")]
         ptp4l_socket: Option<PathBuf>,
     },

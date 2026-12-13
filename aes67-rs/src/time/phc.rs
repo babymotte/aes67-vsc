@@ -79,8 +79,8 @@ pub struct PhcClock {
 /// The ptp4l instance synchronizing a PHC.
 #[derive(Debug, Clone)]
 pub(crate) struct Ptp4lInstance {
-    /// Path of its management socket
-    pub socket: PathBuf,
+    /// Path of its management socket, if configured; otherwise it is looked up by interface name
+    pub socket: Option<PathBuf>,
     /// The interface it is expected to run on
     pub interface: ExpectedInterface,
 }
