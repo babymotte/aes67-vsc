@@ -29,7 +29,7 @@ use crate::{
         api::{SenderApi, SenderApiMessage},
         config::SenderConfig,
     },
-    socket::create_tx_socket,
+    socket::{create_tx_socket, send_with_backpressure},
     time::{Clock, MediaClock},
     utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority, sleep_precise},
 };
@@ -267,8 +267,10 @@ impl Sender {
 
         let pre_send = self.clock.current_time();
 
-        self.socket
-            .send_to(&self.rtp_buffer[..len], self.target_address)?;
+        send_with_backpressure(&self.socket, SEND_BUFFER_FULL_TIMEOUT, || {
+            self.socket
+                .send_to(&self.rtp_buffer[..len], self.target_address)
+        })?;
 
         let post_send = self.clock.current_time();
 
@@ -287,6 +289,11 @@ impl Sender {
         Ok(())
     }
 }
+
+/// How long to wait for space in the socket's send buffer before a packet is dropped. The buffer fills up
+/// when a large burst of packets is due at once, e.g. after the audio source fell behind; the network
+/// interface drains it at line rate, so waiting briefly gets the packets out instead of losing them.
+const SEND_BUFFER_FULL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// How often the sender thread checks for shutdown and API requests while no audio is being produced.
 const IDLE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);

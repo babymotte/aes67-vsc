@@ -29,7 +29,8 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
     num::NonZeroU32,
-    time::Duration,
+    os::fd::AsRawFd,
+    time::{Duration, Instant},
 };
 use tracing::{info, instrument};
 
@@ -130,6 +131,49 @@ pub fn create_tx_socket(
     Ok(socket.into())
 }
 
+/// Call `send` on the non-blocking `socket`. While it fails because the socket's send buffer is full,
+/// wait until there is space again and retry, for at most `timeout` in total. After that, the
+/// `WouldBlock` error is returned.
+pub(crate) fn send_with_backpressure<T>(
+    socket: &impl AsRawFd,
+    timeout: Duration,
+    mut send: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut deadline = None;
+    loop {
+        match send() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                let deadline = *deadline.get_or_insert(now + timeout);
+                if now >= deadline {
+                    return Err(e);
+                }
+                wait_writable(socket, deadline - now)?;
+            }
+            res => return res,
+        }
+    }
+}
+
+/// Wait until `socket` is writable or `timeout` has passed.
+fn wait_writable(socket: &impl AsRawFd, timeout: Duration) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // round up, so short timeouts don't turn into busy polling
+    let timeout_ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    // SAFETY: `fd` is a single valid pollfd that lives for the duration of the call
+    if unsafe { libc::poll(&mut fd, 1, timeout_ms) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 #[instrument]
 pub fn create_ipv4_rx_socket(
     ip_addr: Ipv4Addr,
@@ -200,6 +244,61 @@ pub fn create_ipv6_rx_socket(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// A connected, non-blocking socket pair whose sending end is full.
+    fn full_socket_pair() -> (
+        std::os::unix::net::UnixDatagram,
+        std::os::unix::net::UnixDatagram,
+    ) {
+        let (tx, rx) = std::os::unix::net::UnixDatagram::pair().expect("socket pair");
+        tx.set_nonblocking(true).expect("non-blocking");
+        loop {
+            match tx.send(&[0; 1024]) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        (tx, rx)
+    }
+
+    #[test]
+    fn send_waits_for_space_in_send_buffer() {
+        let (tx, rx) = full_socket_pair();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            // drain everything, like a network interface sending out the queued packets
+            rx.set_nonblocking(true).expect("non-blocking");
+            let mut buf = [0; 1024];
+            while rx.recv(&mut buf).is_ok() {}
+            rx
+        });
+
+        let start = Instant::now();
+        let sent = send_with_backpressure(&tx, Duration::from_secs(5), || tx.send(&[1; 1024]));
+        let elapsed = start.elapsed();
+        let _rx = reader.join().expect("reader");
+
+        assert_eq!(sent.expect("sent once there was space"), 1024);
+        assert!(elapsed >= Duration::from_millis(15), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[test]
+    fn send_gives_up_when_send_buffer_stays_full() {
+        let (tx, _rx) = full_socket_pair();
+
+        let start = Instant::now();
+        let sent = send_with_backpressure(&tx, Duration::from_millis(20), || tx.send(&[1; 1024]));
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            sent.expect_err("buffer is full").kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(elapsed >= Duration::from_millis(20), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    }
     use pnet::datalink;
 
     fn loopback() -> NetworkInterface {
