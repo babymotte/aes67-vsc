@@ -22,7 +22,7 @@ use crate::{
         self, AudioFormat, FrameFormat, Frames, FramesPerSecond, MilliSeconds, MutableDuration,
         SampleFormat, Seconds, Session, SessionId,
     },
-    time::MICROS_PER_MILLI_F,
+    time::{ClockIdentity, MICROS_PER_MILLI_F},
 };
 use core::fmt;
 use lazy_static::lazy_static;
@@ -84,6 +84,22 @@ impl fmt::Display for RefClk {
 }
 
 impl RefClk {
+    /// The reference clock of a stream synchronized to the given IEEE 1588-2008 grandmaster.
+    pub fn ptp_grandmaster(grandmaster: ClockIdentity, domain: u8) -> Self {
+        // RFC 7273 writes the EUI-64 as upper case hex pairs separated by dashes
+        let mac = grandmaster
+            .0
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join("-");
+        RefClk::Master {
+            standard: DEFAULT_PTP_STANDARD.to_owned(),
+            mac,
+            domain: domain as u32,
+        }
+    }
+
     /// Parse the value of an `a=ts-refclk` attribute.
     pub fn parse(value: &str) -> Self {
         let value = value.trim();
@@ -562,6 +578,17 @@ impl TryFrom<&SessionDescription> for SessionInfo {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn grandmaster_refclk_is_formatted_as_in_rfc_7273() {
+        let gm = ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x0f, 0xfa, 0xd0]);
+        let refclk = RefClk::ptp_grandmaster(gm, 0);
+        assert_eq!(
+            refclk.to_string(),
+            "ptp=IEEE1588-2008:00-1D-C1-FF-FE-0F-FA-D0:0"
+        );
+        assert_eq!(RefClk::parse(&refclk.to_string()), refclk);
+    }
     use std::io::Cursor;
 
     fn parse(sdp: &str) -> Result<SessionInfo, ConfigError> {

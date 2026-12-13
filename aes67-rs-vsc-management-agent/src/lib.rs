@@ -43,7 +43,7 @@ use aes67_rs::{
         api::SenderApi,
         config::{PartialSenderConfig, SenderConfig},
     },
-    time::{Clock, ClockMode, ClockNic, Ptp4lSockets, get_primary_clock},
+    time::{Clock, ClockMode, ClockNic, Ptp4lSockets, PtpStatus, get_primary_clock},
     vsc::VirtualSoundCardApi,
 };
 use aes67_rs_discovery::{DiscoveryApi, start_discovery};
@@ -54,6 +54,7 @@ use pnet::{datalink::NetworkInterface, transport::TransportProtocol::Ipv4};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::{
+    collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     time::Duration,
@@ -61,7 +62,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     select,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
 };
 use tosub::Subsystem;
 use tracing::{error, info, warn};
@@ -72,6 +73,10 @@ use worterbuch::{
 use worterbuch_client::{Key, KeyValuePair, Worterbuch, topic};
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// How long to wait for the PTP status when the virtual sound card starts, so that senders started right
+/// away are announced with the actual grandmaster.
+const INITIAL_PTP_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
 enum VscApiMessage {
     StartVsc(oneshot::Sender<ManagementAgentResult<()>>),
@@ -260,6 +265,12 @@ struct VscApiActor<IOH: IoHandler> {
     vsc_api: Option<VirtualSoundCardApi>,
     io_handler: IOH,
     discovery: DiscoveryApi,
+    /// Status of the PTP daemon synchronizing the clock, if it is monitored
+    ptp_status: Option<watch::Receiver<PtpStatus>>,
+    /// The reference clock announced in the senders' SDP
+    refclk: RefClk,
+    /// Senders that are running and announced
+    running_senders: BTreeSet<SessionId>,
 }
 
 impl<IOH: IoHandler> VscApiActor<IOH> {
@@ -279,6 +290,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             vsc_api: None,
             io_handler,
             discovery,
+            ptp_status: None,
+            refclk: RefClk::Traceable,
+            running_senders: BTreeSet::new(),
         }
     }
 
@@ -287,6 +301,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             select! {
                 recv = self.rx.recv() => if let Some(msg) = recv {
                     self.process_api_message(msg).await?;
+                },
+                changed = ptp_status_changed(&mut self.ptp_status) => match changed {
+                    Ok(()) => self.ptp_status_changed().await,
+                    // the clock is no longer monitored, keep announcing the last known reference clock
+                    Err(_) => self.ptp_status = None,
                 },
                 _ = self.subsys.shutdown_requested() => break,
             }
@@ -364,6 +383,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             },
         });
         let clock = get_primary_clock(name.clone(), clock_mode, config.audio.sample_rate)?;
+        self.watch_ptp_status(&clock).await;
 
         let audio_nic = find_nic_with_name(&config.audio.nic)?;
 
@@ -448,7 +468,62 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 vsc_api.close().await?;
             }
         }
+        self.running_senders.clear();
+        self.ptp_status = None;
 
+        Ok(())
+    }
+
+    /// Follow the PTP status of the clock, waiting briefly for the first one.
+    async fn watch_ptp_status(&mut self, clock: &Clock) {
+        let Some(mut status) = clock.ptp_status() else {
+            self.ptp_status = None;
+            return;
+        };
+        let timed_out = tokio::time::timeout(
+            INITIAL_PTP_STATUS_TIMEOUT,
+            status.wait_for(|it| *it != PtpStatus::Unknown),
+        )
+        .await
+        .is_err();
+        if timed_out {
+            warn!(
+                "No PTP status yet, senders are announced with the last known or a traceable reference clock for now."
+            );
+        }
+        self.ptp_status = Some(status);
+        self.update_refclk();
+    }
+
+    /// Update the reference clock from the PTP status. Returns whether it changed.
+    fn update_refclk(&mut self) -> bool {
+        let Some(status) = &self.ptp_status else {
+            return false;
+        };
+        let Some(refclk) = changed_refclk(&self.refclk, &status.borrow()) else {
+            return false;
+        };
+        info!("Reference clock of senders is now {refclk}.");
+        self.refclk = refclk;
+        true
+    }
+
+    async fn ptp_status_changed(&mut self) {
+        if !self.update_refclk() {
+            return;
+        }
+        // receivers only pick up the new reference clock from a new session version
+        for id in self.running_senders.clone() {
+            if let Err(e) = self.reannounce_session(id).await {
+                error!("Could not re-announce session {id} with new reference clock: {e}");
+            }
+        }
+    }
+
+    async fn reannounce_session(&mut self, id: SessionId) -> ManagementAgentResult<()> {
+        let config = self.fetch_sender_config(id).await?;
+        self.increment_session_version(&config).await?;
+        self.announce_session(config).await?;
         Ok(())
     }
 
@@ -551,6 +626,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                     vsc_api.destroy_sender(id).await?;
                     return Err(e.into());
                 } else {
+                    self.running_senders.insert(id);
                     self.announce_session(config).await?;
                 }
             }
@@ -637,6 +713,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 // core (buffer consumer). This ensures the JACK callback can't access
                 // the buffer after the consumer is destroyed.
                 self.io_handler.sender_deleted(id).await?;
+                self.running_senders.remove(&id);
                 info!("Revoking session {} …", id);
                 // TODO this needs to happen automatically whenever the sender stops, no matter what caused it (e.g. vsc shutdown)
                 self.revoke_session(id).await?;
@@ -1122,19 +1199,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     }
 
     async fn refclock(&self) -> ManagementAgentResult<RefClk> {
-        let standard = "IEEE1588-2008".to_owned();
-
-        // TODO get mac of grandmaster
-        let mac = "00-1D-C1-FF-FE-0F-FA-D0".to_owned();
-
-        // TODO get from config
-        let domain = 0;
-
-        Ok(RefClk::Master {
-            standard,
-            mac,
-            domain,
-        })
+        Ok(self.refclk.clone())
     }
 
     async fn get_free_multicast_address(
@@ -1270,6 +1335,28 @@ pub trait IoHandler: Clone + Send + Sync + 'static {
         &mut self,
         id: SessionId,
     ) -> impl Future<Output = IoHandlerResult<()>> + Send;
+}
+
+/// The reference clock to announce given the PTP status, if it differs from the `current` one.
+///
+/// Without a grandmaster (e.g. while the PTP daemon is restarting or the grandmaster is lost), the clock
+/// still runs on the time of the last one, so the current reference clock is kept.
+fn changed_refclk(current: &RefClk, status: &PtpStatus) -> Option<RefClk> {
+    let PtpStatus::Available(info) = status else {
+        return None;
+    };
+    let refclk = RefClk::ptp_grandmaster(info.grandmaster()?, info.domain);
+    (refclk != *current).then_some(refclk)
+}
+
+/// Resolves when the PTP status changed; never resolves if there is no status to watch.
+async fn ptp_status_changed(
+    status: &mut Option<watch::Receiver<PtpStatus>>,
+) -> Result<(), watch::error::RecvError> {
+    match status {
+        Some(status) => status.changed().await,
+        None => std::future::pending().await,
+    }
 }
 
 pub async fn init_management_agent(
@@ -1458,4 +1545,73 @@ async fn run_rest_api(
     info!("AES67-VSC REST API stopped.");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod refclk_test {
+    use super::*;
+    use aes67_rs::time::{ClockIdentity, PortIdentity, PtpInfo};
+
+    const GM: ClockIdentity = ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x0f, 0xfa, 0xd0]);
+    const OTHER_GM: ClockIdentity = ClockIdentity([0x00, 0x1d, 0xc1, 0xff, 0xfe, 0x0f, 0xfa, 0xd1]);
+
+    fn status(grandmaster: ClockIdentity, gm_present: bool, domain: u8) -> PtpStatus {
+        PtpStatus::Available(PtpInfo {
+            domain,
+            clock_identity: ClockIdentity([1; 8]),
+            port_state: None,
+            gm_present,
+            grandmaster_identity: grandmaster,
+            parent_port_identity: PortIdentity {
+                clock_identity: grandmaster,
+                port_number: 1,
+            },
+            steps_removed: 1,
+            offset_from_master_ns: 0,
+            mean_path_delay_ns: 0.0,
+        })
+    }
+
+    #[test]
+    fn grandmaster_replaces_traceable() {
+        assert_eq!(
+            changed_refclk(&RefClk::Traceable, &status(GM, true, 0)),
+            Some(RefClk::ptp_grandmaster(GM, 0))
+        );
+    }
+
+    #[test]
+    fn same_grandmaster_is_no_change() {
+        let current = RefClk::ptp_grandmaster(GM, 0);
+        assert_eq!(changed_refclk(&current, &status(GM, true, 0)), None);
+    }
+
+    #[test]
+    fn new_grandmaster_or_domain_is_a_change() {
+        let current = RefClk::ptp_grandmaster(GM, 0);
+        assert_eq!(
+            changed_refclk(&current, &status(OTHER_GM, true, 0)),
+            Some(RefClk::ptp_grandmaster(OTHER_GM, 0))
+        );
+        assert_eq!(
+            changed_refclk(&current, &status(GM, true, 5)),
+            Some(RefClk::ptp_grandmaster(GM, 5))
+        );
+    }
+
+    #[test]
+    fn last_grandmaster_is_kept_without_a_grandmaster() {
+        let current = RefClk::ptp_grandmaster(GM, 0);
+        assert_eq!(changed_refclk(&current, &status(OTHER_GM, false, 0)), None);
+        assert_eq!(changed_refclk(&current, &PtpStatus::Unknown), None);
+        assert_eq!(
+            changed_refclk(
+                &current,
+                &PtpStatus::Unavailable {
+                    reason: "ptp4l not running".to_owned()
+                }
+            ),
+            None
+        );
+    }
 }
