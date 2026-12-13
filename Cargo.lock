@@ -30,6 +30,7 @@ dependencies = [
  "miette",
  "pin-project-lite",
  "pnet",
+ "ptp-management",
  "rand 0.8.8",
  "regex",
  "reqwest 0.13.5",
@@ -2775,6 +2776,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
 dependencies = [
  "prost",
+]
+
+[[package]]
+name = "ptp-management"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

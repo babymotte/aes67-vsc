@@ -7,6 +7,7 @@ members = [
     "aes67-rs-sdp",
     "aes67-rs-c",
     "ptp4l-wrapper",
+    "ptp-management",
 ]
 resolver = "3"
 
@@ -16,6 +17,7 @@ aes67-rs = { version = "0.1.0", path = "aes67-rs" }
 aes67-rs-discovery = { version = "0.1.0", path = "aes67-rs-discovery" }
 aes67-rs-sdp = { version = "0.1.0", path = "aes67-rs-sdp" }
 aes67-rs-vsc-management-agent = { version = "0.1.0", path = "aes67-rs-vsc-management-agent" }
+ptp-management = { version = "0.1.0", path = "ptp-management" }
 
 # External dependencies
 axum = { version = "0.8", features = ["http2", "ws", "macros"] }
