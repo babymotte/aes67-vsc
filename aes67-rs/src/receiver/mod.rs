@@ -78,7 +78,6 @@ pub(crate) async fn start_receiver(
         let receiver = Receiver {
             id,
             label,
-            subsys: s.clone(),
             config,
             clock,
             api_rx,
@@ -96,12 +95,14 @@ pub(crate) async fn start_receiver(
         let exit_clone = exit.clone();
         let rid = receiver_id.clone();
 
-        thread::spawn(move || {
-            set_realtime_priority();
-            let res = receiver.run(exit_clone);
-            tx.send(res).ok();
-            info!("Receiver thread for '{}' stopped.", rid);
-        });
+        thread::Builder::new()
+            .name(format!("receiver {rid}"))
+            .spawn(move || {
+                set_realtime_priority();
+                let res = receiver.run(exit_clone);
+                tx.send(res).ok();
+                info!("Receiver thread for '{}' stopped.", rid);
+            })?;
 
         select! {
             _ = s.shutdown_requested() => {
@@ -129,7 +130,6 @@ const SOCKET_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 struct Receiver {
     id: String,
     label: String,
-    subsys: Subsystem,
     config: ReceiverConfig,
     clock: Clock,
     api_rx: mpsc::Receiver<ReceiverApiMessage>,
@@ -152,6 +152,7 @@ impl Receiver {
 
         let mut socket_errors = RepeatedErrorLog::default();
         let mut clock_errors = RepeatedErrorLog::default();
+        let mut stopped = None;
 
         while !exit.load(Ordering::SeqCst) {
             // receive data from socket
@@ -191,8 +192,10 @@ impl Receiver {
             // check for API messages and shutdown requests
 
             match self.api_rx.try_recv() {
-                Ok(api_msg) => {
-                    self.handle_api_message(api_msg)?;
+                Ok(ReceiverApiMessage::Stop(done)) => {
+                    info!("Stop of receiver '{}' requested via API.", self.id);
+                    stopped = Some(done);
+                    break;
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
                     // no API message, continue
@@ -208,16 +211,11 @@ impl Receiver {
 
         info!("Receiver '{}' stopped.", self.id);
 
-        Ok(())
-    }
-
-    fn handle_api_message(&mut self, api_msg: ReceiverApiMessage) -> ReceiverInternalResult<()> {
-        match api_msg {
-            ReceiverApiMessage::Stop(tx) => {
-                self.subsys.request_local_shutdown();
-                tx.send(()).ok();
-            }
+        // the stop request is acknowledged once the receiver has actually stopped
+        if let Some(done) = stopped {
+            done.send(()).ok();
         }
+
         Ok(())
     }
 
@@ -484,6 +482,97 @@ mod monitoring {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// The stop request is handled on the receiver thread, which is not a runtime thread; stopping must
+    /// not panic there.
+    #[tokio::test]
+    async fn receiver_stops_via_api() {
+        use crate::{
+            formats::{AudioFormat, FrameFormat, SampleFormat},
+            time::UnixMediaClock,
+        };
+        use pnet::datalink;
+
+        const ID: &str = "stop-via-api";
+        // panics on the receiver thread don't fail the test by themselves
+        let panicked = Arc::new(AtomicBool::new(false));
+        let previous_hook = Arc::new(std::panic::take_hook());
+        {
+            let panicked = panicked.clone();
+            std::panic::set_hook(Box::new(move |info| {
+                if thread::current().name() == Some(&format!("receiver {ID}")) {
+                    panicked.store(true, Ordering::SeqCst);
+                }
+                previous_hook(info);
+            }));
+        }
+
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        // a free unicast port
+        let source = std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("bound")
+            .local_addr()
+            .expect("address");
+        let config = ReceiverConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 2,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            source,
+            origin_ip: [127, 0, 0, 1].into(),
+            rtp_offset: 0,
+            channel_labels: vec![],
+            link_offset: "4".parse().expect("valid link offset"),
+            delay_calculation_interval: None,
+        };
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(1))
+            .start_raw(async move |s: Subsystem| {
+                let api = start_receiver(
+                    "app".to_owned(),
+                    ID.to_owned(),
+                    "test".to_owned(),
+                    iface,
+                    config,
+                    Clock::System(UnixMediaClock::system_clock(48_000)),
+                    Monitoring::disconnected(),
+                    &s,
+                    #[cfg(feature = "tokio-metrics")]
+                    unreachable!(),
+                )
+                .await
+                .expect("receiver started");
+
+                // let the receiver thread start up
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                // acknowledged once the receiver thread has stopped
+                tokio::time::timeout(Duration::from_secs(1), api.stop())
+                    .await
+                    .expect("receiver stopped");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                done_tx.send(()).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+        assert!(!panicked.load(Ordering::SeqCst), "receiver thread panicked");
+    }
 
     const WRAPS: u64 = 5;
 

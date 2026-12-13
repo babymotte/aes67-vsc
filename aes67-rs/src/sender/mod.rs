@@ -78,7 +78,6 @@ pub(crate) async fn start_sender(
         let sender = Sender {
             id,
             label,
-            subsys: s.clone(),
             config,
             api_rx,
             sequence_number: Seq::from(rand::random::<u16>()),
@@ -96,12 +95,14 @@ pub(crate) async fn start_sender(
         let exit_clone = exit.clone();
         let sid = sender_id.clone();
 
-        thread::spawn(move || {
-            set_realtime_priority();
-            let res = sender.run(exit_clone);
-            tx.send(res).ok();
-            info!("Sender thread for '{}' stopped.", sid);
-        });
+        thread::Builder::new()
+            .name(format!("sender {sid}"))
+            .spawn(move || {
+                set_realtime_priority();
+                let res = sender.run(exit_clone);
+                tx.send(res).ok();
+                info!("Sender thread for '{}' stopped.", sid);
+            })?;
 
         select! {
             _ = s.shutdown_requested() => {
@@ -126,7 +127,6 @@ pub(crate) async fn start_sender(
 struct Sender {
     id: String,
     label: String,
-    subsys: Subsystem,
     config: SenderConfig,
     api_rx: mpsc::Receiver<SenderApiMessage>,
     sequence_number: Seq,
@@ -162,8 +162,9 @@ impl Sender {
             }
 
             match self.api_rx.try_recv() {
-                Ok(api_msg) => {
-                    self.handle_api_message(api_msg)?;
+                Ok(SenderApiMessage::Stop) => {
+                    info!("Stop of sender '{}' requested via API.", self.id);
+                    break;
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
                     // no API message, continue
@@ -236,15 +237,6 @@ impl Sender {
                 self.id
             );
         }
-    }
-
-    fn handle_api_message(&mut self, api_msg: SenderApiMessage) -> SenderInternalResult<()> {
-        match api_msg {
-            SenderApiMessage::Stop => {
-                self.subsys.request_local_shutdown();
-            }
-        }
-        Ok(())
     }
 
     fn send(
@@ -467,7 +459,10 @@ mod realtime_test {
         time::UnixMediaClock,
     };
     use pnet::datalink;
-    use std::{collections::BTreeMap, time::Duration};
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, Instant},
+    };
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "real-time test, takes a few seconds"]
@@ -564,6 +559,109 @@ mod realtime_test {
             write_period(&mut api, &mut clock),
             Err(SenderInternalError::SenderStopped)
         ));
+    }
+
+    /// The stop request is handled on the sender thread, which is not a runtime thread; stopping must
+    /// neither panic there nor leave the sender subsystem running.
+    #[tokio::test]
+    async fn sender_stops_via_api() {
+        const ID: &str = "stop-via-api";
+        // panics on the sender thread don't fail the test by themselves
+        let panicked = Arc::new(AtomicBool::new(false));
+        let previous_hook = Arc::new(std::panic::take_hook());
+        {
+            let panicked = panicked.clone();
+            let previous_hook = previous_hook.clone();
+            std::panic::set_hook(Box::new(move |info| {
+                if thread::current().name() == Some(&format!("sender {ID}")) {
+                    panicked.store(true, Ordering::SeqCst);
+                }
+                previous_hook(info);
+            }));
+        }
+        let receiver = UdpSocket::bind("127.0.0.1:0").expect("receiver bound");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout set");
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let config = SenderConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 2,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            target: receiver.local_addr().expect("address"),
+            packet_time: "1".parse().expect("valid packet time"),
+            payload_type: 98,
+            channel_labels: vec![],
+        };
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(1))
+            .start_raw(async move |s: Subsystem| {
+                let mut clock = Clock::System(UnixMediaClock::system_clock(48_000));
+                let mut api = start_sender(
+                    "app".to_owned(),
+                    ID.to_owned(),
+                    "test".to_owned(),
+                    iface,
+                    config,
+                    Monitoring::disconnected(),
+                    &s,
+                    clock.clone(),
+                    #[cfg(feature = "tokio-metrics")]
+                    unreachable!(),
+                )
+                .await
+                .expect("sender started");
+
+                // make sure the sender thread is up and running
+                let now = clock.current_time().expect("time").media_time;
+                api.start_write(now, 48, 0);
+                api.write_channel(0, &[0.0; 48]);
+                api.write_channel(1, &[0.0; 48]);
+                api.end_write().expect("period sent");
+                let mut buf = [0u8; 2048];
+                tokio::task::spawn_blocking(move || {
+                    receiver.recv_from(&mut buf).expect("packet received");
+                })
+                .await
+                .expect("receiver");
+
+                api.stop();
+                // the sender thread ends ...
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    api.start_write(now, 48, 0);
+                    if matches!(api.end_write(), Err(SenderInternalError::SenderStopped)) {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "sender did not stop");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // ... and so does its subsystem; had it failed, the root would report a crash
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                done_tx.send(()).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await
+            .expect("root ran");
+        done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+        assert!(!panicked.load(Ordering::SeqCst), "sender thread panicked");
     }
 
     const PERIOD: usize = 4096;
