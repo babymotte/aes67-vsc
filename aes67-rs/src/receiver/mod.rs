@@ -52,10 +52,8 @@ use tokio::{
 };
 use tosub::Subsystem;
 use tracing::{debug, info, instrument, warn};
-#[cfg(feature = "tokio-metrics")]
-use worterbuch_client::Worterbuch;
 
-#[instrument(skip(clock, monitoring, subsys, wb))]
+#[instrument(skip(clock, monitoring, subsys))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_receiver(
     app_id: String,
@@ -66,7 +64,6 @@ pub(crate) async fn start_receiver(
     clock: Clock,
     monitoring: Monitoring,
     subsys: &Subsystem,
-    #[cfg(feature = "tokio-metrics")] wb: Worterbuch,
 ) -> ReceiverInternalResult<ReceiverApi> {
     let receiver_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
@@ -549,8 +546,6 @@ mod test {
                     Clock::System(UnixMediaClock::system_clock(48_000)),
                     Monitoring::disconnected(),
                     &s,
-                    #[cfg(feature = "tokio-metrics")]
-                    unreachable!(),
                 )
                 .await
                 .expect("receiver started");

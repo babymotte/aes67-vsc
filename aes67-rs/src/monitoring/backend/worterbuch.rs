@@ -25,14 +25,13 @@ use crate::{
     },
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
-    utils::publish_individual,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::SystemTime};
 use tokio::{select, sync::broadcast};
 use tosub::Subsystem;
 use tracing::{info, warn};
-use worterbuch_client::{Worterbuch, topic};
+use worterbuch_client::{Value, Worterbuch, topic};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,7 +82,9 @@ struct ReceiverData {
     running: bool,
 }
 
-pub async fn observability(
+/// Publishes the state and statistics of the virtual sound card and all its senders and receivers
+/// to worterbuch.
+pub(super) async fn run(
     subsys: Subsystem,
     client_name: String,
     rx: broadcast::Receiver<Report>,
@@ -141,6 +142,7 @@ impl ObservabilityActor {
                 _ = self.subsys.shutdown_requested() => break,
             }
         }
+        self.unpublish_vsc().await;
         info!("Observability Subsystem stopped.");
     }
 
@@ -480,6 +482,13 @@ impl ObservabilityActor {
             .ok();
     }
 
+    async fn unpublish_vsc(&self) {
+        self.wb
+            .set(topic!(self.client_name, "running"), false)
+            .await
+            .ok();
+    }
+
     async fn publish_sender(&self, qualified_id: &str, data: SenderData) {
         publish_individual(&self.wb, topic!(qualified_id), data).await;
     }
@@ -524,5 +533,23 @@ impl ObservabilityActor {
             .pdelete_async(topic!(qualified_id, "#"), true)
             .await
             .ok();
+    }
+}
+
+async fn publish_individual(wb: &Worterbuch, key: String, object: impl Serialize) {
+    let Ok(json) = serde_json::to_value(object) else {
+        return;
+    };
+
+    publish_individual_values(wb, key, json).await;
+}
+
+async fn publish_individual_values(wb: &Worterbuch, key: String, object: Value) {
+    if let Value::Object(map) = object {
+        for (k, v) in map {
+            Box::pin(publish_individual_values(wb, topic!(key, k), v)).await;
+        }
+    } else {
+        wb.set_async(key, object).await.ok();
     }
 }

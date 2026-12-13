@@ -17,7 +17,7 @@
 
 use crate::error::{SenderInternalError, SenderInternalResult};
 use crate::formats::SessionId;
-use crate::monitoring::{Monitoring, VscState, start_monitoring_service};
+use crate::monitoring::{Monitoring, MonitoringBackend, VscState, start_monitoring_service};
 use crate::sender::config::SenderConfig;
 use crate::sender::start_sender;
 use crate::time::Clock;
@@ -35,7 +35,6 @@ use tokio::select;
 use tokio::sync::{mpsc, oneshot};
 use tosub::Subsystem;
 use tracing::info;
-use worterbuch_client::{Worterbuch, topic};
 
 type ApiMessageSender = mpsc::Sender<VscApiMessage>;
 
@@ -62,12 +61,12 @@ impl VirtualSoundCardApi {
     pub async fn new(
         name: String,
         subsys: &Subsystem,
-        worterbuch_client: Worterbuch,
+        monitoring_backend: MonitoringBackend,
         clock: Clock,
         audio_nic: NetworkInterface,
     ) -> VscApiResult<Self> {
         Ok(
-            VirtualSoundCardApi::try_new(name, subsys, worterbuch_client, clock, audio_nic)
+            VirtualSoundCardApi::try_new(name, subsys, monitoring_backend, clock, audio_nic)
                 .await
                 .boxed()?,
         )
@@ -76,12 +75,12 @@ impl VirtualSoundCardApi {
     async fn try_new(
         name: String,
         subsys: &Subsystem,
-        worterbuch_client: Worterbuch,
+        monitoring_backend: MonitoringBackend,
         clock: Clock,
         audio_nic: NetworkInterface,
     ) -> VscInternalResult<Self> {
         let api_tx =
-            VirtualSoundCardApi::create_vsc(name, subsys, worterbuch_client, clock, audio_nic)
+            VirtualSoundCardApi::create_vsc(name, subsys, monitoring_backend, clock, audio_nic)
                 .await?;
         Ok(VirtualSoundCardApi { api_tx })
     }
@@ -89,17 +88,15 @@ impl VirtualSoundCardApi {
     async fn create_vsc(
         name: String,
         subsys: &Subsystem,
-        worterbuch_client: Worterbuch,
+        monitoring_backend: MonitoringBackend,
         clock: Clock,
         audio_nic: NetworkInterface,
     ) -> VscInternalResult<ApiMessageSender> {
         let subsystem_name = name.clone();
         let (api_tx, api_rx) = mpsc::channel(1024);
-        #[cfg(feature = "tokio-metrics")]
-        let wb = worterbuch_client.clone();
 
         subsys.spawn(subsystem_name.clone(), |s| async move {
-            VirtualSoundCard::new(name, api_rx, s, worterbuch_client, clock, audio_nic)?
+            VirtualSoundCard::new(name, api_rx, s, monitoring_backend, clock, audio_nic)?
                 .run()
                 .await;
             Ok::<(), VscInternalError>(())
@@ -180,7 +177,6 @@ struct VirtualSoundCard {
     // rx_names: HashMap<u32, String>,
     monitoring: Monitoring,
     subsys: Subsystem,
-    wb: Worterbuch,
 }
 
 impl VirtualSoundCard {
@@ -188,13 +184,12 @@ impl VirtualSoundCard {
         name: String,
         api_rx: mpsc::Receiver<VscApiMessage>,
         subsys: Subsystem,
-        worterbuch_client: Worterbuch,
+        monitoring_backend: MonitoringBackend,
         clock: Clock,
         audio_nic: NetworkInterface,
     ) -> VscInternalResult<Self> {
         info!("Creating virtual sound card '{}' …", name);
-        let monitoring =
-            start_monitoring_service(name.clone(), &subsys, worterbuch_client.clone())?;
+        let monitoring = start_monitoring_service(name.clone(), &subsys, monitoring_backend)?;
         Ok(VirtualSoundCard {
             name,
             api_rx,
@@ -204,7 +199,6 @@ impl VirtualSoundCard {
             // rx_names: HashMap::new(),
             monitoring,
             subsys,
-            wb: worterbuch_client,
             clock,
             audio_nic,
         })
@@ -247,7 +241,6 @@ impl VirtualSoundCard {
         }
 
         info!("Virtual sound card '{vsc_id}' stopped.");
-        self.wb.set(topic!(vsc_id, "running"), false).await.ok();
     }
 
     async fn create_sender(
@@ -269,8 +262,6 @@ impl VirtualSoundCard {
             monitoring.clone(),
             &self.subsys,
             self.clock.clone(),
-            #[cfg(feature = "tokio-metrics")]
-            self.wb.clone(),
         )
         .await?;
 
@@ -315,8 +306,6 @@ impl VirtualSoundCard {
             clock.clone(),
             monitoring.clone(),
             &self.subsys,
-            #[cfg(feature = "tokio-metrics")]
-            self.wb.clone(),
         )
         .await?;
 

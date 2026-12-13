@@ -27,6 +27,7 @@ use std::{
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
 use tracing::error;
+#[cfg(feature = "worterbuch")]
 use worterbuch_client::error::ConnectionError;
 
 pub enum ErrorCode {
@@ -71,6 +72,7 @@ pub enum VscApiError {
     AlreadyRunning,
     #[error("VSC is not running.")]
     NotRunning,
+    #[cfg(feature = "worterbuch")]
     #[error("Worterbuch error: {0}")]
     WorterbuchError(#[from] ConnectionError),
     #[error("Sender configuration is incomplete: {0}")]
@@ -109,6 +111,7 @@ pub enum VscInternalError {
     ChannelError(#[from] oneshot::error::RecvError),
     #[error("Error in VSC child app: {0}")]
     ChildAppError(#[from] ChildAppError),
+    #[cfg(feature = "worterbuch")]
     #[error("Worterbuch error: {0}")]
     WorterbuchError(#[from] ConnectionError),
 }
@@ -263,6 +266,7 @@ pub enum Aes67Vsc2Error {
     SenderInternalError(#[from] Box<SenderInternalError>),
     #[error("Internal Receiver error: {0}")]
     ReceiverInternalError(#[from] Box<ReceiverInternalError>),
+    #[cfg(feature = "worterbuch")]
     #[error("Worterbuch error: {0}")]
     WorterbuchError(#[from] Box<worterbuch_client::error::ConnectionError>),
     #[error("Error in child app{0}: {1}")]
@@ -396,6 +400,7 @@ impl GetErrorCode for VscApiError {
             VscApiError::ConfigError(e) => error!("{:?}", e),
             VscApiError::AlreadyRunning => error!("VSC is already running"),
             VscApiError::NotRunning => error!("VSC is not running"),
+            #[cfg(feature = "worterbuch")]
             VscApiError::WorterbuchError(e) => error!("{:?}", e),
             VscApiError::SenderConfigIncomplete(_) => error!("{:?}", self),
             VscApiError::ReceiverConfigIncomplete(_) => error!("{:?}", self),

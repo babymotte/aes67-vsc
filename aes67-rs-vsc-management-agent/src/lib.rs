@@ -33,7 +33,7 @@ use aes67_rs::{
     config::{Config, PtpMode, adjust_labels_for_channel_count},
     error::{ConfigError, VscApiError, VscApiResult},
     formats::{AudioFormat, FrameFormat, Seconds, Session, SessionId},
-    monitoring::Monitoring,
+    monitoring::{Monitoring, MonitoringBackend},
     nic::find_nic_with_name,
     receiver::{
         api::ReceiverApi,
@@ -391,7 +391,14 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             .start_sap_discovery(config.audio.nic.clone())
             .await?;
 
-        let vsc_api = VirtualSoundCardApi::new(name, &self.subsys, wb, clock, audio_nic).await?;
+        let vsc_api = VirtualSoundCardApi::new(
+            name,
+            &self.subsys,
+            MonitoringBackend::Worterbuch(wb),
+            clock,
+            audio_nic,
+        )
+        .await?;
 
         self.vsc_api = Some(vsc_api);
 

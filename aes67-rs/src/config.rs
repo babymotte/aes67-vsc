@@ -18,6 +18,7 @@
 use crate::formats::FramesPerSecond;
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, path::PathBuf, time::Duration};
+#[cfg(feature = "worterbuch")]
 use worterbuch_client::{Worterbuch, error::ConnectionResult, topic};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -113,6 +114,8 @@ fn default_sample_rate() -> FramesPerSecond {
 }
 
 impl Config {
+    /// Loads the configuration from worterbuch.
+    #[cfg(feature = "worterbuch")]
     pub async fn load(app_id: &str, wb: &Worterbuch) -> ConnectionResult<Self> {
         let ptp = wb.get::<PtpMode>(topic!(app_id, "config", "ptp")).await?;
 

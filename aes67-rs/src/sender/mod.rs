@@ -50,10 +50,8 @@ use tokio::{
 };
 use tosub::Subsystem;
 use tracing::{info, instrument, warn};
-#[cfg(feature = "tokio-metrics")]
-use worterbuch_client::Worterbuch;
 
-#[instrument(skip(monitoring, subsys, clock, wb))]
+#[instrument(skip(monitoring, subsys, clock))]
 pub(crate) async fn start_sender(
     app_id: String,
     id: String,
@@ -63,7 +61,6 @@ pub(crate) async fn start_sender(
     monitoring: Monitoring,
     subsys: &Subsystem,
     clock: Clock,
-    #[cfg(feature = "tokio-metrics")] wb: Worterbuch,
 ) -> SenderInternalResult<SenderApi> {
     check_packet_size(&config)?;
 
@@ -538,8 +535,6 @@ mod realtime_test {
                     Monitoring::disconnected(),
                     &s,
                     clock.clone(),
-                    #[cfg(feature = "tokio-metrics")]
-                    unreachable!(),
                 )
                 .await
                 .expect("sender started");
@@ -626,8 +621,6 @@ mod realtime_test {
                     Monitoring::disconnected(),
                     &s,
                     clock.clone(),
-                    #[cfg(feature = "tokio-metrics")]
-                    unreachable!(),
                 )
                 .await
                 .expect("sender started");
@@ -721,8 +714,6 @@ mod realtime_test {
                     Monitoring::disconnected(),
                     &s,
                     clock.clone(),
-                    #[cfg(feature = "tokio-metrics")]
-                    unreachable!(),
                 )
                 .await
                 .expect("sender started");

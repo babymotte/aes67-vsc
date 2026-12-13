@@ -15,15 +15,17 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+mod backend;
 mod health;
-mod observability;
 mod stats;
+
+pub use backend::MonitoringBackend;
 
 use crate::{
     buffer::AudioBufferPointer,
     error::{ChildAppError, ChildAppResult},
     formats::{Frames, MilliSeconds},
-    monitoring::{health::health, observability::observability, stats::stats},
+    monitoring::{health::health, stats::stats},
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
     time::Time,
@@ -45,7 +47,6 @@ use tokio::{
 };
 use tosub::Subsystem;
 use tracing::warn;
-use worterbuch_client::Worterbuch;
 
 #[derive(Debug, Clone)]
 pub enum MonitoringEvent {
@@ -375,7 +376,7 @@ impl Monitoring {
 pub fn start_monitoring_service(
     root_id: String,
     subsys: &Subsystem,
-    worterbuch_client: Worterbuch,
+    backend: MonitoringBackend,
 ) -> ChildAppResult<Monitoring> {
     let (mon_tx, mon_rx) = mpsc::channel::<(MonitoringEvent, String)>(1024);
 
@@ -385,7 +386,7 @@ pub fn start_monitoring_service(
 
     let (child, start) = parent.deferred_child(root_id);
 
-    monitoring(client_name, mon_rx, start, subsys, worterbuch_client)?;
+    monitoring(client_name, mon_rx, start, subsys, backend)?;
 
     Ok(child)
 }
@@ -395,10 +396,8 @@ fn monitoring(
     mon_rx: mpsc::Receiver<(MonitoringEvent, String)>,
     start: impl Future<Output = ()> + Send + 'static,
     subsys: &Subsystem,
-    worterbuch_client: Worterbuch,
+    backend: MonitoringBackend,
 ) -> ChildAppResult<()> {
-    #[cfg(feature = "tokio-metrics")]
-    let app_id = client_name.clone();
     let name = format!("{client_name}-monitoring");
 
     let (stats_tx, stats_rx) = mpsc::channel::<Report>(1024);
@@ -406,8 +405,7 @@ fn monitoring(
 
     let stats = async |s| stats(s, mon_rx, stats_tx).await;
     let health = async |s| health(s, stats_rx, observ_tx).await;
-    let wb = worterbuch_client.clone();
-    let observability = async |s| observability(s, client_name, observ_rx, wb).await;
+    let observability = async |s| backend.run(s, client_name, observ_rx).await;
 
     subsys.spawn(name, async move |s: Subsystem| {
         spawn(start);

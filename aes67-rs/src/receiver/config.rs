@@ -621,7 +621,10 @@ a=mediaclk:direct=963214424
         for sdp in [TYPICAL.to_owned(), TYPICAL.replace('\n', "\r\n")] {
             let config = PartialReceiverConfig::from_sdp_content(&sdp).expect("valid AES67 SDP");
             assert_eq!(config.label.as_deref(), Some("Stage left I/O"));
-            assert_eq!(config.source, Some(SocketAddr::from(([239, 69, 1, 1], 5004))));
+            assert_eq!(
+                config.source,
+                Some(SocketAddr::from(([239, 69, 1, 1], 5004)))
+            );
             assert_eq!(config.origin_ip, Some(IpAddr::from([192, 168, 1, 1])));
             assert_eq!(config.rtp_offset, Some(963214424));
             assert_eq!(config.channel_labels, vec!["Left", "Right"]);
