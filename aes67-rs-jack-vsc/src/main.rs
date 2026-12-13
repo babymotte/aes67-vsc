@@ -57,12 +57,7 @@ async fn main() -> miette::Result<()> {
     Ok(())
 }
 
-async fn run(
-    subsys: Subsystem,
-    id: String,
-    args: Args,
-    config: AppConfig,
-) -> miette::Result<()> {
+async fn run(subsys: Subsystem, id: String, args: Args, config: AppConfig) -> miette::Result<()> {
     let io_handler = JackIoHandler::new(&subsys);
 
     init_management_agent(

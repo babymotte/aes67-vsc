@@ -660,7 +660,9 @@ mod test {
     fn ptp_status_is_reported() {
         let _lock = CACHE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let nic = std::env::var("AES67_TEST_PHC_NIC").expect("AES67_TEST_PHC_NIC is set");
-        let socket = std::env::var("AES67_TEST_PTP4L_SOCKET").ok().map(PathBuf::from);
+        let socket = std::env::var("AES67_TEST_PTP4L_SOCKET")
+            .ok()
+            .map(PathBuf::from);
 
         in_root(async move |s| {
             let clock = get_primary_clock(
