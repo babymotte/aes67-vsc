@@ -19,6 +19,7 @@
 //! is called a *leg*, following the terminology of NMOS IS-05.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// Something that exists once per network: always on the primary network, and optionally also on
 /// the secondary network for redundant (SMPTE ST 2022-7) operation.
@@ -36,6 +37,32 @@ pub struct Legs<T> {
 pub enum Leg {
     Primary,
     Secondary,
+}
+
+impl<T: Default> Default for Legs<T> {
+    /// A single leg with a default value.
+    fn default() -> Self {
+        Legs::single(T::default())
+    }
+}
+
+impl Leg {
+    /// Index of the leg, 0 for the primary and 1 for the secondary leg.
+    pub fn index(self) -> usize {
+        match self {
+            Leg::Primary => 0,
+            Leg::Secondary => 1,
+        }
+    }
+}
+
+impl fmt::Display for Leg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Leg::Primary => f.write_str("primary"),
+            Leg::Secondary => f.write_str("secondary"),
+        }
+    }
 }
 
 impl<T> Legs<T> {

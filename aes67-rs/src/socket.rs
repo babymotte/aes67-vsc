@@ -170,6 +170,30 @@ fn wait_writable(socket: &impl AsRawFd, timeout: Duration) -> io::Result<()> {
     Ok(())
 }
 
+/// Wait until at least one of the sockets is readable or the timeout has passed. Returns which sockets are
+/// readable.
+pub(crate) fn wait_readable<const N: usize>(
+    sockets: [&impl AsRawFd; N],
+    timeout: Duration,
+) -> io::Result<[bool; N]> {
+    let mut fds = sockets.map(|socket| libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let timeout_ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    // SAFETY: `fds` is an array of N valid pollfds that lives for the duration of the call
+    if unsafe { libc::poll(fds.as_mut_ptr(), N as libc::nfds_t, timeout_ms) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+        return Ok([false; N]);
+    }
+    // errors are reported as readable, so that receiving from the socket reports them
+    Ok(fds.map(|fd| fd.revents & (libc::POLLIN | libc::POLLERR) != 0))
+}
+
 #[instrument]
 pub fn create_ipv4_rx_socket(
     ip_addr: Ipv4Addr,
@@ -338,6 +362,26 @@ mod test {
             let (len, _) = receiver.recv_from(&mut buf).expect("packet received");
             assert_eq!(&buf[..len], b"rtp");
         }
+    }
+
+    #[test]
+    fn readable_sockets_are_reported() {
+        let a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bound");
+        let b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bound");
+        let timeout = Duration::from_millis(10);
+        assert_eq!(
+            wait_readable([&a, &b], timeout).expect("poll"),
+            [false, false]
+        );
+
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bound");
+        sender
+            .send_to(b"rtp", b.local_addr().expect("address"))
+            .expect("sent");
+        assert_eq!(
+            wait_readable([&a, &b], Duration::from_secs(1)).expect("poll"),
+            [false, true]
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@
 
 use crate::{
     formats::{Frames, MilliSeconds},
+    legs::Leg,
     monitoring::{
         ReceiverState, ReceiverStatsReport, Report, SenderStatsReport, StateEvent, StatsReport,
     },
@@ -24,7 +25,7 @@ use crate::{
 use std::collections::HashMap;
 use tokio::{select, sync::broadcast};
 use tosub::Subsystem;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Writes important events to the log and drops all other statistics.
 ///
@@ -56,9 +57,23 @@ pub(super) async fn run(
 struct ReceiverLog {
     label: String,
     link_offset: MilliSeconds,
-    lost_packets: usize,
-    late_packets: usize,
+    /// Totals so far, indexed by [`scope_index`].
+    lost_packets: [usize; 3],
+    late_packets: [usize; 3],
     link_offset_exceeded: bool,
+    /// Whether the receiver has played out audio yet. Being muted before that is expected.
+    has_played: bool,
+}
+
+/// Index of the stream as a whole (`None`) or one of its legs in the per-scope counters.
+fn scope_index(leg: Option<Leg>) -> usize {
+    leg.map_or(0, |leg| leg.index() + 1)
+}
+
+/// How a scope is described in log messages.
+fn scope(leg: Option<Leg>) -> String {
+    leg.map(|leg| format!(" on its {leg} leg"))
+        .unwrap_or_default()
 }
 
 fn process(receivers: &mut HashMap<String, ReceiverLog>, report: Report) {
@@ -80,9 +95,10 @@ fn receiver_state(receivers: &mut HashMap<String, ReceiverLog>, state: ReceiverS
                 ReceiverLog {
                     label,
                     link_offset: config.link_offset.get(),
-                    lost_packets: 0,
-                    late_packets: 0,
+                    lost_packets: [0; 3],
+                    late_packets: [0; 3],
                     link_offset_exceeded: false,
+                    has_played: false,
                 },
             );
         }
@@ -101,43 +117,75 @@ fn receiver_stats(receivers: &mut HashMap<String, ReceiverLog>, stats: ReceiverS
     match stats {
         ReceiverStatsReport::LostPackets {
             receiver,
+            leg,
             lost_packets,
             ..
         } => {
             let Some(r) = receivers.get_mut(&receiver) else {
                 return;
             };
-            let new = lost_packets.saturating_sub(r.lost_packets);
-            r.lost_packets = lost_packets;
-            warn!(
-                "Receiver '{}' ({receiver}) lost {new} packet(s), {lost_packets} in total",
-                r.label
+            let total = &mut r.lost_packets[scope_index(leg)];
+            let new = lost_packets.saturating_sub(*total);
+            *total = lost_packets;
+            let message = format!(
+                "Receiver '{}' ({receiver}) lost {new} packet(s){}, {lost_packets} in total",
+                r.label,
+                scope(leg)
             );
+            // packets lost on a single leg of a redundant stream are usually covered by the other leg
+            if leg.is_some() {
+                info!("{message}");
+            } else {
+                warn!("{message}");
+            }
         }
         ReceiverStatsReport::LatePackets {
             receiver,
+            leg,
             late_packets,
             ..
         } => {
             let Some(r) = receivers.get_mut(&receiver) else {
                 return;
             };
-            let new = late_packets.saturating_sub(r.late_packets);
-            r.late_packets = late_packets;
-            warn!(
-                "Receiver '{}' ({receiver}) received {new} packet(s) too late for playout, {late_packets} in total",
-                r.label
+            let total = &mut r.late_packets[scope_index(leg)];
+            let new = late_packets.saturating_sub(*total);
+            *total = late_packets;
+            let message = format!(
+                "Receiver '{}' ({receiver}) received {new} packet(s){} too late for playout, {late_packets} in total",
+                r.label,
+                scope(leg)
             );
+            if leg.is_some() {
+                info!("{message}");
+            } else {
+                warn!("{message}");
+            }
         }
-        ReceiverStatsReport::Muted { receiver, muted } => {
+        ReceiverStatsReport::LegStatus { receiver, leg, up } => {
             let label = receivers
                 .get(&receiver)
                 .map(|r| r.label.as_str())
                 .unwrap_or_default();
-            if muted {
-                warn!("Receiver '{label}' ({receiver}) muted");
+            if up {
+                info!("Receiver '{label}' ({receiver}) is receiving packets on its {leg} leg");
             } else {
-                info!("Receiver '{label}' ({receiver}) unmuted");
+                warn!("Receiver '{label}' ({receiver}) stopped receiving packets on its {leg} leg");
+            }
+        }
+        ReceiverStatsReport::Muted { receiver, muted } => {
+            let Some(r) = receivers.get_mut(&receiver) else {
+                return;
+            };
+            let label = &r.label;
+            match (muted, r.has_played) {
+                // until the first data has arrived
+                (true, false) => debug!("Receiver '{label}' ({receiver}) muted"),
+                (true, true) => warn!("Receiver '{label}' ({receiver}) muted"),
+                (false, _) => {
+                    r.has_played = true;
+                    info!("Receiver '{label}' ({receiver}) unmuted");
+                }
             }
         }
         ReceiverStatsReport::MeasuredLinkOffset {
@@ -147,7 +195,8 @@ fn receiver_stats(receivers: &mut HashMap<String, ReceiverLog>, stats: ReceiverS
         } => measured_link_offset(receivers, receiver, link_offset_frames, link_offset_ms),
         ReceiverStatsReport::MediaClockOffsetChanged { .. }
         | ReceiverStatsReport::Delay { .. }
-        | ReceiverStatsReport::NetworkDelay { .. } => {}
+        | ReceiverStatsReport::NetworkDelay { .. }
+        | ReceiverStatsReport::LegSkew { .. } => {}
     }
 }
 

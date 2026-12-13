@@ -18,9 +18,10 @@
 use crate::{
     buffer::AudioBufferPointer,
     formats::{Frames, MilliSeconds},
+    legs::{Leg, Legs},
     monitoring::{
         Delay, HealthReport, ReceiverHealthReport, ReceiverState, ReceiverStatsReport, Report,
-        SenderHealthReport, SenderState, SenderStatsReport, StateEvent, StatsReport,
+        SenderHealthReport, SenderState, SenderStatsReport, Skew, StateEvent, StatsReport,
         VscHealthReport, VscState, VscStatsReport,
     },
     receiver::config::ReceiverConfig,
@@ -57,9 +58,23 @@ struct ReceiverStats {
     network_delay: Delay,
     measured_link_offset_frames: Frames,
     measured_link_offset_millis: f32,
+    /// Packets lost on all legs.
     lost_packets: LostPackets,
+    /// Packets whose first copy arrived too late for playout.
     late_packets: LostPackets,
     muted: bool,
+    legs: Legs<LegStats>,
+    /// The average difference in arrival time between the legs of a redundant stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    leg_skew: Option<Skew>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegStats {
+    up: bool,
+    lost_packets: LostPackets,
+    late_packets: LostPackets,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -200,7 +215,7 @@ impl ObservabilityActor {
                 config,
                 label,
                 address,
-            } => self.receiver_created(name, label, config, address).await,
+            } => self.receiver_created(name, label, *config, address).await,
             ReceiverState::Renamed { id, label } => self.receiver_renamed(id, label).await,
             ReceiverState::Destroyed { id: name } => self.receiver_destroyed(name).await,
         }
@@ -266,9 +281,13 @@ impl ObservabilityActor {
         config: ReceiverConfig,
         address: AudioBufferPointer,
     ) {
+        let stats = ReceiverStats {
+            legs: config.legs.as_ref().map(|_| LegStats::default()),
+            ..Default::default()
+        };
         let data = ReceiverData {
             config: config.clone(),
-            stats: ReceiverStats::default(),
+            stats,
             label,
             address,
             running: true,
@@ -337,19 +356,27 @@ impl ObservabilityActor {
             }
             ReceiverStatsReport::LostPackets {
                 receiver,
+                leg,
                 lost_packets,
                 timestamp,
             } => {
-                self.receiver_lost_packets_changed(receiver, lost_packets, timestamp)
+                self.receiver_lost_packets_changed(receiver, leg, lost_packets, timestamp)
                     .await;
             }
             ReceiverStatsReport::LatePackets {
                 receiver,
+                leg,
                 late_packets,
                 timestamp,
             } => {
-                self.receiver_late_packets_changed(receiver, late_packets, timestamp)
+                self.receiver_late_packets_changed(receiver, leg, late_packets, timestamp)
                     .await;
+            }
+            ReceiverStatsReport::LegStatus { receiver, leg, up } => {
+                self.receiver_leg_status_changed(receiver, leg, up).await;
+            }
+            ReceiverStatsReport::LegSkew { receiver, skew } => {
+                self.receiver_leg_skew_changed(receiver, skew).await;
             }
             ReceiverStatsReport::Muted { receiver, muted } => {
                 self.receiver_muted_changed(receiver, muted).await
@@ -423,16 +450,24 @@ impl ObservabilityActor {
     async fn receiver_lost_packets_changed(
         &mut self,
         qualified_id: String,
+        leg: Option<Leg>,
         lost_packets: usize,
         timestamp: SystemTime,
     ) {
         let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
             return;
         };
-        receiver.stats.lost_packets = LostPackets {
+        let counter = LostPackets {
             count: lost_packets,
             last: Some(timestamp),
         };
+        match leg {
+            None => receiver.stats.lost_packets = counter,
+            Some(leg) => match leg_stats(&mut receiver.stats, leg) {
+                Some(stats) => stats.lost_packets = counter,
+                None => return,
+            },
+        }
         let stats = receiver.stats.clone();
         self.publish_receiver_stats(&qualified_id, stats).await;
     }
@@ -440,16 +475,45 @@ impl ObservabilityActor {
     async fn receiver_late_packets_changed(
         &mut self,
         qualified_id: String,
+        leg: Option<Leg>,
         late_packets: usize,
         timestamp: SystemTime,
     ) {
         let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
             return;
         };
-        receiver.stats.late_packets = LostPackets {
+        let counter = LostPackets {
             count: late_packets,
             last: Some(timestamp),
         };
+        match leg {
+            None => receiver.stats.late_packets = counter,
+            Some(leg) => match leg_stats(&mut receiver.stats, leg) {
+                Some(stats) => stats.late_packets = counter,
+                None => return,
+            },
+        }
+        let stats = receiver.stats.clone();
+        self.publish_receiver_stats(&qualified_id, stats).await;
+    }
+
+    async fn receiver_leg_status_changed(&mut self, qualified_id: String, leg: Leg, up: bool) {
+        let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
+            return;
+        };
+        let Some(stats) = leg_stats(&mut receiver.stats, leg) else {
+            return;
+        };
+        stats.up = up;
+        let stats = receiver.stats.clone();
+        self.publish_receiver_stats(&qualified_id, stats).await;
+    }
+
+    async fn receiver_leg_skew_changed(&mut self, qualified_id: String, skew: Skew) {
+        let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
+            return;
+        };
+        receiver.stats.leg_skew = Some(skew);
         let stats = receiver.stats.clone();
         self.publish_receiver_stats(&qualified_id, stats).await;
     }
@@ -551,5 +615,12 @@ async fn publish_individual_values(wb: &Worterbuch, key: String, object: Value) 
         }
     } else {
         wb.set_async(key, object).await.ok();
+    }
+}
+
+fn leg_stats(stats: &mut ReceiverStats, leg: Leg) -> Option<&mut LegStats> {
+    match leg {
+        Leg::Primary => Some(&mut stats.legs.primary),
+        Leg::Secondary => stats.legs.secondary.as_mut(),
     }
 }

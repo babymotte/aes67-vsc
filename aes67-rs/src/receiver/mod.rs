@@ -25,13 +25,13 @@ pub mod config;
 use crate::{
     buffer::receiver::{ReceiverBufferProducer, receiver_buffer_channel},
     error::{ConfigError, ReceiverInternalResult},
-    legs::Legs,
+    legs::{Leg, Legs},
     monitoring::{Monitoring, ReceiverState, RxStats},
     receiver::{
         api::{ReceiverApi, ReceiverApiMessage},
-        config::ReceiverConfig,
+        config::{ReceiverConfig, ReceiverLeg},
     },
-    socket::create_rx_socket,
+    socket::{create_rx_socket, wait_readable},
     time::{Clock, MediaClock},
     utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority},
 };
@@ -39,7 +39,7 @@ use pnet::datalink::NetworkInterface;
 use rtp_rs::{RtpReader, Seq};
 use std::{
     io,
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -54,7 +54,7 @@ use tokio::{
 use tosub::Subsystem;
 use tracing::{debug, info, instrument, warn};
 
-#[instrument(skip(clock, monitoring, subsys))]
+#[instrument(skip(clock, monitoring, subsys, nics))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_receiver(
     app_id: String,
@@ -69,10 +69,7 @@ pub(crate) async fn start_receiver(
     let receiver_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
     let (tx, rx) = receiver_buffer_channel(config.clone(), monitoring.clone());
-    if config.legs.is_redundant() {
-        return Err(ConfigError::RedundancyNotSupported.into());
-    }
-    let socket = create_rx_socket(config.legs.primary.source, nics.primary)?;
+    let legs = open_legs(&config, nics)?;
 
     let subsystem_name = id.clone();
     let subsystem = async move |s: Subsystem| {
@@ -82,13 +79,9 @@ pub(crate) async fn start_receiver(
             config,
             clock,
             api_rx,
-            last_sequence_number: None,
-            last_timestamp: None,
             timestamp_offset: None,
-            socket,
             monitoring,
             tx,
-            last_valid_data: Instant::now(),
         };
 
         let (tx, rx) = oneshot::channel();
@@ -100,7 +93,7 @@ pub(crate) async fn start_receiver(
             .name(format!("receiver {rid}"))
             .spawn(move || {
                 set_realtime_priority();
-                let res = receiver.run(exit_clone);
+                let res = receiver.run(legs, exit_clone);
                 tx.send(res).ok();
                 info!("Receiver thread for '{}' stopped.", rid);
             })?;
@@ -125,8 +118,82 @@ pub(crate) async fn start_receiver(
     Ok(ReceiverApi::new(api_tx, rx))
 }
 
+/// Open the sockets of all legs of the receiver.
+fn open_legs(
+    config: &ReceiverConfig,
+    nics: Legs<NetworkInterface>,
+) -> ReceiverInternalResult<Legs<ReceiverLegState>> {
+    let redundant = config.legs.is_redundant();
+    let primary =
+        ReceiverLegState::open(Leg::Primary, config.legs.primary, nics.primary, redundant)?;
+    let secondary = match (config.legs.secondary, nics.secondary) {
+        (None, _) => None,
+        (Some(leg), Some(nic)) => {
+            Some(ReceiverLegState::open(Leg::Secondary, leg, nic, redundant)?)
+        }
+        (Some(_), None) => return Err(ConfigError::NoSecondaryNic.into()),
+    };
+    Ok(Legs { primary, secondary })
+}
+
 /// How long to wait before receiving again after an unexpected socket error.
 const SOCKET_ERROR_BACKOFF: Duration = Duration::from_millis(10);
+/// How long to wait for packets before checking for API messages, shutdown and leg timeouts.
+const RECEIVE_TIMEOUT: Duration = Duration::from_millis(100);
+/// A leg that has not delivered a valid packet for this long is reported as down.
+const LEG_TIMEOUT: Duration = Duration::from_millis(100);
+/// The sequence tracking of a leg that has not delivered valid data for this long is reset, so that a
+/// restarted stream is picked up again.
+const RESET_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The state of one leg of a receiver: its socket and the sequence tracking of its copy of the stream.
+struct ReceiverLegState {
+    leg: Leg,
+    socket: UdpSocket,
+    origin_ip: IpAddr,
+    last_timestamp: Option<u32>,
+    last_sequence_number: Option<Seq>,
+    last_valid_data: Option<Instant>,
+    up: bool,
+    socket_errors: RepeatedErrorLog,
+}
+
+impl ReceiverLegState {
+    fn open(
+        leg: Leg,
+        config: ReceiverLeg,
+        nic: NetworkInterface,
+        redundant: bool,
+    ) -> ReceiverInternalResult<Self> {
+        let socket = create_rx_socket(config.source, nic)?;
+        if redundant {
+            // readiness of the sockets of a redundant receiver is checked with poll, receiving must
+            // then never block
+            socket.set_nonblocking(true)?;
+        }
+        Ok(ReceiverLegState {
+            leg,
+            socket,
+            origin_ip: config.origin_ip,
+            last_timestamp: None,
+            last_sequence_number: None,
+            last_valid_data: None,
+            up: false,
+            socket_errors: RepeatedErrorLog::default(),
+        })
+    }
+
+    fn reset_sequence_tracking(&mut self) {
+        self.last_sequence_number = None;
+        self.last_timestamp = None;
+    }
+
+    /// Whether the leg has not delivered valid data for at least `timeout`.
+    fn idle_for(&self, timeout: Duration) -> bool {
+        self.last_valid_data
+            .is_none_or(|last| last.elapsed() >= timeout)
+    }
+}
 
 struct Receiver {
     id: String,
@@ -134,61 +201,59 @@ struct Receiver {
     config: ReceiverConfig,
     clock: Clock,
     api_rx: mpsc::Receiver<ReceiverApiMessage>,
-    last_timestamp: Option<u32>,
-    last_sequence_number: Option<Seq>,
+    /// Turns 32-bit media clock timestamps into unwrapped media times. This describes the stream
+    /// relative to the local clock, so it is shared by all legs.
     timestamp_offset: Option<u64>,
-    socket: UdpSocket,
     monitoring: Monitoring,
     tx: ReceiverBufferProducer,
-    last_valid_data: Instant,
 }
 
 impl Receiver {
-    fn run(mut self, exit: Arc<AtomicBool>) -> ReceiverInternalResult<()> {
+    fn run(
+        mut self,
+        mut legs: Legs<ReceiverLegState>,
+        exit: Arc<AtomicBool>,
+    ) -> ReceiverInternalResult<()> {
         let mut receive_buffer = [0; 65_535];
 
         info!("Receiver '{}' started.", self.id);
 
         self.report_receiver_created(self.tx.buffer_pointer());
 
-        let mut socket_errors = RepeatedErrorLog::default();
         let mut clock_errors = RepeatedErrorLog::default();
+        let mut poll_errors = RepeatedErrorLog::default();
         let mut stopped = None;
 
         while !exit.load(Ordering::SeqCst) {
-            // receive data from socket
+            // receive data from the socket(s); both legs of a redundant stream write into the same
+            // buffer, whichever copy of a packet arrives first fills its place in the buffer
 
-            match self.socket.recv_from(&mut receive_buffer) {
-                Ok((len, addr)) => {
-                    socket_errors.ok("Receiving RTP packets");
-                    // errors only affect this packet, they never stop the receiver
-                    match self.clock.current_time() {
-                        Ok(time) => {
-                            clock_errors.ok("Media clock of receiver");
-                            if let Err(e) = self.rtp_data_received(
-                                &receive_buffer[..len],
-                                addr,
-                                time.media_time,
-                            ) {
-                                clock_errors.error("Could not process RTP packet", &e);
+            match &mut legs.secondary {
+                None => {
+                    // the socket blocks for at most RECEIVE_TIMEOUT
+                    self.receive(&mut legs.primary, &mut receive_buffer, &mut clock_errors);
+                }
+                Some(secondary) => {
+                    let primary = &mut legs.primary;
+                    match wait_readable([&primary.socket, &secondary.socket], RECEIVE_TIMEOUT) {
+                        Ok([primary_readable, secondary_readable]) => {
+                            poll_errors.ok("Waiting for RTP packets");
+                            if primary_readable {
+                                self.receive(primary, &mut receive_buffer, &mut clock_errors);
+                            }
+                            if secondary_readable {
+                                self.receive(secondary, &mut receive_buffer, &mut clock_errors);
                             }
                         }
-                        Err(e) => clock_errors.error("Could not read media clock of receiver", &e),
+                        Err(e) => {
+                            poll_errors.error("Could not wait for RTP packets", &e);
+                            thread::sleep(SOCKET_ERROR_BACKOFF);
+                        }
                     }
                 }
-                Err(e) => match e.kind() {
-                    io::ErrorKind::WouldBlock
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::Interrupted => {
-                        // this is expected if no one is actually sending data to this multicast group
-                    }
-                    _ => {
-                        socket_errors.error("Could not receive RTP packets", &e);
-                        // don't spin on persistent errors
-                        thread::sleep(SOCKET_ERROR_BACKOFF);
-                    }
-                },
             }
+
+            self.check_leg_timeouts(&mut legs);
 
             // check for API messages and shutdown requests
 
@@ -220,21 +285,97 @@ impl Receiver {
         Ok(())
     }
 
+    /// Receive and process one packet on the given leg, if there is one.
+    fn receive(
+        &mut self,
+        leg: &mut ReceiverLegState,
+        receive_buffer: &mut [u8],
+        clock_errors: &mut RepeatedErrorLog,
+    ) {
+        match leg.socket.recv_from(receive_buffer) {
+            Ok((len, addr)) => {
+                leg.socket_errors.ok("Receiving RTP packets");
+                // errors only affect this packet, they never stop the receiver
+                match self.clock.current_time() {
+                    Ok(time) => {
+                        clock_errors.ok("Media clock of receiver");
+                        if let Err(e) = self.rtp_data_received(
+                            leg,
+                            &receive_buffer[..len],
+                            addr,
+                            time.media_time,
+                        ) {
+                            clock_errors.error("Could not process RTP packet", &e);
+                        }
+                    }
+                    Err(e) => clock_errors.error("Could not read media clock of receiver", &e),
+                }
+            }
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted => {
+                    // this is expected if no one is actually sending data to this multicast group
+                }
+                _ => {
+                    leg.socket_errors.error("Could not receive RTP packets", &e);
+                    // don't spin on persistent errors
+                    thread::sleep(SOCKET_ERROR_BACKOFF);
+                }
+            },
+        }
+    }
+
+    /// Report legs that stopped delivering packets and reset the sequence tracking of legs that have
+    /// been idle for long enough that the stream may have restarted.
+    fn check_leg_timeouts(&mut self, legs: &mut Legs<ReceiverLegState>) {
+        for leg in [Some(&mut legs.primary), legs.secondary.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if leg.up && leg.idle_for(LEG_TIMEOUT) {
+                leg.up = false;
+                self.report_leg_status(leg.leg, false);
+            }
+            if leg.last_sequence_number.is_some() && leg.idle_for(RESET_TIMEOUT) {
+                debug!(
+                    "No valid RTP data received on {} leg for more than {RESET_TIMEOUT:?}, resetting sequence tracking.",
+                    leg.leg
+                );
+                leg.reset_sequence_tracking();
+            }
+        }
+
+        if self.timestamp_offset.is_some()
+            && legs.primary.idle_for(RESET_TIMEOUT)
+            && legs
+                .secondary
+                .as_ref()
+                .is_none_or(|it| it.idle_for(RESET_TIMEOUT))
+        {
+            debug!(
+                "No valid RTP data received for more than {RESET_TIMEOUT:?}, resetting timestamp offset."
+            );
+            self.timestamp_offset = None;
+        }
+    }
+
     fn rtp_data_received(
         &mut self,
+        leg: &mut ReceiverLegState,
         data: &[u8],
         addr: SocketAddr,
         media_time_at_reception: u64,
     ) -> ReceiverInternalResult<()> {
-        if addr.ip() != self.config.legs.primary.origin_ip {
-            self.report_packet_from_wrong_sender(addr);
+        if addr.ip() != leg.origin_ip {
+            self.report_packet_from_wrong_sender(leg.leg, addr);
             return Ok(());
         }
 
         let rtp = match RtpReader::new(data) {
             Ok(it) => it,
             Err(e) => {
-                self.report_malformed_packet(e);
+                self.report_malformed_packet(leg.leg, e);
                 return Ok(());
             }
         };
@@ -250,19 +391,13 @@ impl Receiver {
 
         let frames_in_packet = self.config.frames_in_buffer(rtp.payload().len());
 
-        if self.last_valid_data.elapsed().as_secs() >= 1 {
-            warn!(
-                "No valid RTP data received for more than 1 second, resetting sequence tracking."
-            );
-            self.reset_sequence_tracking();
-        }
-
-        if let (Some(last_ts), Some(last_seq)) = (self.last_timestamp, self.last_sequence_number) {
+        if let (Some(last_ts), Some(last_seq)) = (leg.last_timestamp, leg.last_sequence_number) {
             let expected_seq = last_seq.next();
             let expected_ts = last_ts.wrapping_add(frames_in_packet as u32);
             if seq != expected_seq {
                 debug!(
-                    "Inconsistent sequence number: {} (last was {})",
+                    "Inconsistent sequence number on {} leg: {} (last was {})",
+                    leg.leg,
                     u16::from(seq),
                     u16::from(last_seq)
                 );
@@ -273,15 +408,13 @@ impl Receiver {
                     debug!(
                         "Timestamp of out-of-order packet is consistent with sequence id, queuing it for playout"
                     );
-                    if let Some(ts_offset) = self.timestamp_offset {
-                        self.report_out_of_order_packet(&rtp, expected_seq, expected_ts, ts_offset);
-                    }
                 } else {
                     warn!(
-                        "Timestamp of out-of-order packet {} is not consistent with sequence id, discarding it",
-                        u16::from(rtp.sequence_number())
+                        "Timestamp of out-of-order packet {} on {} leg is not consistent with sequence id, discarding it",
+                        u16::from(rtp.sequence_number()),
+                        leg.leg
                     );
-                    self.report_inconsistent_timestamp();
+                    self.report_inconsistent_timestamp(leg.leg);
                     return Ok(());
                 }
             }
@@ -299,8 +432,8 @@ impl Receiver {
             self.calibrate_timestamp_offset(ts)?;
         }
 
-        self.last_sequence_number = Some(seq);
-        self.last_timestamp = Some(ts);
+        leg.last_sequence_number = Some(seq);
+        leg.last_timestamp = Some(ts);
 
         let Some(ingress_time) = self.unwrapped_timestamp(ts) else {
             return Ok(());
@@ -310,6 +443,7 @@ impl Receiver {
         let playout_time = ingress_time + link_offset_frames;
 
         self.report_packet_received(
+            leg.leg,
             media_time_at_reception,
             &rtp,
             seq,
@@ -318,13 +452,22 @@ impl Receiver {
         );
 
         if ingress_time > media_time_at_reception {
-            self.report_time_travelling_packet(media_time_at_reception, &rtp, ingress_time);
+            self.report_time_travelling_packet(
+                leg.leg,
+                media_time_at_reception,
+                &rtp,
+                ingress_time,
+            );
             self.calibrate_timestamp_offset(ts)?;
             // TODO check how far packet is off and if it is save to insert into the buffer
             // return Ok(());
         }
 
-        self.last_valid_data = Instant::now();
+        leg.last_valid_data = Some(Instant::now());
+        if !leg.up {
+            leg.up = true;
+            self.report_leg_status(leg.leg, true);
+        }
 
         self.tx.write(rtp.payload(), ingress_time);
 
@@ -341,7 +484,6 @@ impl Receiver {
     #[instrument(skip(self))]
     fn calibrate_timestamp_offset(&mut self, media_clock_ts: u32) -> ReceiverInternalResult<()> {
         let media_time = self.clock.current_time()?.media_time;
-
         let Some(offset) = timestamp_wrap_offset(media_time, media_clock_ts) else {
             // Either the clock has wrapped while the packet was in flight or the local clock is not
             // properly synced to PTP. Skipping calibration.
@@ -360,12 +502,6 @@ impl Receiver {
         self.timestamp_offset = Some(offset);
 
         Ok(())
-    }
-
-    fn reset_sequence_tracking(&mut self) {
-        self.last_sequence_number = None;
-        self.last_timestamp = None;
-        self.timestamp_offset = None;
     }
 }
 
@@ -398,13 +534,14 @@ mod monitoring {
             self.monitoring.receiver_state(ReceiverState::Created {
                 id: self.id.clone(),
                 label: self.label.clone(),
-                config: self.config.clone(),
+                config: Box::new(self.config.clone()),
                 address: buffer,
             });
         }
 
         pub(crate) fn report_packet_received(
             &mut self,
+            leg: Leg,
             media_time_at_reception: u64,
             rtp: &RtpReader<'_>,
             seq: Seq,
@@ -412,6 +549,7 @@ mod monitoring {
             playout_time: Frames,
         ) {
             self.monitoring.receiver_stats(RxStats::PacketReceived {
+                leg,
                 seq,
                 payload_len: rtp.payload().len(),
                 ingress_time,
@@ -429,47 +567,40 @@ mod monitoring {
                 .receiver_stats(RxStats::MediaClockOffsetChanged(offset, rtp_timestamp));
         }
 
-        pub(crate) fn report_packet_from_wrong_sender(&mut self, addr: SocketAddr) {
+        pub(crate) fn report_packet_from_wrong_sender(&mut self, leg: Leg, addr: SocketAddr) {
             self.monitoring
-                .receiver_stats(RxStats::PacketFromWrongSender(addr.ip()));
+                .receiver_stats(RxStats::PacketFromWrongSender(leg, addr.ip()));
         }
 
-        pub(crate) fn report_malformed_packet(&mut self, e: rtp_rs::RtpReaderError) {
+        pub(crate) fn report_malformed_packet(&mut self, leg: Leg, e: rtp_rs::RtpReaderError) {
             self.monitoring
-                .receiver_stats(RxStats::MalformedRtpPacket(format!("{e:?}")));
+                .receiver_stats(RxStats::MalformedRtpPacket(leg, format!("{e:?}")));
         }
 
-        pub(crate) fn report_inconsistent_timestamp(&mut self) {
+        pub(crate) fn report_inconsistent_timestamp(&mut self, leg: Leg) {
             self.monitoring
-                .receiver_stats(RxStats::InconsistentTimestamp);
-        }
-
-        pub(crate) fn report_out_of_order_packet(
-            &mut self,
-            rtp: &RtpReader<'_>,
-            expected_seq: Seq,
-            expected_ts: u32,
-            ts_offset: u64,
-        ) {
-            self.monitoring.receiver_stats(RxStats::OutOfOrderPacket {
-                expected_timestamp: ts_offset + expected_ts as u64,
-                expected_sequence_number: expected_seq,
-                actual_sequence_number: rtp.sequence_number(),
-            });
+                .receiver_stats(RxStats::InconsistentTimestamp(leg));
         }
 
         pub(crate) fn report_time_travelling_packet(
             &mut self,
+            leg: Leg,
             media_time_at_reception: u64,
             rtp: &RtpReader<'_>,
             ingress_time: u64,
         ) {
             self.monitoring
                 .receiver_stats(RxStats::TimeTravellingPacket {
+                    leg,
                     sequence_number: rtp.sequence_number(),
                     ingress_time,
                     media_time_at_reception,
                 });
+        }
+
+        pub(crate) fn report_leg_status(&mut self, leg: Leg, up: bool) {
+            self.monitoring
+                .receiver_stats(RxStats::LegStatus { leg, up });
         }
 
         pub(crate) fn report_receiver_destroyed(&mut self) {
@@ -611,5 +742,169 @@ mod test {
     fn calibration_is_skipped_when_local_clock_wrapped_in_flight() {
         let media_time = (WRAPS + 1) * U32_WRAP - 10;
         assert_eq!(reconstruct(media_time, 0x9000_0000, 48), None);
+    }
+
+    /// Each leg of a redundant stream delivers only half of the packets; together they must fill the
+    /// buffer without gaps.
+    #[tokio::test]
+    async fn redundant_legs_complement_each_other() {
+        use crate::{
+            buffer::receiver::ReadResult,
+            formats::{AudioFormat, FrameFormat, SampleFormat, SampleReader, SampleWriter},
+            time::UnixMediaClock,
+        };
+        use pnet::datalink;
+        use rtp_rs::RtpPacketBuilder;
+
+        const FRAMES_PER_PACKET: u64 = 48;
+        const PACKETS: u64 = 100;
+        const CHANNELS: usize = 2;
+        let sample_format = SampleFormat::L24;
+
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let free_port = || {
+            std::net::UdpSocket::bind("127.0.0.1:0")
+                .expect("bound")
+                .local_addr()
+                .expect("address")
+        };
+        let (primary, secondary) = (free_port(), free_port());
+        let leg = |source| ReceiverLeg {
+            source,
+            origin_ip: [127, 0, 0, 1].into(),
+        };
+        let config = ReceiverConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: CHANNELS,
+                    sample_format,
+                },
+            },
+            legs: Legs::redundant(leg(primary), leg(secondary)),
+            rtp_offset: 0,
+            channel_labels: vec![],
+            link_offset: "4".parse().expect("valid link offset"),
+            delay_calculation_interval: None,
+        };
+
+        let mut clock = Clock::System(UnixMediaClock::system_clock(48_000));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(1))
+            .start_raw(async move |s: Subsystem| {
+                let mut api = start_receiver(
+                    "app".to_owned(),
+                    "redundant".to_owned(),
+                    "test".to_owned(),
+                    Legs::redundant(iface.clone(), iface),
+                    config,
+                    clock.clone(),
+                    Monitoring::disconnected(),
+                    &s,
+                )
+                .await
+                .expect("receiver started");
+
+                // the value of a frame's first channel, never 0 so that gaps are noticed
+                let value = |frame: u64| ((frame + 1) * 1000) as f32 / (1 << 23) as f32;
+
+                // packets from the recent past, so they are still in the buffer when read
+                let start = clock.current_time().expect("time").media_time
+                    - (PACKETS + 10) * FRAMES_PER_PACKET;
+                let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bound");
+                let mut payload = vec![0u8; FRAMES_PER_PACKET as usize * CHANNELS * 3];
+                let mut packet = [0u8; 2048];
+                for i in 0..PACKETS {
+                    for (frame, samples) in payload.chunks_mut(CHANNELS * 3).enumerate() {
+                        let frame = i * FRAMES_PER_PACKET + frame as u64;
+                        sample_format.write_sample(value(frame), &mut samples[..3]);
+                    }
+                    let len = RtpPacketBuilder::new()
+                        .payload_type(98)
+                        .sequence(Seq::from(i as u16))
+                        .timestamp(((start + i * FRAMES_PER_PACKET) % U32_WRAP) as u32)
+                        .payload(&payload)
+                        .build_into(&mut packet)
+                        .expect("packet built");
+                    // even packets only on the primary leg, odd ones only on the secondary leg
+                    let target = if i % 2 == 0 { primary } else { secondary };
+                    sender.send_to(&packet[..len], target).expect("sent");
+                }
+
+                let frames = (PACKETS * FRAMES_PER_PACKET) as usize;
+                let mut left = vec![0.0f32; frames];
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    let buffers = [Some(left.as_mut_slice())].into_iter();
+                    match api.receive(buffers, start, frames).expect("read") {
+                        ReadResult::Ok(_) => break,
+                        ReadResult::NotReady(_) if Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(10)).await
+                        }
+                        _ => panic!("data not received"),
+                    }
+                }
+
+                for (frame, sample) in left.iter().enumerate() {
+                    let mut expected = [0u8; 3];
+                    sample_format.write_sample(value(frame as u64), &mut expected);
+                    let expected: f32 = sample_format.read_sample(&expected);
+                    assert_eq!(*sample, expected, "frame {frame}");
+                }
+
+                api.stop().await;
+                done_tx.send(()).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+    }
+
+    #[tokio::test]
+    async fn redundant_receiver_needs_a_secondary_nic() {
+        use crate::formats::{AudioFormat, FrameFormat, SampleFormat};
+        use pnet::datalink;
+
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let leg = ReceiverLeg {
+            source: ([127, 0, 0, 1], 0).into(),
+            origin_ip: [127, 0, 0, 1].into(),
+        };
+        let config = ReceiverConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 2,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            legs: Legs::redundant(leg, leg),
+            rtp_offset: 0,
+            channel_labels: vec![],
+            link_offset: "4".parse().expect("valid link offset"),
+            delay_calculation_interval: None,
+        };
+        assert!(matches!(
+            open_legs(&config, Legs::single(iface)),
+            Err(crate::error::ReceiverInternalError::ConfigError(
+                ConfigError::NoSecondaryNic
+            ))
+        ));
     }
 }

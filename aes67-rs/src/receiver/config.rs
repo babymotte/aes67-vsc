@@ -463,34 +463,125 @@ fn parse_connection_address(address: &str) -> Result<IpAddr, ConfigError> {
         .map_err(|_| ConfigError::InvalidSdp(format!("invalid connection address: {address}")))
 }
 
+/// The media descriptions of the legs of a session: the two media descriptions of a duplication group
+/// (`a=group:DUP <primary mid> <secondary mid>`, RFC 7104, SMPTE ST 2022-7), otherwise the first media
+/// description.
+fn select_media(sd: &SessionDescription) -> Result<Legs<&MediaDescription>, ConfigError> {
+    let dup_group = sd
+        .attributes
+        .iter()
+        .filter(|a| a.key == "group")
+        .filter_map(|a| a.value.as_deref())
+        .map(|v| v.split_whitespace().collect::<Vec<_>>())
+        .find(|tokens| tokens.first() == Some(&"DUP"));
+
+    if let Some(tokens) = dup_group
+        && let [_, primary, secondary, ..] = tokens.as_slice()
+    {
+        // the mids are just names, which one is primary is given by their order in the group
+        let find = |mid: &str| {
+            sd.media_descriptions
+                .iter()
+                .find(|m| m.attribute("mid").flatten() == Some(mid))
+                .ok_or_else(|| {
+                    ConfigError::InvalidSdp(format!("no media description with mid '{mid}'"))
+                })
+        };
+        return Ok(Legs::redundant(find(primary)?, find(secondary)?));
+    }
+
+    sd.media_descriptions
+        .first()
+        .map(Legs::single)
+        .ok_or_else(|| ConfigError::InvalidSdp("no media description found".to_owned()))
+}
+
+/// The (first) format of a media description and its rtpmap.
+fn media_format(media: &MediaDescription) -> Result<(&str, &str), ConfigError> {
+    let fmt = media
+        .media_name
+        .formats
+        .first()
+        .ok_or_else(|| ConfigError::InvalidSdp("no media format found".to_owned()))?;
+
+    // there is one rtpmap per payload type, use the one for the (first) format of the media
+    let rtpmap = media
+        .attributes
+        .iter()
+        .filter(|a| a.key == "rtpmap")
+        .filter_map(|a| a.value.as_deref())
+        .find(|v| v.split_whitespace().next() == Some(fmt.as_str()))
+        .ok_or_else(|| ConfigError::InvalidSdp(format!("no rtpmap found for format {fmt}")))?;
+
+    Ok((fmt, rtpmap))
+}
+
+/// The leg-specific parts of a media description. The sender's address is taken from the
+/// `a=source-filter` attribute (RFC 4570) if there is one, otherwise from the origin.
+fn session_leg(
+    sd: &SessionDescription,
+    media: &MediaDescription,
+    origin_ip: IpAddr,
+) -> Result<SessionLeg, ConfigError> {
+    let destination_address = media
+        .connection_information
+        .as_ref()
+        .or(sd.connection_information.as_ref())
+        .ok_or_else(|| {
+            ConfigError::InvalidSdp(format!("no connection information for media {media:?}"))
+        })?
+        .address
+        .as_ref()
+        .ok_or_else(|| ConfigError::InvalidSdp("no address for media".to_owned()))?
+        .address
+        .to_owned();
+    let destination_ip = parse_connection_address(&destination_address)?;
+    let destination_port = media.media_name.port.value.to_owned() as u16;
+
+    let origin_ip = attribute(sd, media, "source-filter")
+        .and_then(source_filter_origin)
+        .unwrap_or(origin_ip);
+
+    let refclk = attribute(sd, media, "ts-refclk")
+        .map(RefClk::parse)
+        .ok_or_else(|| ConfigError::InvalidSdp("no ts-refclk".to_owned()))?;
+
+    Ok(SessionLeg {
+        destination_ip,
+        destination_port,
+        origin_ip,
+        refclk,
+    })
+}
+
+/// The (first) source address of an inclusive source filter:
+/// `incl IN <IP4|IP6|*> <destination address> <source address> …` (RFC 4570).
+fn source_filter_origin(filter: &str) -> Option<IpAddr> {
+    match filter.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["incl", "IN", _, _, source, ..] => source.parse().ok(),
+        _ => None,
+    }
+}
+
 impl TryFrom<&SessionDescription> for SessionInfo {
     type Error = ConfigError;
 
     fn try_from(sd: &SessionDescription) -> Result<Self, Self::Error> {
         let origin_ip = sd.origin.unicast_address.parse()?;
 
-        let media = if let Some(it) = sd.media_descriptions.first() {
-            it
-        } else {
+        let Legs {
+            primary: media,
+            secondary: secondary_media,
+        } = select_media(sd)?;
+
+        let (fmt, rtpmap) = media_format(media)?;
+        if let Some(secondary) = secondary_media
+            && media_format(secondary)? != (fmt, rtpmap)
+        {
             return Err(ConfigError::InvalidSdp(
-                "no media description found".to_owned(),
+                "the legs of the DUP group have different formats".to_owned(),
             ));
-        };
-
-        let fmt = if let Some(format) = media.media_name.formats.first() {
-            format
-        } else {
-            return Err(ConfigError::InvalidSdp("no media format found".to_owned()));
-        };
-
-        // there is one rtpmap per payload type, use the one for the (first) format of the media
-        let rtpmap = media
-            .attributes
-            .iter()
-            .filter(|a| a.key == "rtpmap")
-            .filter_map(|a| a.value.as_deref())
-            .find(|v| v.split_whitespace().next() == Some(fmt.as_str()))
-            .ok_or_else(|| ConfigError::InvalidSdp(format!("no rtpmap found for format {fmt}")))?;
+        }
 
         let (payload_type, sample_format, sample_rate, channels) =
             if let Some(caps) = RTPMAP_REGEX.captures(rtpmap) {
@@ -517,7 +608,7 @@ impl TryFrom<&SessionDescription> for SessionInfo {
         };
         adjust_labels_for_channel_count(channels, &mut channel_labels);
 
-        if &payload_type != fmt {
+        if payload_type != fmt {
             return Err(ConfigError::InvalidSdp(
                 "rtpmap and media description payload types do not match".to_owned(),
             ));
@@ -550,20 +641,6 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             version: session_version,
         };
 
-        let global_c = sd.connection_information.as_ref();
-        let destination_address = media
-            .connection_information
-            .as_ref()
-            .or(global_c)
-            .ok_or_else(|| {
-                ConfigError::InvalidSdp(format!("no connection information for media {media:?}"))
-            })?
-            .address
-            .as_ref()
-            .ok_or_else(|| ConfigError::InvalidSdp("no address for media".to_owned()))?
-            .address
-            .to_owned();
-        let destination_ip = parse_connection_address(&destination_address)?;
         let rtp_offset = attribute(sd, media, "mediaclk")
             .and_then(|clk| {
                 if let Some(caps) = MEDIACLK_REGEX.captures(clk) {
@@ -574,27 +651,21 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             })
             .unwrap_or(0);
 
-        let destination_port = media.media_name.port.value.to_owned() as u16;
-
         let payload_type = payload_type
             .parse()
             .map_err(|_| ConfigError::InvalidSdp("invalid payload type".to_owned()))?;
 
-        let refclk = attribute(sd, media, "ts-refclk")
-            .map(RefClk::parse)
-            .ok_or_else(|| ConfigError::InvalidSdp("no ts-refclk".to_owned()))?;
+        let legs = Legs {
+            primary: media,
+            secondary: secondary_media,
+        }
+        .try_map(|media| session_leg(sd, media, origin_ip))?;
 
         Ok(SessionInfo {
             id: session_id,
             name,
             channels,
-            // TODO parse the secondary leg (RFC 7104 DUP group)
-            legs: Legs::single(SessionLeg {
-                destination_ip,
-                destination_port,
-                origin_ip,
-                refclk,
-            }),
+            legs,
             packet_time,
             sample_format: audio_format.frame_format.sample_format,
             sample_rate: audio_format.sample_rate,
@@ -670,6 +741,120 @@ a=mediaclk:direct=963214424
             PartialReceiverConfig::from_sdp_content("this is not an SDP"),
             Err(ConfigError::InvalidSdp(_))
         ));
+    }
+
+    /// A redundant stream as announced by a real device: RFC 7104 duplication group, a source filter per
+    /// leg and a session level connection that repeats the primary leg's.
+    const REDUNDANT: &str = "v=0
+o=- 4 0 IN IP4 10.47.1.109
+s=Anubis_611465_4
+c=IN IP4 239.1.1.109/15
+t=0 0
+a=clock-domain:PTPv2 0
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-0F-FA-D0:0
+a=mediaclk:direct=0
+a=group:DUP Primary Secondary
+m=audio 5004 RTP/AVP 98
+c=IN IP4 239.1.1.109/15
+a=rtpmap:98 L24/48000/8
+a=source-filter: incl IN IP4 239.1.1.109 10.47.1.109
+a=clock-domain:PTPv2 0
+a=sync-time:0
+a=framecount:48
+a=palign:0
+a=ptime:1
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-0F-FA-D0:0
+a=mediaclk:direct=0
+a=recvonly
+a=mid:Primary
+m=audio 5004 RTP/AVP 98
+c=IN IP4 239.1.2.210/15
+a=rtpmap:98 L24/48000/8
+a=source-filter: incl IN IP4 239.1.2.210 10.47.2.102
+a=clock-domain:PTPv2 0
+a=sync-time:0
+a=framecount:48
+a=palign:0
+a=ptime:1
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-0F-FA-D0:0
+a=mediaclk:direct=0
+a=recvonly
+a=mid:Secondary
+";
+
+    #[test]
+    fn redundant_sdp_is_parsed() {
+        let info = parse(REDUNDANT).expect("valid redundant SDP");
+        let refclk = RefClk::Master {
+            standard: "IEEE1588-2008".to_owned(),
+            mac: "00-1D-C1-FF-FE-0F-FA-D0".to_owned(),
+            domain: 0,
+        };
+        assert_eq!(
+            info.legs,
+            Legs::redundant(
+                SessionLeg {
+                    destination_ip: IpAddr::from([239, 1, 1, 109]),
+                    destination_port: 5004,
+                    origin_ip: IpAddr::from([10, 47, 1, 109]),
+                    refclk: refclk.clone(),
+                },
+                SessionLeg {
+                    destination_ip: IpAddr::from([239, 1, 2, 210]),
+                    destination_port: 5004,
+                    // from the source filter, the o= line only has the primary network's address
+                    origin_ip: IpAddr::from([10, 47, 2, 102]),
+                    refclk,
+                }
+            )
+        );
+        assert_eq!(info.channels, 8);
+        assert_eq!(info.payload_type, 98);
+    }
+
+    #[test]
+    fn primary_leg_is_given_by_the_order_in_the_dup_group() {
+        let sdp = REDUNDANT.replace(
+            "a=group:DUP Primary Secondary",
+            "a=group:DUP Secondary Primary",
+        );
+        let info = parse(&sdp).expect("valid redundant SDP");
+        assert_eq!(
+            info.legs.primary.destination_ip,
+            IpAddr::from([239, 1, 2, 210])
+        );
+        assert_eq!(
+            info.legs.secondary.expect("secondary leg").destination_ip,
+            IpAddr::from([239, 1, 1, 109])
+        );
+    }
+
+    #[test]
+    fn dup_group_with_unknown_mid_is_an_error() {
+        let sdp = REDUNDANT.replace(
+            "a=group:DUP Primary Secondary",
+            "a=group:DUP Primary Tertiary",
+        );
+        assert!(matches!(parse(&sdp), Err(ConfigError::InvalidSdp(_))));
+    }
+
+    #[test]
+    fn dup_group_legs_must_have_the_same_format() {
+        let sdp = REDUNDANT.replacen("a=rtpmap:98 L24/48000/8", "a=rtpmap:98 L24/48000/2", 1);
+        assert!(matches!(parse(&sdp), Err(ConfigError::InvalidSdp(_))));
+    }
+
+    #[test]
+    fn redundant_receiver_config_is_created_from_sdp() {
+        let config = PartialReceiverConfig::from_sdp_content(REDUNDANT).expect("valid SDP");
+        let legs = config.legs.expect("legs");
+        assert_eq!(
+            legs.secondary,
+            Some(ReceiverLeg {
+                source: SocketAddr::from(([239, 1, 2, 210], 5004)),
+                origin_ip: IpAddr::from([10, 47, 2, 102]),
+            })
+        );
     }
 
     #[test]

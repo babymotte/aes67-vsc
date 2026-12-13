@@ -387,10 +387,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         let clock = get_primary_clock(name.clone(), clock_mode, config.audio.sample_rate)?;
         self.watch_ptp_status(&clock).await;
 
-        let audio_nics = Legs::single(find_nic_with_name(&config.audio.nic)?);
+        let audio_nics = config.audio.nic.clone().try_map(find_nic_with_name)?;
 
+        // TODO also discover sessions announced on the secondary network
         self.discovery
-            .start_sap_discovery(config.audio.nic.clone())
+            .start_sap_discovery(config.audio.nic.primary.clone())
             .await?;
 
         let vsc_api = VirtualSoundCardApi::new(
@@ -1002,6 +1003,30 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 )
                 .await?;
         }
+        if let Some(Legs {
+            secondary: Some(ReceiverLeg { source, origin_ip }),
+            ..
+        }) = &config.legs
+        {
+            self.wb
+                .set_async(
+                    topic!(self.app_id, "config", "rx", id, "secondarySourceIP"),
+                    source.ip().to_string(),
+                )
+                .await?;
+            self.wb
+                .set_async(
+                    topic!(self.app_id, "config", "rx", id, "secondarySourcePort"),
+                    source.port(),
+                )
+                .await?;
+            self.wb
+                .set_async(
+                    topic!(self.app_id, "config", "rx", id, "secondaryOriginIP"),
+                    origin_ip.to_string(),
+                )
+                .await?;
+        }
         if let Some(link_offset) = &config.link_offset {
             self.wb
                 .set_async(
@@ -1119,9 +1144,47 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             label,
             link_offset,
             rtp_offset,
-            legs: Legs::single(ReceiverLeg { source, origin_ip }),
+            legs: Legs {
+                primary: ReceiverLeg { source, origin_ip },
+                secondary: self.fetch_secondary_receiver_leg(id).await?,
+            },
         };
         Ok(config)
+    }
+
+    /// The secondary leg of a redundant receiver, if all of its parameters are configured.
+    async fn fetch_secondary_receiver_leg(
+        &self,
+        id: SessionId,
+    ) -> VscApiResult<Option<ReceiverLeg>> {
+        let ip = self
+            .wb
+            .get::<String>(topic!(self.app_id, "config", "rx", id, "secondarySourceIP"))
+            .await?;
+        let port = self
+            .wb
+            .get::<u16>(topic!(
+                self.app_id,
+                "config",
+                "rx",
+                id,
+                "secondarySourcePort"
+            ))
+            .await?;
+        let origin_ip = self
+            .wb
+            .get::<String>(topic!(self.app_id, "config", "rx", id, "secondaryOriginIP"))
+            .await?;
+        let (Some(ip), Some(port), Some(origin_ip)) = (ip, port, origin_ip) else {
+            return Ok(None);
+        };
+        if ip.trim().is_empty() || origin_ip.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ReceiverLeg {
+            source: SocketAddr::new(ip.parse()?, port),
+            origin_ip: origin_ip.parse()?,
+        }))
     }
 
     async fn config_param<T: DeserializeOwned>(

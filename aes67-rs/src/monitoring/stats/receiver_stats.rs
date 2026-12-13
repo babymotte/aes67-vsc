@@ -17,19 +17,103 @@
 
 use crate::{
     formats::{Frames, MilliSeconds},
-    monitoring::{Delay, ReceiverStatsReport, Report, RxStats, StatsReport},
+    legs::Leg,
+    monitoring::{
+        Delay, ReceiverStatsReport, Report, RxStats, Skew, StatsReport,
+        stats::seq_window::{Reception, SeqWindow},
+    },
     receiver::config::ReceiverConfig,
     time::{MICROS_PER_MILLI_F, MICROS_PER_SEC, MILLIS_PER_SEC_F},
-    utils::{AverageCalculationBuffer, U16_WRAP},
+    utils::AverageCalculationBuffer,
 };
 use rtp_rs::Seq;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     net::IpAddr,
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+
+/// Packets missing for this many sequence numbers on a single leg count as lost.
+const LEG_WINDOW: usize = 64;
+/// Packets missing for this many sequence numbers on all legs count as lost. This must cover the skew
+/// between the legs of a redundant stream, otherwise packets arriving on the slower leg would be
+/// counted as lost although they arrived in time: 1024 packets are 128 ms at the smallest packet time
+/// of 125 µs.
+const STREAM_WINDOW: usize = 1024;
+/// How often counters and averages are reported at most.
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A counter that is reported at most once per [`REPORT_INTERVAL`] after it has changed.
+#[derive(Default)]
+struct Counter {
+    total: usize,
+    changed_since: Option<Instant>,
+}
+
+impl Counter {
+    fn add(&mut self, n: usize) {
+        if n > 0 {
+            self.total += n;
+            self.changed_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// The total, if it has changed and is due to be reported.
+    fn due(&mut self) -> Option<usize> {
+        let since = self.changed_since?;
+        if since.elapsed() < REPORT_INTERVAL {
+            return None;
+        }
+        self.changed_since = None;
+        Some(self.total)
+    }
+}
+
+struct LegStats {
+    window: SeqWindow<LEG_WINDOW>,
+    lost: Counter,
+    late: Counter,
+    up: bool,
+}
+
+impl LegStats {
+    fn new() -> Self {
+        LegStats {
+            window: SeqWindow::new(),
+            lost: Counter::default(),
+            late: Counter::default(),
+            up: false,
+        }
+    }
+}
+
+/// Average skew between the legs, accumulated over one report interval.
+#[derive(Default)]
+struct SkewStats {
+    sum: i64,
+    count: i64,
+    since: Option<Instant>,
+}
+
+impl SkewStats {
+    fn add(&mut self, frames: i64) {
+        self.sum += frames;
+        self.count += 1;
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    fn due(&mut self) -> Option<i64> {
+        let since = self.since?;
+        if since.elapsed() < REPORT_INTERVAL || self.count == 0 {
+            return None;
+        }
+        let average = self.sum / self.count;
+        *self = SkewStats::default();
+        Some(average)
+    }
+}
 
 pub struct ReceiverStats {
     id: String,
@@ -38,15 +122,18 @@ pub struct ReceiverStats {
     delay_buffer: AverageCalculationBuffer<Frames>,
     measured_link_offset: AverageCalculationBuffer<Frames>,
     timestamp_offset: Option<u64>,
-    skipped_packets: HashMap<Frames, Seq>,
-    lost_packet_counter: usize,
-    late_packet_counter: usize,
     muted: bool,
     buffer_address: Option<crate::buffer::AudioBufferPointer>,
     delays: VecDeque<Delay>,
     packet_counter: u64,
-    pending_lossed_packets_detection: Option<Instant>,
-    pending_late_packets_detection: Option<Instant>,
+    /// Per-leg statistics, indexed by [`Leg::index`].
+    legs: [LegStats; 2],
+    /// The stream as a whole, i.e. the first copy of each packet, whichever leg it arrived on. Stores
+    /// the leg and arrival time of the first copy to measure the skew between the legs.
+    stream: SeqWindow<STREAM_WINDOW, (Leg, Frames)>,
+    stream_lost: Counter,
+    stream_late: Counter,
+    skew: SkewStats,
 }
 
 impl ReceiverStats {
@@ -59,14 +146,14 @@ impl ReceiverStats {
             measured_link_offset: AverageCalculationBuffer::new(vec![0; 1000].into()),
             delay_buffer: AverageCalculationBuffer::new(vec![0; 1000].into()),
             timestamp_offset: None,
-            skipped_packets: HashMap::new(),
-            lost_packet_counter: 0,
-            late_packet_counter: 0,
             muted: false,
             delays: VecDeque::new(),
             packet_counter: 0,
-            pending_lossed_packets_detection: None,
-            pending_late_packets_detection: None,
+            legs: [LegStats::new(), LegStats::new()],
+            stream: SeqWindow::new(),
+            stream_lost: Counter::default(),
+            stream_late: Counter::default(),
+            skew: SkewStats::default(),
         }
     }
 
@@ -79,10 +166,11 @@ impl ReceiverStats {
             RxStats::BufferUnderrun => {
                 // TODO: no ReceiverStatsReport variant exists yet
             }
-            RxStats::InconsistentTimestamp => {
+            RxStats::InconsistentTimestamp(_) => {
                 // TODO: no ReceiverStatsReport variant exists yet
             }
             RxStats::PacketReceived {
+                leg,
                 seq,
                 payload_len,
                 ingress_time,
@@ -90,6 +178,7 @@ impl ReceiverStats {
                 media_time_at_reception,
             } => {
                 self.process_packet_reception(
+                    leg,
                     seq,
                     payload_len,
                     ingress_time,
@@ -98,28 +187,21 @@ impl ReceiverStats {
                 )
                 .await;
             }
-            RxStats::OutOfOrderPacket {
-                expected_timestamp,
-                expected_sequence_number,
-                actual_sequence_number,
-            } => {
-                self.process_out_of_order_packet(
-                    expected_timestamp,
-                    expected_sequence_number,
-                    actual_sequence_number,
-                )
-                .await;
-            }
-            RxStats::MalformedRtpPacket(e) => {
-                debug!("{}: Received malformed rtp packet: {e}", self.id);
+            RxStats::MalformedRtpPacket(leg, e) => {
+                debug!(
+                    "{}: Received malformed rtp packet on {leg} leg: {e}",
+                    self.id
+                );
                 // TODO publish
             }
             RxStats::TimeTravellingPacket {
+                leg,
                 sequence_number,
                 ingress_time,
                 media_time_at_reception,
             } => {
                 self.process_time_travelling_packet(
+                    leg,
                     sequence_number,
                     ingress_time,
                     media_time_at_reception,
@@ -140,15 +222,23 @@ impl ReceiverStats {
                 self.process_media_clock_offset_change(offset, rtp_timestamp)
                     .await;
             }
-            RxStats::PacketFromWrongSender(ip) => {
-                self.process_packet_from_wrong_sender(ip).await;
+            RxStats::PacketFromWrongSender(leg, ip) => {
+                self.process_packet_from_wrong_sender(leg, ip).await;
             }
             RxStats::Muted(muted) => self.process_muted(muted).await,
+            RxStats::LegStatus { leg, up } => self.process_leg_status(leg, up).await,
         }
+    }
+
+    fn is_redundant(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.legs.is_redundant())
     }
 
     async fn process_time_travelling_packet(
         &mut self,
+        leg: Leg,
         sequence_number: Seq,
         ingress_time: u64,
         media_time_at_reception: u64,
@@ -160,7 +250,7 @@ impl ReceiverStats {
         let diff_usec =
             (diff as f64 * MICROS_PER_SEC as f64 / desc.audio_format.sample_rate as f64) as u64;
         debug!(
-            "{}: Packet {} was received {diff} frames / {diff_usec} µs before it was sent, sender and receiver clocks must be out of sync.",
+            "{}: Packet {} on {leg} leg was received {diff} frames / {diff_usec} µs before it was sent, sender and receiver clocks must be out of sync.",
             self.id,
             u16::from(sequence_number)
         );
@@ -169,18 +259,64 @@ impl ReceiverStats {
 
     async fn process_packet_reception(
         &mut self,
+        leg: Leg,
         seq: Seq,
         payload_len: usize,
         ingress_time: Frames,
         playout_time: Frames,
         media_time_at_reception: Frames,
     ) {
-        self.packet_counter += 1;
-
-        if media_time_at_reception > playout_time {
-            let delay = media_time_at_reception - playout_time;
-            self.process_late_packet(seq, ingress_time, delay).await;
+        let late = media_time_at_reception > playout_time;
+        if late {
+            self.log_late_packet(
+                leg,
+                seq,
+                ingress_time,
+                media_time_at_reception - playout_time,
+            );
         }
+
+        let leg_stats = &mut self.legs[leg.index()];
+        let (_, lost) = leg_stats.window.receive(seq.into(), ());
+        leg_stats.lost.add(lost);
+        if late {
+            leg_stats.late.add(1);
+        }
+
+        let (reception, lost) = self
+            .stream
+            .receive(seq.into(), (leg, media_time_at_reception));
+        self.stream_lost.add(lost);
+
+        match reception {
+            Reception::First => {
+                if late {
+                    self.stream_late.add(1);
+                }
+                // delays are those of the copy that is actually played out
+                self.update_delays(payload_len, ingress_time, media_time_at_reception)
+                    .await;
+            }
+            Reception::Duplicate((first_leg, first_arrival)) if first_leg != leg => {
+                let secondary_later = media_time_at_reception as i64 - first_arrival as i64;
+                self.skew.add(match first_leg {
+                    Leg::Primary => secondary_later,
+                    Leg::Secondary => -secondary_later,
+                });
+            }
+            Reception::Duplicate(_) | Reception::Outdated => {}
+        }
+
+        self.report_due_stats().await;
+    }
+
+    async fn update_delays(
+        &mut self,
+        payload_len: usize,
+        ingress_time: Frames,
+        media_time_at_reception: Frames,
+    ) {
+        self.packet_counter += 1;
 
         let Some(config) = &self.config.clone() else {
             return;
@@ -195,24 +331,96 @@ impl ReceiverStats {
         let network_delay = delay.saturating_sub(frames_in_packet);
         self.evaluate_network_delay(config, frames_in_packet, network_delay)
             .await;
+    }
 
-        self.skipped_packets.remove(&ingress_time);
+    async fn report_due_stats(&mut self) {
+        let now = SystemTime::now();
+        let mut reports = vec![];
 
-        if let Some(pending) = &self.pending_late_packets_detection
-            && pending.elapsed() >= Duration::from_secs(1)
-        {
-            self.tx
-                .send(Report::Stats(StatsReport::Receiver(
-                    ReceiverStatsReport::LatePackets {
+        if let Some(lost_packets) = self.stream_lost.due() {
+            reports.push(ReceiverStatsReport::LostPackets {
+                receiver: self.id.clone(),
+                leg: None,
+                lost_packets,
+                timestamp: now,
+            });
+        }
+        if let Some(late_packets) = self.stream_late.due() {
+            reports.push(ReceiverStatsReport::LatePackets {
+                receiver: self.id.clone(),
+                leg: None,
+                late_packets,
+                timestamp: now,
+            });
+        }
+
+        // for a single leg these are the same as the stream's numbers
+        if self.is_redundant() {
+            for leg in [Leg::Primary, Leg::Secondary] {
+                let stats = &mut self.legs[leg.index()];
+                if let Some(lost_packets) = stats.lost.due() {
+                    reports.push(ReceiverStatsReport::LostPackets {
                         receiver: self.id.clone(),
-                        late_packets: self.late_packet_counter,
-                        timestamp: SystemTime::now(),
+                        leg: Some(leg),
+                        lost_packets,
+                        timestamp: now,
+                    });
+                }
+                if let Some(late_packets) = stats.late.due() {
+                    reports.push(ReceiverStatsReport::LatePackets {
+                        receiver: self.id.clone(),
+                        leg: Some(leg),
+                        late_packets,
+                        timestamp: now,
+                    });
+                }
+            }
+
+            if let (Some(frames), Some(config)) = (self.skew.due(), &self.config) {
+                let millis = frames as f64 * MILLIS_PER_SEC_F as f64
+                    / config.audio_format.sample_rate as f64;
+                debug!(
+                    "{}: Skew between legs: {frames} frames / {millis:.3} ms",
+                    self.id
+                );
+                reports.push(ReceiverStatsReport::LegSkew {
+                    receiver: self.id.clone(),
+                    skew: Skew {
+                        frames,
+                        millis: millis as MilliSeconds,
                     },
-                )))
+                });
+            }
+        }
+
+        for report in reports {
+            self.tx
+                .send(Report::Stats(StatsReport::Receiver(report)))
                 .await
                 .ok();
-            self.pending_late_packets_detection = None;
         }
+    }
+
+    async fn process_leg_status(&mut self, leg: Leg, up: bool) {
+        let stats = &mut self.legs[leg.index()];
+        stats.up = up;
+        if !up {
+            // packets missing during an outage are not counted as lost, the outage itself is reported
+            stats.window.reset();
+            if self.legs.iter().all(|it| !it.up) {
+                self.stream.reset();
+            }
+        }
+        self.tx
+            .send(Report::Stats(StatsReport::Receiver(
+                ReceiverStatsReport::LegStatus {
+                    receiver: self.id.clone(),
+                    leg,
+                    up,
+                },
+            )))
+            .await
+            .ok();
     }
 
     async fn update_delay(&mut self, config: &ReceiverConfig, delay: Frames) {
@@ -315,49 +523,6 @@ impl ReceiverStats {
                 .await
                 .ok();
         }
-
-        let mut missing_timestamps = vec![];
-
-        self.skipped_packets.retain(|ts, seq| {
-            let missed = ts > &ingress_time;
-            if missed {
-                missing_timestamps.push((*ts, *seq));
-            }
-            !missed
-        });
-
-        if !missing_timestamps.is_empty() {
-            missing_timestamps.sort_by(|(ts_a, _), (ts_b, _)| ts_a.cmp(ts_b));
-            debug!(
-                "{}: Lost packets: {}",
-                self.id,
-                missing_timestamps
-                    .iter()
-                    .map(|(ts, seq)| format!("{{seq: {}, ts: {}}}", u16::from(*seq), ts))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            );
-            self.lost_packet_counter += missing_timestamps.len();
-            if self.pending_lossed_packets_detection.is_none() {
-                self.pending_lossed_packets_detection = Some(Instant::now());
-            }
-        }
-
-        if let Some(pending) = &self.pending_lossed_packets_detection
-            && pending.elapsed() >= Duration::from_secs(1)
-        {
-            self.tx
-                .send(Report::Stats(StatsReport::Receiver(
-                    ReceiverStatsReport::LostPackets {
-                        receiver: self.id.clone(),
-                        lost_packets: self.lost_packet_counter,
-                        timestamp: SystemTime::now(),
-                    },
-                )))
-                .await
-                .ok();
-            self.pending_lossed_packets_detection = None;
-        }
     }
 
     async fn process_media_clock_offset_change(&mut self, offset: u64, rtp_timestamp: u32) {
@@ -393,13 +558,14 @@ impl ReceiverStats {
         }
     }
 
-    async fn process_packet_from_wrong_sender(&self, ip: IpAddr) {
+    async fn process_packet_from_wrong_sender(&self, leg: Leg, ip: IpAddr) {
         let Some(desc) = &self.config else {
             return;
         };
+        let expected = desc.legs.get(leg).map(|it| it.origin_ip);
         debug!(
-            "{}: Received packet from wrong sender: {} (expected {})",
-            self.id, ip, desc.legs.primary.origin_ip
+            "{}: Received packet from wrong sender on {leg} leg: {} (expected {:?})",
+            self.id, ip, expected
         );
         // TODO collect stats + publish
     }
@@ -420,41 +586,19 @@ impl ReceiverStats {
         }
     }
 
-    async fn process_late_packet(&mut self, seq: Seq, timestamp: Frames, delay: Frames) {
+    fn log_late_packet(&self, leg: Leg, seq: Seq, timestamp: Frames, delay: Frames) {
         let Some(desc) = &self.config else {
             return;
         };
 
         let delay_usec = desc.frames_to_duration(delay).as_micros();
         debug!(
-            "{}: Late packet: {{seq: {}, ts: {}}} (received {} frames / {} µs after playout time)",
+            "{}: Late packet on {leg} leg: {{seq: {}, ts: {}}} (received {} frames / {} µs after playout time)",
             self.id,
             u16::from(seq),
             timestamp,
             delay,
             delay_usec
         );
-        self.late_packet_counter += 1;
-        if self.pending_late_packets_detection.is_none() {
-            self.pending_late_packets_detection = Some(Instant::now());
-        }
-    }
-
-    async fn process_out_of_order_packet(
-        &mut self,
-        expected_timestamp: Frames,
-        expected_sequence_number: Seq,
-        actual_sequence_number: Seq,
-    ) {
-        if actual_sequence_number > expected_sequence_number {
-            let diff = (actual_sequence_number - expected_sequence_number) as u32;
-            for i in 0..diff {
-                let skipped_timestamp = expected_timestamp + i as u64;
-                self.skipped_packets.insert(
-                    skipped_timestamp,
-                    expected_sequence_number + (i % U16_WRAP) as u16,
-                );
-            }
-        }
     }
 }

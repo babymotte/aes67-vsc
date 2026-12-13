@@ -15,7 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use crate::formats::FramesPerSecond;
+use crate::{formats::FramesPerSecond, legs::Legs};
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, path::PathBuf, time::Duration};
 #[cfg(feature = "worterbuch")]
@@ -95,7 +95,9 @@ pub enum PtpMode {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioConfig {
-    pub nic: String,
+    /// The network interfaces used for audio. A secondary interface is needed for redundant
+    /// (SMPTE ST 2022-7) streams.
+    pub nic: Legs<String>,
     #[serde(default = "default_sample_rate")]
     pub sample_rate: FramesPerSecond,
 }
@@ -123,6 +125,10 @@ impl Config {
             .get::<String>(topic!(app_id, "config", "audio", "nic"))
             .await?
             .unwrap_or_else(|| "eth0".to_string());
+        let secondary_audio_nic = wb
+            .get::<String>(topic!(app_id, "config", "audio", "secondaryNic"))
+            .await?
+            .filter(|it| !it.trim().is_empty());
 
         let audio_sample_rate = wb
             .get::<FramesPerSecond>(topic!(app_id, "config", "audio", "sampleRate"))
@@ -132,7 +138,10 @@ impl Config {
         Ok(Config {
             ptp,
             audio: AudioConfig {
-                nic: audio_nic,
+                nic: Legs {
+                    primary: audio_nic,
+                    secondary: secondary_audio_nic,
+                },
                 sample_rate: audio_sample_rate,
             },
         })

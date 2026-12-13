@@ -17,8 +17,9 @@
 
 //! Monitoring backends: where the reports of the monitoring pipeline end up.
 //!
-//! The [log](MonitoringBackend::Log) backend is always available. Every other backend is behind
-//! a cargo feature of the same name.
+//! Important events (lost or late packets, legs going down, muting, excessive link offsets, packet
+//! time changes) are always written to the log, whichever backend is selected. Backends that publish
+//! the full state and statistics are behind a cargo feature of the same name.
 
 mod log;
 #[cfg(feature = "worterbuch")]
@@ -29,20 +30,33 @@ use std::fmt;
 use tokio::sync::broadcast;
 use tosub::Subsystem;
 
-/// Selects where monitoring reports are sent.
+/// Selects where monitoring reports are published, in addition to logging important events.
 #[derive(Clone, Default)]
 pub enum MonitoringBackend {
-    /// Writes important events (lost or late packets, muting, excessive link offsets, packet
-    /// time changes) to the log and drops all other statistics.
+    /// Only writes important events to the log and drops all other statistics.
     #[default]
     Log,
-    /// Publishes the state and statistics of the virtual sound card and all its senders and
+    /// Also publishes the state and statistics of the virtual sound card and all its senders and
     /// receivers to worterbuch.
     #[cfg(feature = "worterbuch")]
     Worterbuch(worterbuch_client::Worterbuch),
 }
 
+/// Writes important events to the log. This runs with every backend.
+pub(super) async fn log_events(
+    subsys: Subsystem,
+    rx: broadcast::Receiver<Report>,
+) -> Result<(), &'static str> {
+    log::run(subsys, rx).await
+}
+
 impl MonitoringBackend {
+    /// Whether the backend publishes anything beyond the log.
+    pub(super) fn publishes(&self) -> bool {
+        !matches!(self, MonitoringBackend::Log)
+    }
+
+    /// Publish reports. Returns immediately for a backend that doesn't publish anything.
     #[cfg_attr(not(feature = "worterbuch"), allow(unused_variables))]
     pub(super) async fn run(
         self,
@@ -51,7 +65,7 @@ impl MonitoringBackend {
         rx: broadcast::Receiver<Report>,
     ) -> Result<(), &'static str> {
         match self {
-            MonitoringBackend::Log => log::run(subsys, rx).await,
+            MonitoringBackend::Log => Ok(()),
             #[cfg(feature = "worterbuch")]
             MonitoringBackend::Worterbuch(wb) => worterbuch::run(subsys, client_name, rx, wb).await,
         }

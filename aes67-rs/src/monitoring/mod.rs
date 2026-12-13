@@ -25,6 +25,7 @@ use crate::{
     buffer::AudioBufferPointer,
     error::{ChildAppError, ChildAppResult},
     formats::{Frames, MilliSeconds},
+    legs::Leg,
     monitoring::{health::health, stats::stats},
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
@@ -94,7 +95,7 @@ pub enum SenderState {
 pub enum ReceiverState {
     Created {
         id: String,
-        config: ReceiverConfig,
+        config: Box<ReceiverConfig>,
         label: String,
         address: AudioBufferPointer,
     },
@@ -149,6 +150,15 @@ impl Sub for Delay {
     }
 }
 
+/// The difference in arrival time between the two copies of a packet of a redundant stream. Positive
+/// if the secondary leg's copy arrives later than the primary one.
+#[derive(Debug, Clone, Copy, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Skew {
+    pub frames: i64,
+    pub millis: MilliSeconds,
+}
+
 impl Div<usize> for Delay {
     type Output = Self;
 
@@ -192,19 +202,37 @@ pub enum ReceiverStatsReport {
         link_offset_frames: Frames,
         link_offset_ms: MilliSeconds,
     },
+    /// The total number of packets lost so far. `leg` is `None` for the stream as a whole, i.e. for
+    /// packets that were lost on all legs. Per-leg numbers are only reported for redundant streams.
     LostPackets {
         receiver: String,
+        leg: Option<Leg>,
         lost_packets: usize,
         timestamp: SystemTime,
     },
+    /// The total number of packets that arrived too late for playout so far. `leg` is `None` for the
+    /// stream as a whole, i.e. for packets whose first copy arrived too late. Per-leg numbers are only
+    /// reported for redundant streams.
     LatePackets {
         receiver: String,
+        leg: Option<Leg>,
         late_packets: usize,
         timestamp: SystemTime,
     },
     Muted {
         receiver: String,
         muted: bool,
+    },
+    /// A leg started or stopped delivering packets.
+    LegStatus {
+        receiver: String,
+        leg: Leg,
+        up: bool,
+    },
+    /// The average difference in arrival time between the legs of a redundant stream.
+    LegSkew {
+        receiver: String,
+        skew: Skew,
     },
 }
 
@@ -248,21 +276,18 @@ pub enum TxStats {
 pub enum RxStats {
     Started(ReceiverConfig, AudioBufferPointer),
     BufferUnderrun,
-    InconsistentTimestamp,
+    InconsistentTimestamp(Leg),
     PacketReceived {
+        leg: Leg,
         seq: Seq,
         payload_len: usize,
         ingress_time: Frames,
         playout_time: Frames,
         media_time_at_reception: Frames,
     },
-    OutOfOrderPacket {
-        expected_timestamp: Frames,
-        expected_sequence_number: Seq,
-        actual_sequence_number: Seq,
-    },
-    MalformedRtpPacket(String),
+    MalformedRtpPacket(Leg, String),
     TimeTravellingPacket {
+        leg: Leg,
         sequence_number: Seq,
         ingress_time: Frames,
         media_time_at_reception: Frames,
@@ -273,8 +298,13 @@ pub enum RxStats {
     },
     Stopped,
     MediaClockOffsetChanged(Frames, u32),
-    PacketFromWrongSender(IpAddr),
+    PacketFromWrongSender(Leg, IpAddr),
     Muted(bool),
+    /// A leg started (`up`) or stopped delivering packets.
+    LegStatus {
+        leg: Leg,
+        up: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -402,16 +432,23 @@ fn monitoring(
 
     let (stats_tx, stats_rx) = mpsc::channel::<Report>(1024);
     let (observ_tx, observ_rx) = broadcast::channel::<Report>(1024);
+    // subscribed before anything is sent, so the log sees every report
+    let log_rx = observ_tx.subscribe();
 
     let stats = async |s| stats(s, mon_rx, stats_tx).await;
     let health = async |s| health(s, stats_rx, observ_tx).await;
+    let log = async |s| backend::log_events(s, log_rx).await;
+    let publishes = backend.publishes();
     let observability = async |s| backend.run(s, client_name, observ_rx).await;
 
     subsys.spawn(name, async move |s: Subsystem| {
         spawn(start);
         s.spawn("stats", stats);
         s.spawn("health", health);
-        s.spawn("observability", observability);
+        s.spawn("log", log);
+        if publishes {
+            s.spawn("observability", observability);
+        }
         s.shutdown_requested().await;
         Ok::<(), ChildAppError>(())
     });

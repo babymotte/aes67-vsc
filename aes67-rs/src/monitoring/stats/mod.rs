@@ -18,6 +18,7 @@
 mod playout_stats;
 mod receiver_stats;
 mod sender_stats;
+mod seq_window;
 
 use crate::monitoring::{
     MonitoringEvent, ReceiverState, Report, RxStats, SenderState, StateEvent, Stats, VscState,
@@ -153,7 +154,7 @@ impl StatsActor {
                 ..
             } => {
                 self.rx_stats(id.to_owned())
-                    .process(RxStats::Started(config.to_owned(), address.to_owned()))
+                    .process(RxStats::Started((**config).clone(), address.to_owned()))
                     .await;
             }
             ReceiverState::Renamed { .. } => (),
