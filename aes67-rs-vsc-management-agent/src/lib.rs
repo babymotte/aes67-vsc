@@ -43,7 +43,7 @@ use aes67_rs::{
         api::SenderApi,
         config::{PartialSenderConfig, SenderConfig},
     },
-    time::{Clock, ClockMode, ClockNic, get_primary_clock},
+    time::{Clock, ClockMode, ClockNic, Ptp4lSockets, get_primary_clock},
     vsc::VirtualSoundCardApi,
 };
 use aes67_rs_discovery::{DiscoveryApi, start_discovery};
@@ -350,8 +350,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         let wb = self.wb.clone();
         let clock_mode = config.ptp.map(|ptp| match ptp {
             PtpMode::System => ClockMode::System,
-            PtpMode::Phc { nic } => ClockMode::Phc {
+            PtpMode::Phc { nic, ptp4l_socket } => ClockMode::Phc {
                 nic: ClockNic::NonRedundant(nic),
+                ptp4l_sockets: Ptp4lSockets {
+                    primary: ptp4l_socket,
+                    secondary: None,
+                },
                 subsys: &self.subsys,
             },
             PtpMode::Internal { nic } => ClockMode::Internal {

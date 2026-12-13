@@ -22,6 +22,7 @@
 //! - statime: used when PTP is required but there is no external synchronization. Only possible if PTP port is not already used
 
 mod phc;
+mod ptp4l;
 #[cfg(feature = "statime")]
 mod statime;
 
@@ -29,18 +30,26 @@ use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockError, ClockResult},
     formats::{Frames, FramesPerSecond},
     nic::{find_clock_nic_with_name, phc_device_for_interface},
-    time::{phc::PhcClock, statime::StatimePtpMediaClock},
+    time::{
+        phc::{PhcClock, Ptp4lInstance},
+        ptp4l::ExpectedInterface,
+        statime::StatimePtpMediaClock,
+    },
 };
 use clock_steering::{Clock as CSClock, unix::UnixClock};
 use core::fmt;
 use libc::{clock_gettime, clockid_t, timespec};
+pub use ptp_management::{ClockIdentity, PortIdentity, PortState};
+pub use ptp4l::{PtpInfo, PtpStatus};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
     ops::Sub,
+    path::PathBuf,
     sync::{Mutex, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
+use tokio::sync::watch;
 use tosub::Subsystem;
 use tracing::{error, info, warn};
 #[cfg(feature = "statime")]
@@ -77,6 +86,7 @@ enum ClockKey {
     },
     Phc {
         nic: ClockNic,
+        ptp4l_sockets: Ptp4lSockets,
         sample_rate: FramesPerSecond,
     },
     #[cfg(feature = "statime")]
@@ -91,8 +101,11 @@ impl ClockKey {
     fn new(app_name: &str, mode: &Option<ClockMode>, sample_rate: FramesPerSecond) -> Self {
         match mode {
             None | Some(ClockMode::System) => ClockKey::System { sample_rate },
-            Some(ClockMode::Phc { nic, .. }) => ClockKey::Phc {
+            Some(ClockMode::Phc {
+                nic, ptp4l_sockets, ..
+            }) => ClockKey::Phc {
                 nic: nic.clone(),
+                ptp4l_sockets: ptp4l_sockets.clone(),
                 sample_rate,
             },
             #[cfg(feature = "statime")]
@@ -112,6 +125,8 @@ pub enum ClockMode<'a> {
     System,
     Phc {
         nic: ClockNic,
+        /// Management sockets of the ptp4l instances synchronizing the PHCs
+        ptp4l_sockets: Ptp4lSockets,
         subsys: &'a Subsystem,
     },
     #[cfg(feature = "statime")]
@@ -142,6 +157,15 @@ impl Clocks {
 pub enum ClockNic {
     NonRedundant(String),
     Redundant { primary: String, secondary: String },
+}
+
+/// Paths of the management sockets of the ptp4l instances synchronizing the PHCs of the primary and
+/// secondary NIC. `None` uses ptp4l's default read-only socket. When several ptp4l instances run on the
+/// same machine, each needs its own socket (ptp4l's `uds_ro_address` option).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ptp4lSockets {
+    pub primary: Option<PathBuf>,
+    pub secondary: Option<PathBuf>,
 }
 
 #[derive(
@@ -228,6 +252,16 @@ impl Clock {
             Clock::Phc(clock) => clock.is_tracking(),
             #[cfg(feature = "statime")]
             Clock::Statime(_) => true,
+        }
+    }
+
+    /// The status of the PTP daemon synchronizing the clock, if it is monitored.
+    pub fn ptp_status(&self) -> Option<watch::Receiver<PtpStatus>> {
+        match self {
+            Clock::System(_) => None,
+            Clock::Phc(clock) => Some(clock.ptp_status()),
+            #[cfg(feature = "statime")]
+            Clock::Statime(_) => None,
         }
     }
 }
@@ -398,13 +432,22 @@ fn create_clocks(
         Some(ClockMode::System) => create_system_clock(sample_rate)
             .map(Clock::System)
             .map(Clocks::NonRedundant),
-        Some(ClockMode::Phc { nic, subsys }) => match nic {
-            ClockNic::NonRedundant(nic) => create_phc_clock(subsys, sample_rate, nic)
-                .map(Clock::Phc)
-                .map(Clocks::NonRedundant),
+        Some(ClockMode::Phc {
+            nic,
+            ptp4l_sockets,
+            subsys,
+        }) => match nic {
+            ClockNic::NonRedundant(nic) => {
+                create_phc_clock(subsys, sample_rate, nic, ptp4l_sockets.primary)
+                    .map(Clock::Phc)
+                    .map(Clocks::NonRedundant)
+            }
             ClockNic::Redundant { primary, secondary } => {
-                let primary = create_phc_clock(subsys, sample_rate, primary).map(Clock::Phc)?;
-                let secondary = create_phc_clock(subsys, sample_rate, secondary).map(Clock::Phc)?;
+                let primary = create_phc_clock(subsys, sample_rate, primary, ptp4l_sockets.primary)
+                    .map(Clock::Phc)?;
+                let secondary =
+                    create_phc_clock(subsys, sample_rate, secondary, ptp4l_sockets.secondary)
+                        .map(Clock::Phc)?;
                 Ok(Clocks::Redundant { primary, secondary })
             }
         },
@@ -449,13 +492,21 @@ fn create_phc_clock(
     subsys: &Subsystem,
     sample_rate: FramesPerSecond,
     nic: String,
+    ptp4l_socket: Option<PathBuf>,
 ) -> ClockCreationResult<PhcClock> {
     info!("Creating new PHC clock on NIC {nic} …");
     let iface = find_clock_nic_with_name(&nic)?;
     let Some(path) = phc_device_for_interface(&iface)? else {
         return Err(ClockCreationError::PtpNotSupported(iface.name.clone()));
     };
-    let clock = PhcClock::open(subsys, path, sample_rate)?;
+    let ptp4l = Ptp4lInstance {
+        socket: ptp4l_socket.unwrap_or_else(|| PathBuf::from(ptp_management::DEFAULT_RO_SOCKET)),
+        interface: ExpectedInterface {
+            name: iface.name.clone(),
+            mac: iface.mac.map(|mac| mac.octets()),
+        },
+    };
+    let clock = PhcClock::open(subsys, path, sample_rate, Some(ptp4l))?;
     Ok(clock)
 }
 
@@ -525,6 +576,7 @@ mod test {
                 "test".to_owned(),
                 Some(ClockMode::Phc {
                     nic: ClockNic::NonRedundant("no-such-nic".to_owned()),
+                    ptp4l_sockets: Ptp4lSockets::default(),
                     subsys: &s,
                 }),
                 48_000,
@@ -556,6 +608,7 @@ mod test {
         in_root(async move |s| {
             let mode = || ClockMode::Phc {
                 nic: ClockNic::NonRedundant(nic_clone.clone()),
+                ptp4l_sockets: Ptp4lSockets::default(),
                 subsys: &s,
             };
             let Clock::Phc(a) =
@@ -582,6 +635,7 @@ mod test {
                 "test".to_owned(),
                 Some(ClockMode::Phc {
                     nic: ClockNic::NonRedundant(nic),
+                    ptp4l_sockets: Ptp4lSockets::default(),
                     subsys: &s,
                 }),
                 48_000,
@@ -591,6 +645,44 @@ mod test {
             };
             assert!(!replacement.shares_phc_with(&first));
             assert!(replacement.is_tracking());
+        });
+    }
+
+    /// Run with `AES67_TEST_PHC_NIC=<interface> [AES67_TEST_PTP4L_SOCKET=<path>] cargo test -- --ignored
+    /// --nocapture ptp_status`. Prints the status; expects it to be available.
+    #[test]
+    #[ignore = "needs a NIC with a PHC synchronized by ptp4l, set AES67_TEST_PHC_NIC"]
+    fn ptp_status_is_reported() {
+        let _lock = CACHE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let nic = std::env::var("AES67_TEST_PHC_NIC").expect("AES67_TEST_PHC_NIC is set");
+        let socket = std::env::var("AES67_TEST_PTP4L_SOCKET").ok().map(PathBuf::from);
+
+        in_root(async move |s| {
+            let clock = get_primary_clock(
+                "test".to_owned(),
+                Some(ClockMode::Phc {
+                    nic: ClockNic::NonRedundant(nic),
+                    ptp4l_sockets: Ptp4lSockets {
+                        primary: socket,
+                        secondary: None,
+                    },
+                    subsys: &s,
+                }),
+                48_000,
+            )
+            .expect("clock");
+            let mut status = clock.ptp_status().expect("PTP status is monitored");
+            let status = tokio::time::timeout(
+                Duration::from_secs(5),
+                status.wait_for(|it| *it != PtpStatus::Unknown),
+            )
+            .await
+            .expect("status within 5 s")
+            .expect("monitor running")
+            .clone();
+            println!("{status:#?}");
+            println!("{}", serde_json::to_string(&status).expect("serializable"));
+            assert!(matches!(status, PtpStatus::Available(_)), "{status:?}");
         });
     }
 }

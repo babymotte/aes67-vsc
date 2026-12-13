@@ -17,7 +17,7 @@
 
 use crate::formats::FramesPerSecond;
 use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, time::Duration};
+use std::{net::IpAddr, path::PathBuf, time::Duration};
 use worterbuch_client::{Worterbuch, error::ConnectionResult, topic};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -73,7 +73,13 @@ pub enum PtpMode {
     /// This mode is useful if other applications on the same machine also need PTP time but it is not acceptable
     /// to synchronize the system clock to the PTP master. Its downside is that it requires a NIC that provides a
     /// PHC, which is usually not the case on consumer hardware.
-    Phc { nic: String },
+    Phc {
+        nic: String,
+        /// Management socket of the ptp4l instance synchronizing the PHC, used to monitor the PTP status
+        /// (e.g. the current grandmaster). Defaults to ptp4l's default read-only socket.
+        #[serde(default, rename = "ptp4lSocket")]
+        ptp4l_socket: Option<PathBuf>,
+    },
     #[cfg(feature = "statime")]
     /// Internal mode is used when there is no external PTP daemon running. The application will start its own
     /// internal slave-only PTP client to provide a clock that is synchronized to a PTP master.

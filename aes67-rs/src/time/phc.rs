@@ -32,7 +32,11 @@
 use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockError, ClockResult},
     formats::FramesPerSecond,
-    time::{MediaClock, NANOS_PER_SEC, Time, Timestamp, to_media_time},
+    time::{
+        MediaClock, NANOS_PER_SEC, Time, Timestamp,
+        ptp4l::{ExpectedInterface, PtpStatus, spawn_monitor},
+        to_media_time,
+    },
 };
 use libc::clockid_t;
 use std::{
@@ -40,14 +44,14 @@ use std::{
     fs::File,
     io,
     os::fd::AsRawFd,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering, fence},
     },
     time::Duration,
 };
-use tokio::{select, time::MissedTickBehavior};
+use tokio::{select, sync::watch, time::MissedTickBehavior};
 use tosub::Subsystem;
 use tracing::{error, info, warn};
 
@@ -69,14 +73,26 @@ const MAX_RATE_DEVIATION: f64 = 0.001;
 pub struct PhcClock {
     sample_rate: FramesPerSecond,
     phc: Arc<Phc>,
+    ptp_status: watch::Receiver<PtpStatus>,
+}
+
+/// The ptp4l instance synchronizing a PHC.
+#[derive(Debug, Clone)]
+pub(crate) struct Ptp4lInstance {
+    /// Path of its management socket
+    pub socket: PathBuf,
+    /// The interface it is expected to run on
+    pub interface: ExpectedInterface,
 }
 
 impl PhcClock {
-    /// Open the PHC at `path` (e.g. `/dev/ptp0`) and start tracking it.
-    pub fn open(
+    /// Open the PHC at `path` (e.g. `/dev/ptp0`) and start tracking it. If `ptp4l` is given, the
+    /// status of the PTP daemon is monitored through its management socket.
+    pub(crate) fn open(
         subsys: &Subsystem,
         path: impl AsRef<Path>,
         sample_rate: FramesPerSecond,
+        ptp4l: Option<Ptp4lInstance>,
     ) -> ClockCreationResult<Self> {
         let path = path.as_ref();
         let phc = Arc::new(Phc::open(path)?);
@@ -131,7 +147,28 @@ impl PhcClock {
             },
         );
 
-        Ok(Self { sample_rate, phc })
+        let ptp_status = match ptp4l {
+            Some(ptp4l) => {
+                spawn_monitor(subsys, ptp4l.socket, ptp4l.interface, Arc::downgrade(&phc))
+            }
+            None => {
+                watch::channel(PtpStatus::Unavailable {
+                    reason: "PTP daemon is not monitored".to_owned(),
+                })
+                .1
+            }
+        };
+
+        Ok(Self {
+            sample_rate,
+            phc,
+            ptp_status,
+        })
+    }
+
+    /// The status of the PTP daemon synchronizing the PHC.
+    pub fn ptp_status(&self) -> watch::Receiver<PtpStatus> {
+        self.ptp_status.clone()
     }
 
     /// Whether the PHC is still being tracked. Once the sync task has stopped (e.g. because its

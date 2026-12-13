@@ -1,0 +1,284 @@
+/*
+ *  Copyright (C) 2025 Michael Bachmann
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU Affero General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU Affero General Public License for more details.
+ *
+ *  You should have received a copy of the GNU Affero General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+//! Monitoring of the ptp4l instance that synchronizes a PHC, via its management socket.
+
+use ptp_management::{
+    Client, ClockIdentity, CurrentDataSet, DefaultDataSet, ParentDataSet, PortIdentity, PortState,
+    TimeStatus,
+};
+use serde::{Serialize, Serializer};
+use std::{
+    path::{Path, PathBuf},
+    sync::Weak,
+    time::Duration,
+};
+use tokio::{select, sync::watch, time::MissedTickBehavior};
+use tosub::Subsystem;
+use tracing::{info, warn};
+
+/// How often the PTP status is queried.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The state of the PTP daemon synchronizing a clock.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "state")]
+pub enum PtpStatus {
+    /// The status has not been queried yet.
+    Unknown,
+    /// The PTP daemon could not be queried, or the instance answering does not synchronize this clock.
+    Unavailable {
+        reason: String,
+    },
+    Available(PtpInfo),
+}
+
+impl PtpStatus {
+    /// The grandmaster the clock is synchronized to, if any.
+    pub fn grandmaster(&self) -> Option<ClockIdentity> {
+        match self {
+            PtpStatus::Available(info) => info.grandmaster(),
+            _ => None,
+        }
+    }
+}
+
+/// PTP statistics as reported by the PTP daemon.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtpInfo {
+    pub domain: u8,
+    #[serde(serialize_with = "display")]
+    pub clock_identity: ClockIdentity,
+    #[serde(serialize_with = "display_opt")]
+    pub port_state: Option<PortState>,
+    /// Whether a grandmaster is present, i.e. the clock is synchronized to another clock.
+    pub gm_present: bool,
+    /// The grandmaster as announced by the parent. Only meaningful if `gm_present` is true; otherwise
+    /// this is usually the clock itself.
+    #[serde(serialize_with = "display")]
+    pub grandmaster_identity: ClockIdentity,
+    #[serde(serialize_with = "display")]
+    pub parent_port_identity: PortIdentity,
+    pub steps_removed: u16,
+    /// Offset of the clock from its master as last measured. Unlike in `CURRENT_DATA_SET`, this is not
+    /// clamped to ±2^47 ns, so it also shows how far off a clock is that has not been stepped yet.
+    pub offset_from_master_ns: i64,
+    pub mean_path_delay_ns: f64,
+}
+
+impl PtpInfo {
+    /// The grandmaster the clock is synchronized to, if any.
+    pub fn grandmaster(&self) -> Option<ClockIdentity> {
+        self.gm_present.then_some(self.grandmaster_identity)
+    }
+}
+
+fn display<S: Serializer>(value: &impl std::fmt::Display, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(value)
+}
+
+fn display_opt<S: Serializer>(value: &Option<PortState>, s: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(state) => s.collect_str(&format_args!("{state:?}")),
+        None => s.serialize_none(),
+    }
+}
+
+/// The network interface whose PHC ptp4l is expected to synchronize.
+#[derive(Debug, Clone)]
+pub(crate) struct ExpectedInterface {
+    pub name: String,
+    pub mac: Option<[u8; 6]>,
+}
+
+/// Start polling the ptp4l management socket at `socket` until `alive` can no longer be upgraded.
+pub(crate) fn spawn_monitor<T: Send + Sync + 'static>(
+    subsys: &Subsystem,
+    socket: PathBuf,
+    interface: ExpectedInterface,
+    alive: Weak<T>,
+) -> watch::Receiver<PtpStatus> {
+    let (tx, rx) = watch::channel(PtpStatus::Unknown);
+
+    subsys.spawn(
+        format!("ptp4l-monitor-{}", interface.name),
+        move |s| async move {
+            let mut interval = tokio::time::interval(POLL_INTERVAL);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut monitor = Some(Monitor {
+                socket,
+                interface,
+                client: None,
+            });
+
+            loop {
+                select! {
+                    _ = s.shutdown_requested() => break,
+                    _ = interval.tick() => {},
+                }
+                if alive.strong_count() == 0 {
+                    break;
+                }
+
+                let Some(mut m) = monitor.take() else {
+                    break;
+                };
+                let Ok((m, status)) = tokio::task::spawn_blocking(move || {
+                    let status = m.poll();
+                    (m, status)
+                })
+                .await
+                else {
+                    break;
+                };
+                monitor = Some(m);
+
+                let previous = tx.borrow().clone();
+                log_change(&previous, &status);
+                tx.send_replace(status);
+            }
+
+            Ok::<(), std::convert::Infallible>(())
+        },
+    );
+
+    rx
+}
+
+fn log_change(previous: &PtpStatus, current: &PtpStatus) {
+    match (previous, current) {
+        (PtpStatus::Unavailable { reason: a }, PtpStatus::Unavailable { reason: b }) if a == b => {}
+        (_, PtpStatus::Unavailable { reason }) => warn!("PTP status unavailable: {reason}"),
+        (_, PtpStatus::Available(info)) if previous.grandmaster() != info.grandmaster() => {
+            match info.grandmaster() {
+                Some(gm) => info!("PTP grandmaster is {gm} (domain {}).", info.domain),
+                None => warn!("No PTP grandmaster present (domain {}).", info.domain),
+            }
+        }
+        _ => {}
+    }
+}
+
+struct Monitor {
+    socket: PathBuf,
+    interface: ExpectedInterface,
+    client: Option<Client>,
+}
+
+impl Monitor {
+    fn poll(&mut self) -> PtpStatus {
+        match self.try_poll() {
+            Ok(info) => PtpStatus::Available(info),
+            Err(reason) => {
+                // reconnect next time, ptp4l may have been restarted on a different domain
+                self.client = None;
+                PtpStatus::Unavailable { reason }
+            }
+        }
+    }
+
+    fn try_poll(&mut self) -> Result<PtpInfo, String> {
+        let client = match &mut self.client {
+            Some(it) => it,
+            None => {
+                let client = connect(&self.socket, &self.interface)?;
+                self.client.insert(client)
+            }
+        };
+        query(client).map_err(|e| format!("{}: {e}", self.socket.display()))
+    }
+}
+
+fn connect(socket: &Path, interface: &ExpectedInterface) -> Result<Client, String> {
+    let mut client = Client::connect(socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+    verify_interface(&mut client, interface)?;
+    info!(
+        "Monitoring ptp4l via {} (domain {}).",
+        socket.display(),
+        client.domain()
+    );
+    Ok(client)
+}
+
+/// Make sure the ptp4l instance behind the socket is the one synchronizing the PHC of the interface.
+/// Several instances started with the same configuration share the same socket path, so whichever
+/// started last would answer.
+fn verify_interface(client: &mut Client, interface: &ExpectedInterface) -> Result<(), String> {
+    let socket = client.path().display().to_string();
+
+    // only answered on the read-write socket
+    match client.port_properties() {
+        Ok(ports) => {
+            return if ports.iter().any(|p| p.interface == interface.name) {
+                Ok(())
+            } else {
+                let found: Vec<_> = ports.iter().map(|p| p.interface.as_str()).collect();
+                Err(format!(
+                    "the ptp4l instance at {socket} runs on {}, not on {}",
+                    found.join(", "),
+                    interface.name
+                ))
+            };
+        }
+        Err(e) if e.is_not_supported() => {}
+        Err(e) => return Err(format!("{socket}: {e}")),
+    }
+
+    // otherwise rely on ptp4l deriving its clock identity from the interface's MAC address
+    let Some(mac) = interface.mac else {
+        warn!(
+            "Cannot verify that the ptp4l instance at {socket} runs on {}, the interface has no MAC address.",
+            interface.name
+        );
+        return Ok(());
+    };
+    let identity = client
+        .default_data_set()
+        .map_err(|e| format!("{socket}: {e}"))?
+        .clock_identity;
+    let expected = ClockIdentity::from_mac(mac);
+    if identity == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "the ptp4l instance at {socket} has clock identity {identity}, expected {expected} for {}. \
+             Configure a separate management socket for each ptp4l instance (uds_ro_address).",
+            interface.name
+        ))
+    }
+}
+
+fn query(client: &mut Client) -> ptp_management::Result<PtpInfo> {
+    let default: DefaultDataSet = client.get()?;
+    let current: CurrentDataSet = client.get()?;
+    let parent: ParentDataSet = client.get()?;
+    let time_status: TimeStatus = client.get()?;
+    let ports = client.port_data_sets()?;
+
+    Ok(PtpInfo {
+        domain: client.domain(),
+        clock_identity: default.clock_identity,
+        port_state: ports.first().map(|p| p.port_state),
+        gm_present: time_status.gm_present,
+        grandmaster_identity: parent.grandmaster_identity,
+        parent_port_identity: parent.parent_port_identity,
+        steps_removed: current.steps_removed,
+        offset_from_master_ns: time_status.master_offset_ns,
+        mean_path_delay_ns: current.mean_path_delay_ns,
+    })
+}
