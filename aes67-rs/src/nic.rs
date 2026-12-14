@@ -128,6 +128,17 @@ pub fn find_nic_for_ip(ip: IpAddr) -> ConfigResult<NetworkInterface> {
     Err(ConfigError::NoSuchNIC(ip.to_string()))
 }
 
+/// Whether the network interface has a link (carrier), `None` if that is unknown. Reads sysfs, so it takes
+/// a few microseconds.
+pub(crate) fn link_up(interface: &str) -> Option<bool> {
+    match std::fs::read_to_string(format!("/sys/class/net/{interface}/carrier")) {
+        Ok(carrier) => Some(carrier.trim() == "1"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        // reading the carrier of an interface that is down fails with EINVAL
+        Err(_) => Some(false),
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

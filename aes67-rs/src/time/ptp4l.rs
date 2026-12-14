@@ -156,6 +156,7 @@ pub(crate) fn spawn_monitor<T: Send + Sync + 'static>(
         move |s| async move {
             let mut interval = tokio::time::interval(POLL_INTERVAL);
             interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let interface_name = interface.name.clone();
             let mut monitor = Some(Monitor {
                 socket,
                 interface,
@@ -185,7 +186,7 @@ pub(crate) fn spawn_monitor<T: Send + Sync + 'static>(
                 monitor = Some(m);
 
                 let previous = tx.borrow().clone();
-                log_change(&previous, &status);
+                log_change(&interface_name, &previous, &status);
                 tx.send_replace(status);
             }
 
@@ -196,14 +197,22 @@ pub(crate) fn spawn_monitor<T: Send + Sync + 'static>(
     rx
 }
 
-fn log_change(previous: &PtpStatus, current: &PtpStatus) {
+fn log_change(interface: &str, previous: &PtpStatus, current: &PtpStatus) {
     match (previous, current) {
         (PtpStatus::Unavailable { reason: a }, PtpStatus::Unavailable { reason: b }) if a == b => {}
-        (_, PtpStatus::Unavailable { reason }) => warn!("PTP status unavailable: {reason}"),
+        (_, PtpStatus::Unavailable { reason }) => {
+            warn!("PTP status of {interface} unavailable: {reason}")
+        }
         (_, PtpStatus::Available(info)) if previous.grandmaster() != info.grandmaster() => {
             match info.grandmaster() {
-                Some(gm) => info!("PTP grandmaster is {gm} (domain {}).", info.domain),
-                None => warn!("No PTP grandmaster present (domain {}).", info.domain),
+                Some(gm) => info!(
+                    "PTP grandmaster of {interface} is {gm} (domain {}).",
+                    info.domain
+                ),
+                None => warn!(
+                    "No PTP grandmaster present on {interface} (domain {}).",
+                    info.domain
+                ),
             }
         }
         _ => {}

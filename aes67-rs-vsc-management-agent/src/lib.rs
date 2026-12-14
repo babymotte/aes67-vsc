@@ -81,6 +81,9 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// away are announced with the actual grandmaster.
 const INITIAL_PTP_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How often the addresses of the audio network interfaces are checked for changes.
+const ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
 enum VscApiMessage {
     StartVsc(oneshot::Sender<ManagementAgentResult<()>>),
     StopVsc(oneshot::Sender<ManagementAgentResult<()>>),
@@ -274,6 +277,28 @@ struct VscApiActor<IOH: IoHandler> {
     refclk: RefClk,
     /// Senders that are running and announced
     running_senders: BTreeSet<SessionId>,
+    /// While the virtual sound card runs: its audio network interfaces and their last known IPv4
+    /// addresses, which the senders' session descriptions are based on
+    audio_addresses: Option<Legs<AudioAddress>>,
+}
+
+/// The last known IPv4 address of an audio network interface.
+struct AudioAddress {
+    nic: String,
+    /// Kept while the interface has no address, e.g. while its link is down
+    address: Option<Ipv4Addr>,
+}
+
+/// The current IPv4 address of a network interface, if it exists and has one.
+fn current_ipv4(nic: &str) -> Option<Ipv4Addr> {
+    find_nic_with_name(nic)
+        .ok()?
+        .ips
+        .iter()
+        .find_map(|it| match it.ip() {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        })
 }
 
 impl<IOH: IoHandler> VscApiActor<IOH> {
@@ -296,12 +321,16 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             ptp_status: None,
             refclk: RefClk::Traceable,
             running_senders: BTreeSet::new(),
+            audio_addresses: None,
         }
     }
 
     async fn run(mut self) -> Result<()> {
+        let mut address_check = tokio::time::interval(ADDRESS_CHECK_INTERVAL);
+        address_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             select! {
+                _ = address_check.tick() => self.check_audio_addresses().await,
                 recv = self.rx.recv() => if let Some(msg) = recv {
                     self.process_api_message(msg).await?;
                 },
@@ -417,6 +446,10 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         .await?;
 
         self.vsc_api = Some(vsc_api);
+        self.audio_addresses = Some(config.audio.nic.clone().map(|nic| AudioAddress {
+            address: current_ipv4(&nic),
+            nic,
+        }));
 
         self.autostart_senders().await?;
 
@@ -493,6 +526,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         }
         self.running_senders.clear();
         self.ptp_status = None;
+        self.audio_addresses = None;
 
         Ok(())
     }
@@ -539,6 +573,39 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         for id in self.running_senders.clone() {
             if let Err(e) = self.reannounce_session(id).await {
                 error!("Could not re-announce session {id} with new reference clock: {e}");
+            }
+        }
+    }
+
+    /// Re-announce the senders when an audio network interface got a different address (e.g. a new DHCP
+    /// lease after its link was down), since their session descriptions name the sending address.
+    async fn check_audio_addresses(&mut self) {
+        let Some(addresses) = &mut self.audio_addresses else {
+            return;
+        };
+        let mut changed = false;
+        for leg in [Some(&mut addresses.primary), addresses.secondary.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            let Some(current) = current_ipv4(&leg.nic) else {
+                continue;
+            };
+            if leg.address != Some(current) {
+                info!(
+                    "Audio network interface {} has a new address {current}.",
+                    leg.nic
+                );
+                leg.address = Some(current);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        for id in self.running_senders.clone() {
+            if let Err(e) = self.reannounce_session(id).await {
+                error!("Could not re-announce session {id} with new address: {e}");
             }
         }
     }

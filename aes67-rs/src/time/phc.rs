@@ -33,6 +33,7 @@ use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockError, ClockResult},
     formats::FramesPerSecond,
     legs::{Leg, Legs},
+    nic::link_up,
     time::{
         MediaClock, NANOS_PER_SEC, Time, Timestamp,
         failover::{Health, LegView, STABLE_SAMPLES, Selector, health},
@@ -43,7 +44,7 @@ use crate::{
 use libc::clockid_t;
 use std::{
     collections::VecDeque,
-    fs::{self, File},
+    fs::File,
     io,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
@@ -360,16 +361,6 @@ impl SyncTask {
             model: phc.model(),
             usable: health == Health::Usable,
         }
-    }
-}
-
-/// Whether the network interface has a link, `None` if that is unknown.
-fn link_up(interface: &str) -> Option<bool> {
-    match fs::read_to_string(format!("/sys/class/net/{interface}/carrier")) {
-        Ok(carrier) => Some(carrier.trim() == "1"),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        // reading the carrier of an interface that is down fails with EINVAL
-        Err(_) => Some(false),
     }
 }
 

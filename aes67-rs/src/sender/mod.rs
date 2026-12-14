@@ -26,6 +26,7 @@ use crate::{
     formats::{Frames, frames_to_duration, rtp_header_len},
     legs::{Leg, Legs},
     monitoring::Monitoring,
+    nic::link_up,
     sender::{
         api::{SenderApi, SenderApiMessage},
         config::{SenderConfig, SenderLeg},
@@ -141,11 +142,17 @@ struct SenderLegState {
     leg: Leg,
     socket: UdpSocket,
     target: SocketAddr,
+    /// The network interface the leg sends on.
+    nic: String,
     send_errors: RepeatedErrorLog,
-    /// Whether the leg is reported as up, i.e. it has not failed to send packets for [`LEG_TIMEOUT`].
+    /// Whether the leg is reported as up: its interface has a link and it has not failed to send packets
+    /// for [`LEG_TIMEOUT`].
     up: bool,
     /// When the current series of failed sends started, `None` if the last send succeeded.
     failing_since: Option<Instant>,
+    /// Whether the interface had a link at the last check (`None` if unknown), and when that was. Sending
+    /// to an interface without a link usually succeeds, the packets are just dropped.
+    link: Option<(Option<bool>, Instant)>,
 }
 
 /// The result of trying to send a packet on one leg.
@@ -160,11 +167,13 @@ impl SenderLegState {
     fn open(leg: Leg, config: SenderLeg, nic: NetworkInterface) -> SenderInternalResult<Self> {
         Ok(SenderLegState {
             leg,
+            nic: nic.name.clone(),
             socket: create_tx_socket(config.target, nic)?,
             target: config.target,
             send_errors: RepeatedErrorLog::default(),
             up: true,
             failing_since: None,
+            link: None,
         })
     }
 
@@ -195,13 +204,26 @@ impl SenderLegState {
         self.failing_since.get_or_insert(now);
     }
 
+    /// Whether the interface has a link, checked at most every [`LINK_CHECK_INTERVAL`].
+    fn link_up(&mut self, now: Instant) -> Option<bool> {
+        match self.link {
+            Some((up, checked)) if now.duration_since(checked) < LINK_CHECK_INTERVAL => up,
+            _ => {
+                let up = link_up(&self.nic);
+                self.link = Some((up, now));
+                up
+            }
+        }
+    }
+
     /// Update whether the leg is up. Returns the new state if it changed.
     fn update_status(&mut self, now: Instant) -> Option<bool> {
-        let up = match self.failing_since {
+        let sending = match self.failing_since {
             None => true,
             // a full send buffer during a burst must not take the leg down right away
             Some(since) => now.duration_since(since) < LEG_TIMEOUT,
         };
+        let up = sending && self.link_up(now) != Some(false);
         let changed = up != self.up;
         self.up = up;
         changed.then_some(up)
@@ -449,6 +471,9 @@ impl Sender {
     }
 }
 
+/// How often a leg checks whether its interface has a link.
+const LINK_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// How long a leg may fail to send packets before it is reported as down.
 const LEG_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -507,6 +532,64 @@ fn pacing(frames_to_packet: i64, ptime_frames: Frames, max_lead_frames: Frames) 
         Pacing::Sleep(frames_to_packet as Frames - ptime_frames)
     } else {
         Pacing::SendNow
+    }
+}
+
+#[cfg(test)]
+mod leg_test {
+    use super::*;
+    use pnet::datalink;
+
+    fn leg() -> SenderLegState {
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let target = std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("bound")
+            .local_addr()
+            .expect("address");
+        SenderLegState::open(Leg::Secondary, SenderLeg { target }, iface).expect("leg opened")
+    }
+
+    #[test]
+    fn leg_is_down_while_its_link_is_down() {
+        let mut leg = leg();
+        let now = Instant::now();
+        assert_eq!(leg.update_status(now), None);
+
+        // sending still succeeds, the packets are dropped by the interface
+        leg.sent();
+        leg.link = Some((Some(false), now));
+        assert_eq!(leg.update_status(now), Some(false));
+        assert_eq!(leg.update_status(now), None);
+
+        leg.link = Some((Some(true), now));
+        assert_eq!(leg.update_status(now), Some(true));
+    }
+
+    #[test]
+    fn leg_is_down_once_sending_failed_for_a_while() {
+        let mut leg = leg();
+        let now = Instant::now();
+        leg.link = Some((None, now));
+        leg.failed(&io::Error::from(io::ErrorKind::WouldBlock), now);
+        // a short burst does not take the leg down
+        assert_eq!(leg.update_status(now + LEG_TIMEOUT / 2), None);
+        leg.link = Some((None, now + LEG_TIMEOUT));
+        assert_eq!(leg.update_status(now + LEG_TIMEOUT), Some(false));
+        leg.sent();
+        assert_eq!(leg.update_status(now + LEG_TIMEOUT), Some(true));
+    }
+
+    #[test]
+    fn link_state_is_cached() {
+        let mut leg = leg();
+        let now = Instant::now();
+        leg.link = Some((Some(false), now));
+        assert_eq!(leg.link_up(now + LINK_CHECK_INTERVAL / 2), Some(false));
+        // the loopback interface has a link (or its state is unknown), so a new check doesn't say down
+        assert_ne!(leg.link_up(now + LINK_CHECK_INTERVAL), Some(false));
     }
 }
 
