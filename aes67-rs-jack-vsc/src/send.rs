@@ -22,6 +22,7 @@ use crate::{
 #[cfg(debug_assertions)]
 use aes67_rs::error::SenderInternalError;
 use aes67_rs::{
+    formats::Frames,
     monitoring::Monitoring,
     sender::{api::SenderApi, config::SenderConfig},
     time::Clock,
@@ -135,7 +136,7 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
         .packet_time
         .frames(state.config.audio_format.sample_rate);
 
-    let (ingress_time, compensation) = match state.clock.update_clock(client, ps, max_drift, true) {
+    let (cycle_start, compensation) = match state.clock.update_clock(client, ps, max_drift, true) {
         Ok(ClockState::Stable {
             current_time,
             compensation,
@@ -149,6 +150,10 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
             return Control::Quit;
         }
     };
+
+    // the period handed to this cycle was captured during the previous one: its first frame was
+    // sampled one period before this cycle started
+    let ingress_time = cycle_start - ps.n_frames() as Frames;
 
     state
         .sender

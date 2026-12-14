@@ -134,7 +134,7 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
 
     let max_drift = ps.n_frames() as Frames;
 
-    let playout_time = match state.clock.update_clock(client, ps, max_drift, true) {
+    let cycle_start = match state.clock.update_clock(client, ps, max_drift, true) {
         Ok(ClockState::Stable { current_time, .. }) => current_time,
         Ok(ClockState::Unstable) => {
             muted(state, ps);
@@ -147,6 +147,9 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
         }
     };
 
+    // the period written in this cycle is played during the next one: its first frame is played one
+    // period after this cycle started
+    let playout_time = cycle_start + ps.n_frames() as Frames;
     let link_offset_frames = state.config.frames_in_link_offset();
     let ingress_time = playout_time - link_offset_frames;
 
