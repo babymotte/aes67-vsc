@@ -24,6 +24,7 @@ pub mod monitoring;
 pub mod nic;
 pub mod receiver;
 pub mod sender;
+pub(crate) mod seq_window;
 pub mod socket;
 pub mod time;
 pub mod utils;

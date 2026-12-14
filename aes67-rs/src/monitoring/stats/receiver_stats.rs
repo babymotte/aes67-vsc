@@ -18,11 +18,9 @@
 use crate::{
     formats::{Frames, MilliSeconds},
     legs::Leg,
-    monitoring::{
-        Delay, ReceiverStatsReport, Report, RxStats, Skew, StatsReport,
-        stats::seq_window::{Reception, SeqWindow},
-    },
+    monitoring::{Delay, ReceiverStatsReport, Report, RxStats, Skew, StatsReport},
     receiver::config::ReceiverConfig,
+    seq_window::{Reception, SeqWindow, packet_index},
     time::{MICROS_PER_MILLI_F, MICROS_PER_SEC, MILLIS_PER_SEC_F},
     utils::AverageCalculationBuffer,
 };
@@ -129,7 +127,9 @@ pub struct ReceiverStats {
     /// Per-leg statistics, indexed by [`Leg::index`].
     legs: [LegStats; 2],
     /// The stream as a whole, i.e. the first copy of each packet, whichever leg it arrived on. Stores
-    /// the leg and arrival time of the first copy to measure the skew between the legs.
+    /// the leg and arrival time of the first copy to measure the skew between the legs. Packets are
+    /// identified by their position in the stream, see [`packet_index`]: some senders number the legs
+    /// differently.
     stream: SeqWindow<STREAM_WINDOW, (Leg, Frames)>,
     stream_lost: Counter,
     stream_late: Counter,
@@ -283,9 +283,38 @@ impl ReceiverStats {
             leg_stats.late.add(1);
         }
 
+        let packet_index = self
+            .config
+            .as_ref()
+            .and_then(|config| packet_index(ingress_time, config.frames_in_buffer(payload_len)));
+        if let Some(packet_index) = packet_index {
+            self.process_stream_reception(
+                leg,
+                packet_index,
+                payload_len,
+                ingress_time,
+                media_time_at_reception,
+                late,
+            )
+            .await;
+        }
+
+        self.report_due_stats().await;
+    }
+
+    /// Account for a packet of the stream as a whole, whichever leg it arrived on.
+    async fn process_stream_reception(
+        &mut self,
+        leg: Leg,
+        packet_index: u16,
+        payload_len: usize,
+        ingress_time: Frames,
+        media_time_at_reception: Frames,
+        late: bool,
+    ) {
         let (reception, lost) = self
             .stream
-            .receive(seq.into(), (leg, media_time_at_reception));
+            .receive(packet_index, (leg, media_time_at_reception));
         self.stream_lost.add(lost);
 
         match reception {
@@ -306,8 +335,6 @@ impl ReceiverStats {
             }
             Reception::Duplicate(_) | Reception::Outdated => {}
         }
-
-        self.report_due_stats().await;
     }
 
     async fn update_delays(
@@ -545,6 +572,8 @@ impl ReceiverStats {
         };
 
         if needs_update {
+            // packet positions are relative to the offset, the old ones are meaningless now
+            self.stream.reset();
             self.timestamp_offset = Some(offset);
             self.tx
                 .send(Report::Stats(crate::monitoring::StatsReport::Receiver(

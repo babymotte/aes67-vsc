@@ -18,7 +18,6 @@
 mod playout_stats;
 mod receiver_stats;
 mod sender_stats;
-mod seq_window;
 
 use crate::monitoring::{
     MonitoringEvent, ReceiverState, Report, RxStats, SenderState, StateEvent, Stats, VscState,

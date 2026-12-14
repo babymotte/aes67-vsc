@@ -31,6 +31,7 @@ use crate::{
         api::{ReceiverApi, ReceiverApiMessage},
         config::{ReceiverConfig, ReceiverLeg},
     },
+    seq_window::{Reception, SeqWindow, packet_index},
     socket::{create_rx_socket, wait_readable},
     time::{Clock, MediaClock},
     utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority},
@@ -80,6 +81,8 @@ pub(crate) async fn start_receiver(
             clock,
             api_rx,
             timestamp_offset: None,
+            written: SeqWindow::new(),
+            leg_seq_mismatch_reported: false,
             monitoring,
             tx,
         };
@@ -145,6 +148,11 @@ const LEG_TIMEOUT: Duration = Duration::from_millis(100);
 /// The sequence tracking of a leg that has not delivered valid data for this long is reset, so that a
 /// restarted stream is picked up again.
 const RESET_TIMEOUT: Duration = Duration::from_secs(1);
+/// How many packets back the receiver remembers which parts of the buffer it has written, so that the
+/// second copy of a packet of a redundant stream is skipped. This must cover the skew between the
+/// legs: 1024 packets are 128 ms at the smallest packet time of 125 µs. Older packets are written
+/// again.
+const WRITTEN_WINDOW: usize = 1024;
 
 /// The state of one leg of a receiver: its socket and the sequence tracking of its copy of the stream.
 struct ReceiverLegState {
@@ -204,6 +212,14 @@ struct Receiver {
     /// Turns 32-bit media clock timestamps into unwrapped media times. This describes the stream
     /// relative to the local clock, so it is shared by all legs.
     timestamp_offset: Option<u64>,
+    /// The packets that have been written to the buffer, shared by all legs: whichever copy of a
+    /// packet arrives first is written, later copies are skipped. Packets are identified by their
+    /// position in the stream (ingress time / frames per packet), not by their sequence number: that
+    /// is what decides where they are written, and a sender might number the legs differently. The
+    /// sequence number of the copy that was written is kept to detect such senders.
+    written: SeqWindow<WRITTEN_WINDOW, Seq>,
+    /// Whether a sender numbering the legs of a redundant stream differently has been reported.
+    leg_seq_mismatch_reported: bool,
     monitoring: Monitoring,
     tx: ReceiverBufferProducer,
 }
@@ -357,6 +373,7 @@ impl Receiver {
                 "No valid RTP data received for more than {RESET_TIMEOUT:?}, resetting timestamp offset."
             );
             self.timestamp_offset = None;
+            self.written.reset();
         }
     }
 
@@ -469,6 +486,22 @@ impl Receiver {
             self.report_leg_status(leg.leg, true);
         }
 
+        if let Some(packet_index) = packet_index(ingress_time, frames_in_packet)
+            && let (Reception::Duplicate(first_seq), _) = self.written.receive(packet_index, seq)
+        {
+            if first_seq != seq && !self.leg_seq_mismatch_reported {
+                self.leg_seq_mismatch_reported = true;
+                warn!(
+                    "Sender of receiver '{}' uses different sequence numbers on the legs of the redundant stream for the same data ({} and {}); this violates SMPTE ST 2022-7, matching copies by timestamp instead.",
+                    self.id,
+                    u16::from(first_seq),
+                    u16::from(seq)
+                );
+            }
+            // the other leg's copy of this packet is already in the buffer
+            return Ok(());
+        }
+
         self.tx.write(rtp.payload(), ingress_time);
 
         Ok(())
@@ -497,6 +530,7 @@ impl Receiver {
         if self.timestamp_offset != Some(offset) {
             // data received so far was placed using a different offset
             self.tx.reset();
+            self.written.reset();
         }
 
         self.timestamp_offset = Some(offset);
@@ -748,6 +782,43 @@ mod test {
     /// buffer without gaps.
     #[tokio::test]
     async fn redundant_legs_complement_each_other() {
+        // even packets only on the primary leg, odd ones only on the secondary leg
+        receive_redundant(|i| {
+            if i % 2 == 0 {
+                &[(Leg::Primary, false, 0)]
+            } else {
+                &[(Leg::Secondary, false, 0)]
+            }
+        })
+        .await;
+    }
+
+    /// Both legs deliver every packet, the secondary one after the primary one. The secondary copies
+    /// carry different samples, so if any of them were written the buffer content would be wrong.
+    #[tokio::test]
+    async fn second_copy_of_a_packet_is_skipped() {
+        receive_redundant(|_| &[(Leg::Primary, false, 0), (Leg::Secondary, true, 0)]).await;
+    }
+
+    /// A sender numbers the legs differently. Copies are matched by their position in the stream, so
+    /// the secondary copies are skipped while the primary leg delivers, and once it stops (cable
+    /// pulled) all secondary packets are written.
+    #[tokio::test]
+    async fn copies_are_matched_by_timestamp_not_sequence_number() {
+        receive_redundant(|i| {
+            if i < 50 {
+                &[(Leg::Primary, false, 0), (Leg::Secondary, true, 100)]
+            } else {
+                &[(Leg::Secondary, false, 100)]
+            }
+        })
+        .await;
+    }
+
+    /// Send a stream to a redundant receiver and check that the buffer holds the expected samples.
+    /// `route` gives the legs each packet is sent on, in order, whether that copy is corrupted
+    /// (carries samples other than the expected ones) and the offset added to its sequence number.
+    async fn receive_redundant(route: fn(u64) -> &'static [(Leg, bool, u16)]) {
         use crate::{
             buffer::receiver::ReadResult,
             formats::{AudioFormat, FrameFormat, SampleFormat, SampleReader, SampleWriter},
@@ -823,20 +894,29 @@ mod test {
                 let mut payload = vec![0u8; FRAMES_PER_PACKET as usize * CHANNELS * 3];
                 let mut packet = [0u8; 2048];
                 for i in 0..PACKETS {
-                    for (frame, samples) in payload.chunks_mut(CHANNELS * 3).enumerate() {
-                        let frame = i * FRAMES_PER_PACKET + frame as u64;
-                        sample_format.write_sample(value(frame), &mut samples[..3]);
+                    for &(leg, corrupted, seq_offset) in route(i) {
+                        for (frame, samples) in payload.chunks_mut(CHANNELS * 3).enumerate() {
+                            let frame = i * FRAMES_PER_PACKET + frame as u64;
+                            let value = if corrupted {
+                                -value(frame)
+                            } else {
+                                value(frame)
+                            };
+                            sample_format.write_sample(value, &mut samples[..3]);
+                        }
+                        let len = RtpPacketBuilder::new()
+                            .payload_type(98)
+                            .sequence(Seq::from((i as u16).wrapping_add(seq_offset)))
+                            .timestamp(((start + i * FRAMES_PER_PACKET) % U32_WRAP) as u32)
+                            .payload(&payload)
+                            .build_into(&mut packet)
+                            .expect("packet built");
+                        let target = match leg {
+                            Leg::Primary => primary,
+                            Leg::Secondary => secondary,
+                        };
+                        sender.send_to(&packet[..len], target).expect("sent");
                     }
-                    let len = RtpPacketBuilder::new()
-                        .payload_type(98)
-                        .sequence(Seq::from(i as u16))
-                        .timestamp(((start + i * FRAMES_PER_PACKET) % U32_WRAP) as u32)
-                        .payload(&payload)
-                        .build_into(&mut packet)
-                        .expect("packet built");
-                    // even packets only on the primary leg, odd ones only on the secondary leg
-                    let target = if i % 2 == 0 { primary } else { secondary };
-                    sender.send_to(&packet[..len], target).expect("sent");
                 }
 
                 let frames = (PACKETS * FRAMES_PER_PACKET) as usize;

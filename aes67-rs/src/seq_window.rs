@@ -15,7 +15,17 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-//! Packet loss detection based on RTP sequence numbers.
+//! Packet loss and duplicate detection based on RTP sequence numbers.
+
+/// Identifies a packet by its position in the stream instead of its sequence number, for use as the
+/// key of a [`SeqWindow`]. Consecutive packets differ by exactly one, and the truncated value wraps
+/// like a sequence number. Copies of a packet on the legs of a redundant stream always share their
+/// position, while some senders number the legs differently. `None` for empty packets.
+pub(crate) fn packet_index(ingress_time: u64, frames_in_packet: u64) -> Option<u16> {
+    ingress_time
+        .checked_div(frames_in_packet)
+        .map(|index| index as u16)
+}
 
 /// What a received packet means for a [`SeqWindow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +140,15 @@ impl<const N: usize, T: Copy> SeqWindow<N, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn packet_index_counts_packets_and_wraps() {
+        assert_eq!(packet_index(4800, 48), Some(100));
+        assert_eq!(packet_index(4847, 48), Some(100));
+        assert_eq!(packet_index(4848, 48), Some(101));
+        assert_eq!(packet_index(48 * 65_536 + 48, 48), Some(1));
+        assert_eq!(packet_index(4800, 0), None);
+    }
 
     /// Feed sequence numbers into a window and return the total loss.
     fn lost<const N: usize>(

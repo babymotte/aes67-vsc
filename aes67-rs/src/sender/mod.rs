@@ -810,10 +810,21 @@ mod realtime_test {
 
                 let start = clock.current_time().expect("time").media_time;
                 for period in 0..periods {
-                    api.start_write(start + period as Frames * 48, 48, 0);
-                    api.write_channel(0, &[period as f32 / 100.0; 48]);
-                    api.write_channel(1, &[0.0; 48]);
-                    api.end_write().expect("period sent");
+                    // a loaded test machine may not let the sender thread pick up the previous period
+                    // in time; the period is then rejected and can be written again
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    loop {
+                        api.start_write(start + period as Frames * 48, 48, 0);
+                        api.write_channel(0, &[period as f32 / 100.0; 48]);
+                        api.write_channel(1, &[0.0; 48]);
+                        match api.end_write() {
+                            Ok(()) => break,
+                            Err(SenderInternalError::SenderNotReady)
+                                if Instant::now() < deadline => {}
+                            Err(e) => panic!("period not sent: {e}"),
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
                     // let the sender thread pick up the period, like a real-time audio callback would
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
