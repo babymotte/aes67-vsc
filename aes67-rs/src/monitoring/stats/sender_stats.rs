@@ -66,6 +66,18 @@ impl SenderStats {
                 )
                 .await
             }
+            TxStats::LegStatus { leg, up } => {
+                self.tx
+                    .send(Report::Stats(StatsReport::Sender(
+                        SenderStatsReport::LegStatus {
+                            sender: self.id.clone(),
+                            leg,
+                            up,
+                        },
+                    )))
+                    .await
+                    .ok();
+            }
         }
     }
 

@@ -48,6 +48,13 @@ struct LostPackets {
 struct SenderStats {
     ptime_frames: Frames,
     packet_size: usize,
+    legs: Legs<SenderLegStats>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SenderLegStats {
+    up: bool,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,9 +257,13 @@ impl ObservabilityActor {
         config: SenderConfig,
         address: AudioBufferPointer,
     ) {
+        let stats = SenderStats {
+            legs: config.legs.as_ref().map(|_| SenderLegStats { up: true }),
+            ..Default::default()
+        };
         let data = SenderData {
             config: config.clone(),
-            stats: SenderStats::default(),
+            stats,
             label,
             address,
             running: true,
@@ -323,7 +334,26 @@ impl ObservabilityActor {
                 self.sender_packet_size_changed(sender, ptime_frames, packet_size)
                     .await;
             }
+            SenderStatsReport::LegStatus { sender, leg, up } => {
+                self.sender_leg_status_changed(sender, leg, up).await;
+            }
         }
+    }
+
+    async fn sender_leg_status_changed(&mut self, qualified_id: String, leg: Leg, up: bool) {
+        let Some(sender) = self.senders.get_mut(&qualified_id) else {
+            return;
+        };
+        let stats = match leg {
+            Leg::Primary => Some(&mut sender.stats.legs.primary),
+            Leg::Secondary => sender.stats.legs.secondary.as_mut(),
+        };
+        let Some(stats) = stats else {
+            return;
+        };
+        stats.up = up;
+        let stats = sender.stats.clone();
+        self.publish_sender_stats(&qualified_id, stats).await;
     }
 
     async fn process_receiver_stats_report(&mut self, report: ReceiverStatsReport) {

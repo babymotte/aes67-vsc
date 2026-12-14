@@ -236,5 +236,12 @@ fn sender_stats(stats: SenderStatsReport) {
         } => info!(
             "Sender {sender} sends {ptime_frames} frame(s) per packet, packet size {packet_size} bytes"
         ),
+        SenderStatsReport::LegStatus { sender, leg, up } => {
+            if up {
+                info!("Sender {sender} is sending packets on its {leg} leg again");
+            } else {
+                warn!("Sender {sender} cannot send packets on its {leg} leg");
+            }
+        }
     }
 }

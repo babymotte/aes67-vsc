@@ -180,6 +180,8 @@ pub enum SenderStatsReport {
         ptime_frames: u64,
         packet_size: usize,
     },
+    /// Packets could not be sent on a leg (`up == false`), or can be sent again.
+    LegStatus { sender: String, leg: Leg, up: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -269,6 +271,11 @@ pub enum TxStats {
         seq: Seq,
         pre_send: Time,
         post_send: Time,
+    },
+    /// Packets could not be sent on a leg (`up == false`), or can be sent again.
+    LegStatus {
+        leg: Leg,
+        up: bool,
     },
 }
 

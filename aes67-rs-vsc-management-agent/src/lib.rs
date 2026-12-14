@@ -33,7 +33,7 @@ use aes67_rs::{
     config::{Config, PtpMode, adjust_labels_for_channel_count},
     error::{ConfigError, VscApiError, VscApiResult},
     formats::{AudioFormat, FrameFormat, Seconds, Session, SessionId},
-    legs::Legs,
+    legs::{Leg, Legs},
     monitoring::{Monitoring, MonitoringBackend},
     nic::find_nic_with_name,
     receiver::{
@@ -550,13 +550,27 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         let mut config = PartialSenderConfig::default();
 
-        if let Some(multicast_address) = self.get_free_multicast_address(id).await? {
-            let port = config
-                .legs
-                .map(|legs| legs.primary.target.port())
-                .unwrap_or(5004);
-            let target = SocketAddr::new(multicast_address, port);
-            config.legs = Some(Legs::single(SenderLeg { target }));
+        let port = config
+            .legs
+            .map(|legs| legs.primary.target.port())
+            .unwrap_or(5004);
+        if let Some(primary) = self
+            .get_free_multicast_address(id, Leg::Primary, &[])
+            .await?
+        {
+            let mut legs = Legs::single(SenderLeg {
+                target: SocketAddr::new(primary, port),
+            });
+            if self.secondary_audio_nic_name().await?.is_some()
+                && let Some(secondary) = self
+                    .get_free_multicast_address(id, Leg::Secondary, &[primary])
+                    .await?
+            {
+                legs.secondary = Some(SenderLeg {
+                    target: SocketAddr::new(secondary, port),
+                });
+            }
+            config.legs = Some(legs);
         }
 
         self.publish_sender_config(id, &config).await?;
@@ -798,26 +812,16 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 )
                 .await?;
         }
-        if let Some(Legs {
-            primary: SenderLeg { target },
-            ..
-        }) = &config.legs
-        {
-            // IP was already set while finding a  free multicast address
-            self.wb
-                .set_async(
-                    topic!(
-                        self.app_id,
-                        "config",
-                        "tx",
-                        id,
-                        "destination",
-                        "primary",
-                        "port"
-                    ),
-                    target.port(),
-                )
-                .await?;
+        if let Some(legs) = &config.legs {
+            for (leg, SenderLeg { target }) in legs.iter() {
+                // IP was already set while finding a free multicast address
+                self.wb
+                    .set_async(
+                        topic!(self.app_id, "config", "tx", id, "destination", leg, "port"),
+                        target.port(),
+                    )
+                    .await?;
+            }
         }
         if let Some(packet_time) = &config.packet_time {
             self.wb
@@ -923,9 +927,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 "sender destination port not configured",
             )
             .await?;
-        let legs = Legs::single(SenderLeg {
-            target: SocketAddr::new(target_ip, target_port),
-        });
+        let legs = Legs {
+            primary: SenderLeg {
+                target: SocketAddr::new(target_ip, target_port),
+            },
+            secondary: self.fetch_secondary_sender_leg(id).await?,
+        };
         let payload_type = self
             .config_param(
                 topic!(self.app_id, "config", "tx", id, "payloadType"),
@@ -1152,6 +1159,43 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         Ok(config)
     }
 
+    /// The secondary leg of a redundant sender, if all of its parameters are configured.
+    async fn fetch_secondary_sender_leg(&self, id: SessionId) -> VscApiResult<Option<SenderLeg>> {
+        let ip = self
+            .wb
+            .get::<String>(topic!(
+                self.app_id,
+                "config",
+                "tx",
+                id,
+                "destination",
+                Leg::Secondary,
+                "ip"
+            ))
+            .await?;
+        let port = self
+            .wb
+            .get::<u16>(topic!(
+                self.app_id,
+                "config",
+                "tx",
+                id,
+                "destination",
+                Leg::Secondary,
+                "port"
+            ))
+            .await?;
+        let (Some(ip), Some(port)) = (ip, port) else {
+            return Ok(None);
+        };
+        if ip.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SenderLeg {
+            target: SocketAddr::new(ip.parse()?, port),
+        }))
+    }
+
     /// The secondary leg of a redundant receiver, if all of its parameters are configured.
     async fn fetch_secondary_receiver_leg(
         &self,
@@ -1215,30 +1259,47 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 ConfigError::NoSuchNIC("no multicast audio network interface configured".to_owned())
             })?;
         let iface = find_nic_with_name(iface_name)?;
+        let refclk = self.refclock().await?;
+
+        let primary = SessionLeg {
+            destination_ip: config.legs.primary.target.ip(),
+            destination_port: config.legs.primary.target.port(),
+            origin_ip: self.local_ip(&iface).await?,
+            refclk: refclk.clone(),
+        };
+        let secondary = match &config.legs.secondary {
+            Some(SenderLeg { target }) => {
+                let iface_name = self.secondary_audio_nic_name().await?.ok_or_else(|| {
+                    ConfigError::NoSuchNIC(
+                        "redundant sender, but no secondary audio network interface configured"
+                            .to_owned(),
+                    )
+                })?;
+                let iface = find_nic_with_name(iface_name)?;
+                Some(SessionLeg {
+                    destination_ip: target.ip(),
+                    destination_port: target.port(),
+                    origin_ip: self.local_ip(&iface).await?,
+                    refclk,
+                })
+            }
+            None => None,
+        };
 
         let id = Session { id, version };
         let name = config.label.clone();
-        let destination_ip = config.legs.primary.target.ip();
-        let destination_port = config.legs.primary.target.port();
         let channels = config.audio_format.frame_format.channels;
         let sample_format = config.audio_format.frame_format.sample_format;
         let sample_rate = config.audio_format.sample_rate;
         let packet_time = config.packet_time.clone();
-        let origin_ip = self.local_ip(&iface).await?;
         let channel_labels = config.channel_labels.clone();
         let rtp_offset = 0;
         let payload_type = config.payload_type;
-        let refclk = self.refclock().await?;
 
         Ok(SessionInfo {
             id,
             name,
-            legs: Legs::single(SessionLeg {
-                destination_ip,
-                destination_port,
-                origin_ip,
-                refclk,
-            }),
+            legs: Legs { primary, secondary },
             channels,
             sample_format,
             sample_rate,
@@ -1259,6 +1320,15 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         let key = topic!(self.app_id, "config", "tx", config.id, "session", "version");
         self.wb.update(key, || 1, |current| *current += 1).await?;
         Ok(())
+    }
+
+    /// The name of the secondary audio network interface, if one is configured.
+    async fn secondary_audio_nic_name(&self) -> ManagementAgentResult<Option<String>> {
+        Ok(self
+            .wb
+            .get::<String>(topic!(self.app_id, "config", "audio", "secondaryNic"))
+            .await?
+            .filter(|it| !it.trim().is_empty()))
     }
 
     async fn local_ip(&self, iface: &NetworkInterface) -> ManagementAgentResult<IpAddr> {
@@ -1284,9 +1354,13 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         Ok(self.refclk.clone())
     }
 
+    /// Find a multicast address that is neither used by a discovered session nor assigned to another sender
+    /// (or to `exclude`) and assign it to the given leg of sender `id`.
     async fn get_free_multicast_address(
         &self,
         id: SessionId,
+        leg: Leg,
+        exclude: &[IpAddr],
     ) -> ManagementAgentResult<Option<IpAddr>> {
         let sessions: Vec<IpAddr> = self
             .wb
@@ -1309,17 +1383,18 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 "tx",
                 "?",
                 "destination",
-                "primary",
+                "?",
                 "ip"
             ))
             .await?
             .into_iter()
             .filter_map(|kvp| kvp.value.parse().ok())
+            .chain(exclude.iter().copied())
             .collect();
 
         for prefix in 67..=255 {
             if let Some(addr) = self
-                .find_multicast_address_in_prefix(id, &sessions, &assigned_ips, prefix)
+                .find_multicast_address_in_prefix(id, leg, &sessions, &assigned_ips, prefix)
                 .await?
             {
                 return Ok(Some(addr));
@@ -1327,7 +1402,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         }
         for prefix in 0..67 {
             if let Some(addr) = self
-                .find_multicast_address_in_prefix(id, &sessions, &assigned_ips, prefix)
+                .find_multicast_address_in_prefix(id, leg, &sessions, &assigned_ips, prefix)
                 .await?
             {
                 return Ok(Some(addr));
@@ -1340,6 +1415,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     async fn find_multicast_address_in_prefix(
         &self,
         id: u64,
+        leg: Leg,
         sessions: &[IpAddr],
         assigned_ips: &[IpAddr],
         prefix: u8,
@@ -1347,7 +1423,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         for j in 1..=255 {
             let candidate = IpAddr::V4(Ipv4Addr::from([239, 69, prefix, j]));
             if let Some(addr) = self
-                .try_get_multicast_address(id, candidate, sessions, assigned_ips)
+                .try_get_multicast_address(id, leg, candidate, sessions, assigned_ips)
                 .await?
             {
                 return Ok(Some(addr));
@@ -1359,6 +1435,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     async fn try_get_multicast_address(
         &self,
         id: SessionId,
+        leg: Leg,
         candidate: IpAddr,
         sessions: &[IpAddr],
         assigned_ips: &[IpAddr],
@@ -1371,15 +1448,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         self.wb
             .set(
-                topic!(
-                    self.app_id,
-                    "config",
-                    "tx",
-                    id,
-                    "destination",
-                    "primary",
-                    "ip"
-                ),
+                topic!(self.app_id, "config", "tx", id, "destination", leg, "ip"),
                 candidate.to_string(),
             )
             .await?;

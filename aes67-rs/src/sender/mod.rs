@@ -24,11 +24,11 @@ use crate::{
     },
     error::{ConfigError, SenderInternalError, SenderInternalResult, WrappedRtpPacketBuildError},
     formats::{Frames, frames_to_duration, rtp_header_len},
-    legs::Legs,
+    legs::{Leg, Legs},
     monitoring::Monitoring,
     sender::{
         api::{SenderApi, SenderApiMessage},
-        config::SenderConfig,
+        config::{SenderConfig, SenderLeg},
     },
     socket::{create_tx_socket, send_with_backpressure},
     time::{Clock, MediaClock},
@@ -68,11 +68,7 @@ pub(crate) async fn start_sender(
     let sender_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
     let (tx, rx) = sender_buffer_channel(config.clone(), 5);
-    if config.legs.is_redundant() {
-        return Err(ConfigError::RedundancyNotSupported.into());
-    }
-    let target = config.legs.primary.target;
-    let socket = create_tx_socket(target, nics.primary)?;
+    let legs = open_legs(&config, nics)?;
 
     let subsystem_name = id.clone();
     let subsystem = async move |s: Subsystem| {
@@ -84,8 +80,7 @@ pub(crate) async fn start_sender(
             sequence_number: Seq::from(rand::random::<u16>()),
             rx,
             rtp_buffer: [0u8; 65536],
-            socket,
-            target_address: target,
+            legs,
             monitoring,
             ssrc: rand::random(),
             clock,
@@ -125,6 +120,72 @@ pub(crate) async fn start_sender(
     Ok(SenderApi::new(api_tx, tx))
 }
 
+/// Open the sockets of all legs of the sender.
+fn open_legs(
+    config: &SenderConfig,
+    nics: Legs<NetworkInterface>,
+) -> SenderInternalResult<Legs<SenderLegState>> {
+    let primary = SenderLegState::open(Leg::Primary, config.legs.primary, nics.primary)?;
+    let secondary = match (config.legs.secondary, nics.secondary) {
+        (None, _) => None,
+        (Some(leg), Some(nic)) => Some(SenderLegState::open(Leg::Secondary, leg, nic)?),
+        (Some(_), None) => return Err(ConfigError::NoSecondaryNic.into()),
+    };
+    Ok(Legs { primary, secondary })
+}
+
+/// The socket of one leg of a sender and the state of sending on it.
+struct SenderLegState {
+    leg: Leg,
+    socket: UdpSocket,
+    target: SocketAddr,
+    send_errors: RepeatedErrorLog,
+    /// Whether the last packet could be sent on this leg.
+    up: bool,
+}
+
+impl SenderLegState {
+    fn open(leg: Leg, config: SenderLeg, nic: NetworkInterface) -> SenderInternalResult<Self> {
+        Ok(SenderLegState {
+            leg,
+            socket: create_tx_socket(config.target, nic)?,
+            target: config.target,
+            send_errors: RepeatedErrorLog::default(),
+            up: true,
+        })
+    }
+
+    /// Send a packet. A leg whose last packet could not be sent (e.g. because its link is down and the
+    /// send buffer stays full) doesn't wait for space in the send buffer, so that it doesn't hold up
+    /// the other leg. Returns whether the leg changed its state.
+    fn send(&mut self, packet: &[u8]) -> Option<bool> {
+        let timeout = if self.up {
+            SEND_BUFFER_FULL_TIMEOUT
+        } else {
+            std::time::Duration::ZERO
+        };
+        let res = send_with_backpressure(&self.socket, timeout, || {
+            self.socket.send_to(packet, self.target)
+        });
+        let up = match res {
+            Ok(_) => {
+                self.send_errors.ok("Sending RTP packets");
+                true
+            }
+            Err(e) => {
+                self.send_errors.error(
+                    &format!("Could not send RTP packet on {} leg", self.leg),
+                    &e,
+                );
+                false
+            }
+        };
+        let changed = up != self.up;
+        self.up = up;
+        changed.then_some(up)
+    }
+}
+
 struct Sender {
     id: String,
     label: String,
@@ -133,8 +194,8 @@ struct Sender {
     sequence_number: Seq,
     rx: SenderBufferConsumer,
     rtp_buffer: [u8; 65536],
-    socket: UdpSocket,
-    target_address: SocketAddr,
+    /// Every packet is sent on all legs.
+    legs: Legs<SenderLegState>,
     monitoring: Monitoring,
     ssrc: u32,
     clock: Clock,
@@ -147,7 +208,7 @@ impl Sender {
         self.report_sender_created(self.rx.buffer_pointer());
 
         let mut clock_errors = RepeatedErrorLog::default();
-        let mut send_errors = RepeatedErrorLog::default();
+        let mut packet_errors = RepeatedErrorLog::default();
 
         while !exit.load(Ordering::SeqCst) {
             // wait for the next period's packets, but not forever, so shutdown and API requests are
@@ -159,7 +220,7 @@ impl Sender {
             };
 
             if let Some(packets) = packets {
-                self.send_period(packets, &mut clock_errors, &mut send_errors);
+                self.send_period(packets, &mut clock_errors, &mut packet_errors);
             }
 
             match self.api_rx.try_recv() {
@@ -190,7 +251,7 @@ impl Sender {
         &mut self,
         packets: OutgoingPackets,
         clock_errors: &mut RepeatedErrorLog,
-        send_errors: &mut RepeatedErrorLog,
+        packet_errors: &mut RepeatedErrorLog,
     ) {
         let ptime_frames = packets.ptime_frames();
         let max_lead_frames = self.rx.max_lead_frames();
@@ -226,9 +287,10 @@ impl Sender {
                 Err(e) => clock_errors.error("Could not read media clock of sender", &e),
             }
 
+            // sending errors are handled per leg, these are errors building the packet
             match self.send(ingress_time, payload_range) {
-                Ok(()) => send_errors.ok("Sending RTP packets"),
-                Err(e) => send_errors.error("Could not send RTP packet", &e),
+                Ok(()) => packet_errors.ok("Building RTP packets"),
+                Err(e) => packet_errors.error("Could not build RTP packet", &e),
             }
         }
 
@@ -261,19 +323,32 @@ impl Sender {
             .build_into(&mut self.rtp_buffer)
             .map_err(WrappedRtpPacketBuildError)?;
 
-        let max = max_rtp_packet_size(self.target_address);
+        let max = self
+            .legs
+            .iter()
+            .map(|(_, leg)| max_rtp_packet_size(leg.target))
+            .fold(usize::MAX, usize::min);
         if len > max {
             return Err(SenderInternalError::MaxMTUExceeded { size: len, max });
         }
 
         let pre_send = self.clock.current_time();
 
-        send_with_backpressure(&self.socket, SEND_BUFFER_FULL_TIMEOUT, || {
-            self.socket
-                .send_to(&self.rtp_buffer[..len], self.target_address)
-        })?;
+        let packet = &self.rtp_buffer[..len];
+        let mut changes = [None; 2];
+        for leg in [Some(&mut self.legs.primary), self.legs.secondary.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            // errors are logged per leg, a failing leg never stops the other one
+            changes[leg.leg.index()] = leg.send(packet).map(|up| (leg.leg, up));
+        }
 
         let post_send = self.clock.current_time();
+
+        for (leg, up) in changes.into_iter().flatten() {
+            self.report_leg_status(leg, up);
+        }
 
         // timing stats are optional, clock errors are already reported by the caller
         if let (Ok(pre_send), Ok(post_send)) = (pre_send, post_send) {
@@ -474,6 +549,10 @@ mod monitoring {
             });
         }
 
+        pub(crate) fn report_leg_status(&self, leg: Leg, up: bool) {
+            self.monitoring.sender_stats(TxStats::LegStatus { leg, up });
+        }
+
         pub(crate) fn report_sender_destroyed(&self) {
             self.monitoring.sender_state(SenderState::Destroyed {
                 id: self.id.clone(),
@@ -511,6 +590,128 @@ mod realtime_test {
         let (received, errors) = run_sender(3, 48_000 * 3600 * 24 * 365 * 10).await;
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(received, 1706 - 3 * PERIOD / 48);
+    }
+
+    /// Start a sender with the given legs, send `periods` periods of one packet each and return the
+    /// packets received on each of the `receivers`.
+    async fn send_redundant(
+        legs: Legs<SenderLeg>,
+        receivers: Vec<UdpSocket>,
+        periods: usize,
+    ) -> Vec<Vec<Vec<u8>>> {
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let config = SenderConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 2,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            legs,
+            packet_time: "1".parse().expect("valid packet time"),
+            payload_type: 98,
+            channel_labels: vec![],
+        };
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(1))
+            .start_raw(async move |s: Subsystem| {
+                let mut clock = Clock::System(UnixMediaClock::system_clock(48_000));
+                let mut api = start_sender(
+                    "app".to_owned(),
+                    "tx".to_owned(),
+                    "test".to_owned(),
+                    Legs::redundant(iface.clone(), iface),
+                    config,
+                    Monitoring::disconnected(),
+                    &s,
+                    clock.clone(),
+                )
+                .await
+                .expect("sender started");
+
+                let start = clock.current_time().expect("time").media_time;
+                for period in 0..periods {
+                    api.start_write(start + period as Frames * 48, 48, 0);
+                    api.write_channel(0, &[period as f32 / 100.0; 48]);
+                    api.write_channel(1, &[0.0; 48]);
+                    api.end_write().expect("period sent");
+                    // let the sender thread pick up the period, like a real-time audio callback would
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+
+                let received = tokio::task::spawn_blocking(move || {
+                    receivers
+                        .iter()
+                        .map(|receiver| {
+                            receiver
+                                .set_read_timeout(Some(Duration::from_millis(500)))
+                                .expect("timeout set");
+                            let mut packets = vec![];
+                            let mut buf = [0u8; 2048];
+                            while let Ok((len, _)) = receiver.recv_from(&mut buf) {
+                                packets.push(buf[..len].to_vec());
+                            }
+                            packets
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .expect("receivers");
+                result_tx.send(received).ok();
+
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        result_rx.try_recv().expect("test body completed")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn redundant_sender_sends_identical_packets_on_both_legs() {
+        let primary = UdpSocket::bind("127.0.0.1:0").expect("bound");
+        let secondary = UdpSocket::bind("127.0.0.1:0").expect("bound");
+        let legs = Legs::redundant(
+            SenderLeg {
+                target: primary.local_addr().expect("address"),
+            },
+            SenderLeg {
+                target: secondary.local_addr().expect("address"),
+            },
+        );
+
+        let received = send_redundant(legs, vec![primary, secondary], 5).await;
+
+        assert_eq!(received[0].len(), 5);
+        // same sequence numbers, timestamps, SSRC and payload
+        assert_eq!(received[0], received[1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failing_leg_does_not_affect_the_other_leg() {
+        let primary = UdpSocket::bind("127.0.0.1:0").expect("bound");
+        let legs = Legs::redundant(
+            SenderLeg {
+                target: primary.local_addr().expect("address"),
+            },
+            // sending to the broadcast address is refused, the socket doesn't allow broadcasts
+            SenderLeg {
+                target: ([255, 255, 255, 255], 5004).into(),
+            },
+        );
+
+        let received = send_redundant(legs, vec![primary], 5).await;
+
+        assert_eq!(received[0].len(), 5);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -22,7 +22,7 @@ use crate::{
         self, AudioFormat, FrameFormat, Frames, FramesPerSecond, MilliSeconds, MutableDuration,
         SampleFormat, Seconds, Session, SessionId,
     },
-    legs::Legs,
+    legs::{Leg, Legs},
     time::{ClockIdentity, MICROS_PER_MILLI_F},
 };
 use core::fmt;
@@ -343,7 +343,7 @@ pub struct SessionLeg {
 
 impl From<&SessionInfo> for SessionDescription {
     fn from(value: &SessionInfo) -> Self {
-        // TODO add the secondary leg (RFC 7104 DUP group)
+        // the origin is the sender's address on the primary network
         let leg = &value.legs.primary;
 
         let mut sd = SessionDescription {
@@ -386,57 +386,97 @@ impl From<&SessionInfo> for SessionDescription {
         sd.attributes
             .push(Attribute::new("recvonly".to_owned(), None));
 
-        let mut media = MediaDescription::default();
-        media.media_name = MediaName {
-            media: "audio".to_owned(),
-            port: RangedPort {
-                value: leg.destination_port as isize,
-                range: None,
-            },
-            protos: vec!["RTP/AVP".to_owned()],
-            formats: vec![value.payload_type.to_string()],
-        };
-        // IPv4 multicast addresses require a TTL (RFC 8866); unicast and IPv6 addresses must not have one
-        let ttl = match leg.destination_ip {
-            IpAddr::V4(ip) if ip.is_multicast() => Some(MULTICAST_TTL),
-            _ => None,
-        };
-        media.connection_information = Some(ConnectionInformation {
-            network_type: "IN".to_owned(),
-            address_type: if leg.destination_ip.is_ipv4() {
-                "IP4".to_owned()
-            } else {
-                "IP6".to_owned()
-            },
-            address: Some(Address {
-                address: leg.destination_ip.to_string(),
-                ttl,
-                range: None,
-            }),
-        });
-        media.attributes.push(Attribute::new(
-            "rtpmap".to_owned(),
-            Some(format!(
-                "{} {}/{}/{}",
-                value.payload_type, value.sample_format, value.sample_rate, value.channels
-            )),
-        ));
-        media.attributes.push(Attribute::new(
-            "ptime".to_owned(),
-            Some(value.packet_time.get().to_string()),
-        ));
-        media.attributes.push(Attribute::new(
-            "ts-refclk".to_owned(),
-            Some(leg.refclk.to_string()),
-        ));
-        media.attributes.push(Attribute::new(
-            "mediaclk".to_owned(),
-            Some(format!("direct={}", value.rtp_offset)),
-        ));
-        sd.media_descriptions.push(media);
+        if value.legs.is_redundant() {
+            // RFC 7104 duplication group, the order of the mids gives primary and secondary
+            sd.attributes.push(Attribute::new(
+                "group".to_owned(),
+                Some(format!("DUP {PRIMARY_MID} {SECONDARY_MID}")),
+            ));
+        }
+
+        for (leg, session_leg) in value.legs.iter() {
+            let mid = value.legs.is_redundant().then_some(match leg {
+                Leg::Primary => PRIMARY_MID,
+                Leg::Secondary => SECONDARY_MID,
+            });
+            sd.media_descriptions
+                .push(media_description(value, session_leg, mid));
+        }
 
         sd
     }
+}
+
+/// Media ids of the legs of a redundant session.
+const PRIMARY_MID: &str = "primary";
+const SECONDARY_MID: &str = "secondary";
+
+fn media_description(info: &SessionInfo, leg: &SessionLeg, mid: Option<&str>) -> MediaDescription {
+    let address_type = if leg.destination_ip.is_ipv4() {
+        "IP4"
+    } else {
+        "IP6"
+    };
+
+    let mut media = MediaDescription::default();
+    media.media_name = MediaName {
+        media: "audio".to_owned(),
+        port: RangedPort {
+            value: leg.destination_port as isize,
+            range: None,
+        },
+        protos: vec!["RTP/AVP".to_owned()],
+        formats: vec![info.payload_type.to_string()],
+    };
+    // IPv4 multicast addresses require a TTL (RFC 8866); unicast and IPv6 addresses must not have one
+    let ttl = match leg.destination_ip {
+        IpAddr::V4(ip) if ip.is_multicast() => Some(MULTICAST_TTL),
+        _ => None,
+    };
+    media.connection_information = Some(ConnectionInformation {
+        network_type: "IN".to_owned(),
+        address_type: address_type.to_owned(),
+        address: Some(Address {
+            address: leg.destination_ip.to_string(),
+            ttl,
+            range: None,
+        }),
+    });
+    media.attributes.push(Attribute::new(
+        "rtpmap".to_owned(),
+        Some(format!(
+            "{} {}/{}/{}",
+            info.payload_type, info.sample_format, info.sample_rate, info.channels
+        )),
+    ));
+    if leg.destination_ip.is_multicast() {
+        // the sender's address on this leg's network, the origin only has the primary one (RFC 4570)
+        media.attributes.push(Attribute::new(
+            "source-filter".to_owned(),
+            Some(format!(
+                " incl IN {address_type} {} {}",
+                leg.destination_ip, leg.origin_ip
+            )),
+        ));
+    }
+    media.attributes.push(Attribute::new(
+        "ptime".to_owned(),
+        Some(info.packet_time.get().to_string()),
+    ));
+    media.attributes.push(Attribute::new(
+        "ts-refclk".to_owned(),
+        Some(leg.refclk.to_string()),
+    ));
+    media.attributes.push(Attribute::new(
+        "mediaclk".to_owned(),
+        Some(format!("direct={}", info.rtp_offset)),
+    ));
+    if let Some(mid) = mid {
+        media
+            .attributes
+            .push(Attribute::new("mid".to_owned(), Some(mid.to_owned())));
+    }
+    media
 }
 
 /// TTL used for IPv4 multicast addresses in generated SDP.
@@ -995,6 +1035,41 @@ a=ptime:0.125
             text,
             SessionInfo::try_from(&sd).expect("own SDP is accepted"),
         )
+    }
+
+    #[test]
+    fn generated_redundant_sdp_round_trips() {
+        let mut info = session_info(IpAddr::from([239, 69, 1, 1]), RefClk::Traceable);
+        let secondary = SessionLeg {
+            destination_ip: IpAddr::from([239, 70, 1, 1]),
+            destination_port: 5006,
+            origin_ip: IpAddr::from([192, 168, 2, 10]),
+            refclk: RefClk::Traceable,
+        };
+        info.legs.secondary = Some(secondary.clone());
+
+        let (text, parsed) = round_trip(&info);
+        assert!(text.contains("a=group:DUP primary secondary\r\n"), "{text}");
+        assert!(
+            text.contains("a=source-filter: incl IN IP4 239.70.1.1 192.168.2.10\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("a=mid:secondary\r\n"), "{text}");
+        assert_eq!(parsed.legs, info.legs);
+        assert_eq!(parsed.channels, info.channels);
+    }
+
+    #[test]
+    fn generated_single_leg_sdp_has_no_dup_group() {
+        let info = session_info(IpAddr::from([239, 69, 1, 1]), RefClk::Traceable);
+        let (text, parsed) = round_trip(&info);
+        assert!(!text.contains("a=group"), "{text}");
+        assert!(!text.contains("a=mid"), "{text}");
+        assert!(
+            text.contains("a=source-filter: incl IN IP4 239.69.1.1 192.168.1.10\r\n"),
+            "{text}"
+        );
+        assert_eq!(parsed.legs, info.legs);
     }
 
     #[test]

@@ -207,8 +207,6 @@ pub enum ConfigError {
     BackendMisconfigured(String),
     #[error("Invalid packet time: {0}")]
     InvalidPacketTimeFormat(String),
-    #[error("Redundant (SMPTE ST 2022-7) streams are not supported yet")]
-    RedundancyNotSupported,
     #[error("Redundant (SMPTE ST 2022-7) streams need a secondary network interface")]
     NoSecondaryNic,
 }
