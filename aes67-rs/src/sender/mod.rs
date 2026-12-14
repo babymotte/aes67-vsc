@@ -460,7 +460,6 @@ impl Sender {
                     match pacing(frames_to_packet, ptime_frames, max_lead_frames) {
                         Pacing::SendNow => {}
                         Pacing::Sleep(frames) => {
-                            // packets may come in bursts if the system uses a large buffer, so we sleep to make sure we don't overrun the receiver's buffer
                             sleep_precise(
                                 frames_to_duration(frames, self.config.audio_format.sample_rate),
                                 current_time.system_time,
@@ -604,17 +603,24 @@ enum Pacing {
     Discard,
 }
 
-/// Decide when to send a packet whose ingress time is `frames_to_packet` frames ahead of the media clock.
+/// Decide when to send a packet whose ingress time is `frames_to_packet` frames ahead of the media clock
+/// (negative if it lies in the past).
 ///
-/// Packets are sent up to ten packet times early; packets further ahead are held back so that a large
-/// burst does not overrun receivers. Packets more than `max_lead_frames` ahead are discarded: their
-/// timestamps belong to a time base that is no longer valid (e.g. the media clock was stepped backwards),
-/// and waiting for them could block the sender indefinitely.
+/// A packet is sent when its last frame is due, `ptime_frames` after its ingress time, like a hardware
+/// sender that sends each packet as soon as it is complete. Audio usually arrives in periods of several
+/// packets; pacing them spreads each period evenly over its duration instead of sending it as one burst,
+/// which receivers with small queues may not cope with, and keeps the delay between a packet's timestamp
+/// and its arrival constant. Packets that are already due are sent right away.
+///
+/// Packets more than `max_lead_frames` ahead are discarded: their timestamps belong to a time base that is
+/// no longer valid (e.g. the media clock was stepped backwards), and waiting for them could block the
+/// sender indefinitely.
 fn pacing(frames_to_packet: i64, ptime_frames: Frames, max_lead_frames: Frames) -> Pacing {
+    let frames_to_due = frames_to_packet + ptime_frames as i64;
     if frames_to_packet > max_lead_frames as i64 {
         Pacing::Discard
-    } else if frames_to_packet > 10 * ptime_frames as i64 {
-        Pacing::Sleep(frames_to_packet as Frames - ptime_frames)
+    } else if frames_to_due > 0 {
+        Pacing::Sleep(frames_to_due as Frames)
     } else {
         Pacing::SendNow
     }
@@ -781,16 +787,47 @@ mod pacing_test {
     }
 
     #[test]
-    fn due_and_overdue_packets_are_sent_now() {
+    fn complete_packets_are_sent_now() {
         assert_eq!(pacing(-1_000_000, 48, 40_000), Pacing::SendNow);
-        assert_eq!(pacing(0, 48, 40_000), Pacing::SendNow);
-        assert_eq!(pacing(480, 48, 40_000), Pacing::SendNow);
+        // the packet's last frame is due right now
+        assert_eq!(pacing(-48, 48, 40_000), Pacing::SendNow);
     }
 
     #[test]
-    fn packets_ahead_are_held_back() {
-        assert_eq!(pacing(481, 48, 40_000), Pacing::Sleep(433));
-        assert_eq!(pacing(40_000, 48, 40_000), Pacing::Sleep(39_952));
+    fn packets_are_held_back_until_complete() {
+        assert_eq!(pacing(-47, 48, 40_000), Pacing::Sleep(1));
+        assert_eq!(pacing(0, 48, 40_000), Pacing::Sleep(48));
+        assert_eq!(pacing(480, 48, 40_000), Pacing::Sleep(528));
+        assert_eq!(pacing(40_000, 48, 40_000), Pacing::Sleep(40_048));
+    }
+
+    /// The times at which the packets of a period are sent, if the period with the given ingress times
+    /// is handed to the sender at `handover`.
+    fn send_times(handover: i64, ingress_times: &[i64], ptime: Frames) -> Vec<i64> {
+        let mut now = handover;
+        ingress_times
+            .iter()
+            .map(|ingress| {
+                if let Pacing::Sleep(frames) = pacing(ingress - now, ptime, 40_000) {
+                    now += frames as i64;
+                }
+                now
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_period_is_spread_over_its_duration() {
+        // a period of four packets of 6 frames, handed over when its first frame is due
+        assert_eq!(send_times(0, &[0, 6, 12, 18], 6), [6, 12, 18, 24]);
+    }
+
+    #[test]
+    fn a_late_period_is_sent_right_away() {
+        // the same period, handed over when all of it is already complete
+        assert_eq!(send_times(30, &[0, 6, 12, 18], 6), [30, 30, 30, 30]);
+        // partly complete
+        assert_eq!(send_times(15, &[0, 6, 12, 18], 6), [15, 15, 18, 24]);
     }
 
     #[test]

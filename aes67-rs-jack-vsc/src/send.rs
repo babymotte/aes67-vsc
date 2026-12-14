@@ -17,7 +17,7 @@
 
 use crate::{
     common::{ClockState, JackClock, NoCancellation},
-    session_manager::{SessionManagerNotificationHandler, start_session_manager},
+    session_manager::{GraphObserver, SessionManagerNotificationHandler, start_session_manager},
 };
 #[cfg(debug_assertions)]
 use aes67_rs::error::SenderInternalError;
@@ -28,9 +28,14 @@ use aes67_rs::{
     time::Clock,
 };
 use jack::{
-    AudioIn, Client, ClientOptions, Control, Port, ProcessScope, contrib::ClosureProcessHandler,
+    AudioIn, Client, ClientOptions, Control, LatencyType, Port, ProcessScope,
+    contrib::ClosureProcessHandler,
 };
 use miette::IntoDiagnostic;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use tokio::sync::mpsc;
 use tosub::Subsystem;
 #[cfg(debug_assertions)]
@@ -39,6 +44,9 @@ use tracing::{error, info, warn};
 struct State {
     sender: SenderApi,
     ports: Vec<Port<AudioIn>>,
+    /// The largest capture latency of the input ports: how long before the start of a cycle the
+    /// oldest audio it is handed was captured. Kept up to date outside the realtime thread.
+    capture_latency: Arc<AtomicU32>,
     clock: JackClock,
     subsys: Subsystem,
     config: SenderConfig,
@@ -83,12 +91,19 @@ pub async fn start_recording(
         );
     }
 
+    let capture_latency = Arc::new(AtomicU32::new(0));
+    let latency_observer = observe_capture_latency(
+        ports.iter().filter_map(|port| port.name().ok()).collect(),
+        capture_latency.clone(),
+    );
+
     let (tx, notifications) = mpsc::channel(1024);
     let client_id = config.label.clone();
     let notification_handler = SessionManagerNotificationHandler { client_id, tx };
     let process_handler_state = State {
         sender,
         ports,
+        capture_latency,
         clock: JackClock::new(clock),
         subsys: subsys.clone(),
         config: config.clone(),
@@ -107,9 +122,37 @@ pub async fn start_recording(
         notifications,
         app_id,
         format!("tx/{}", config.id),
+        Some(latency_observer),
     );
 
     Ok(session_manager)
+}
+
+/// Keep `capture_latency` at the largest capture latency of the ports with the given names.
+///
+/// Audio that software clients write into the ports is computed in the cycle it is handed over in and has
+/// no capture latency; audio from a hardware input was captured during earlier cycles, which JACK reports
+/// as the capture latency of the ports it flows through.
+fn observe_capture_latency(
+    port_names: Vec<String>,
+    capture_latency: Arc<AtomicU32>,
+) -> GraphObserver {
+    Box::new(move |client: &Client| {
+        let latency = port_names
+            .iter()
+            .filter_map(|name| client.port_by_name(name))
+            .filter_map(|port| port.get_latency_range(LatencyType::Capture).ok())
+            .map(|(_, max)| max)
+            .max()
+            .unwrap_or(0);
+        let previous = capture_latency.swap(latency, Ordering::Relaxed);
+        if previous != latency {
+            tracing::info!(
+                "Capture latency of '{}' changed from {previous} to {latency} frames.",
+                client.name()
+            );
+        }
+    })
 }
 
 fn buffer_change(_: &mut State, _client: &Client, _buffer_len: jack::Frames) -> Control {
@@ -151,9 +194,9 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
         }
     };
 
-    // the period handed to this cycle was captured during the previous one: its first frame was
-    // sampled one period before this cycle started
-    let ingress_time = cycle_start - ps.n_frames() as Frames;
+    // the period's first frame was captured (or computed, for audio from software clients) the capture
+    // latency before this cycle started
+    let ingress_time = cycle_start - state.capture_latency.load(Ordering::Relaxed) as Frames;
 
     state
         .sender

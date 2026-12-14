@@ -104,6 +104,7 @@ pub async fn start_playout(
         notifications,
         app_id,
         format!("rx/{}", config.id),
+        None,
     );
 
     Ok(session_manager)

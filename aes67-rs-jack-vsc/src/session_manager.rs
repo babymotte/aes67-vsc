@@ -22,10 +22,19 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
     path::PathBuf,
+    time::Duration,
 };
-use tokio::{fs, select, sync::mpsc};
+use tokio::{fs, select, sync::mpsc, time::interval};
 use tosub::Subsystem;
 use tracing::{debug, error, info, instrument, warn};
+
+/// How often a [`GraphObserver`] is called when nothing changes, to catch changes JACK doesn't notify
+/// about, such as a changed latency of a port further upstream.
+const OBSERVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Called outside the realtime thread when the client becomes active, after every notification and once
+/// every [`OBSERVE_INTERVAL`], to keep track of properties of the JACK graph such as port latencies.
+pub type GraphObserver = Box<dyn FnMut(&Client) + Send>;
 
 pub enum Notification {
     ThreadInit,
@@ -127,13 +136,14 @@ pub fn start_session_manager<N, P>(
     notifications: mpsc::Receiver<Notification>,
     app_id: String,
     transceiver_id: String,
+    observer: Option<GraphObserver>,
 ) -> Option<Subsystem>
 where
     N: 'static + Send + Sync + NotificationHandler,
     P: 'static + Send + ProcessHandler,
 {
     subsys.spawn(format!("session_manager/{transceiver_id}"), async |s| {
-        run(s, client, notifications, app_id).await
+        run(s, client, notifications, app_id, observer).await
     })
 }
 
@@ -142,6 +152,7 @@ async fn run<N, P>(
     client: AsyncClient<N, P>,
     mut notifications: mpsc::Receiver<Notification>,
     app_id: String,
+    mut observer: Option<GraphObserver>,
 ) -> miette::Result<()>
 where
     N: 'static + Send + Sync + NotificationHandler,
@@ -151,13 +162,21 @@ where
 
     let mut notification_handler =
         JackNotificationHandler::new(client.as_client().name().to_owned());
+    // the first tick completes immediately
+    let mut observe = interval(OBSERVE_INTERVAL);
 
     loop {
         select! {
             recv = notifications.recv() => if let Some(notification) = recv {
                 notification_handler.handle_notification(client.as_client(), notification, &app_id).await?;
+                if let Some(observer) = &mut observer {
+                    observer(client.as_client());
+                }
             } else {
                 break;
+            },
+            _ = observe.tick() => if let Some(observer) = &mut observer {
+                observer(client.as_client());
             },
             _ = subsys.shutdown_requested() => break,
         }
