@@ -175,7 +175,7 @@ export function ReceiverStatus(props: { id: string }) {
           <PacketTimeRow stream={receiver()} />
           <Row label="Link offset">
             <td>
-              {fixed(stats()?.measuredLinkOffsetMillis, 2, "ms")} needed,{" "}
+              {fixed(stats()?.requiredLinkOffset?.millis, 2, "ms")} needed,{" "}
               {fixed(receiver()?.config?.linkOffset, 2, "ms")} configured
             </td>
           </Row>

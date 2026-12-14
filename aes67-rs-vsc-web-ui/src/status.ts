@@ -27,7 +27,12 @@ export type Assessment = {
   reasons: Reason[];
 };
 
-const severity: Record<Level, number> = { neutral: 0, ok: 1, warn: 2, error: 3 };
+const severity: Record<Level, number> = {
+  neutral: 0,
+  ok: 1,
+  warn: 2,
+  error: 3,
+};
 
 function assess(reasons: Reason[]): Assessment {
   const sorted = [...reasons].sort(
@@ -66,7 +71,10 @@ export function senderStatus(
   now: number,
 ): Assessment {
   if (!sender?.running) {
-    return { level: "neutral", reasons: [{ level: "neutral", text: "not running" }] };
+    return {
+      level: "neutral",
+      reasons: [{ level: "neutral", text: "not running" }],
+    };
   }
   const stats = sender.stats;
   const reasons = legReasons(stats?.legs, "not sending on any leg");
@@ -85,7 +93,10 @@ export function senderStatus(
     if (legStats?.up === false) {
       continue;
     }
-    if (recent(legStats?.droppedPackets, now) || recent(legStats?.failedPackets, now)) {
+    if (
+      recent(legStats?.droppedPackets, now) ||
+      recent(legStats?.failedPackets, now)
+    ) {
       reasons.push({ level: "warn", text: `packets dropped on ${leg} leg` });
     }
   }
@@ -97,7 +108,10 @@ export function receiverStatus(
   now: number,
 ): Assessment {
   if (!receiver?.running) {
-    return { level: "neutral", reasons: [{ level: "neutral", text: "not running" }] };
+    return {
+      level: "neutral",
+      reasons: [{ level: "neutral", text: "not running" }],
+    };
   }
   const stats = receiver.stats;
   const reasons = legReasons(stats?.legs, "no packets received");
@@ -110,12 +124,20 @@ export function receiverStatus(
   if (recent(stats?.latePackets, now)) {
     reasons.push({ level: "error", text: "packets too late" });
   }
-  const measured = stats?.measuredLinkOffsetMillis;
+  const required = stats?.requiredLinkOffset?.millis;
   const configured = receiver.config?.linkOffset;
-  if (measured != null && configured != null && measured >= configured) {
+  if (required != null && configured != null && required > configured) {
     reasons.push({
       level: "error",
-      text: `link offset too small (needs ${measured.toFixed(1)} ms)`,
+      text: `link offset too small (needs ${required.toFixed(1)} ms)`,
+    });
+  }
+  // a packet cannot arrive before its timestamp unless the sender's clock or timestamps are ahead
+  const delay = stats?.delay?.millis;
+  if (delay != null && delay < 0) {
+    reasons.push({
+      level: "warn",
+      text: `packets arrive ${(-delay).toFixed(2)} ms before their timestamps`,
     });
   }
   const redundant = legsOf(stats?.legs).length > 1;
@@ -124,7 +146,10 @@ export function receiverStatus(
     if (legStats?.up === false) {
       continue;
     }
-    if (recent(legStats?.lostPackets, now) || recent(legStats?.latePackets, now)) {
+    if (
+      recent(legStats?.lostPackets, now) ||
+      recent(legStats?.latePackets, now)
+    ) {
       reasons.push({ level: "warn", text: `packets lost on ${leg} leg` });
     }
   }
@@ -134,7 +159,10 @@ export function receiverStatus(
 export function clockStatus(clock: ClockStatus): Assessment {
   switch (clock.mode) {
     case undefined:
-      return { level: "neutral", reasons: [{ level: "neutral", text: "not running" }] };
+      return {
+        level: "neutral",
+        reasons: [{ level: "neutral", text: "not running" }],
+      };
     case "system":
     case "statime":
       return { level: "ok", reasons: [] };
@@ -143,7 +171,10 @@ export function clockStatus(clock: ClockStatus): Assessment {
   const reasons: Reason[] = [];
   const legs = legsOf(clock.legs);
   if (clock.followedLeg == null) {
-    reasons.push({ level: "error", text: "no usable PHC, running on the last estimate" });
+    reasons.push({
+      level: "error",
+      text: "no usable PHC, running on the last estimate",
+    });
   } else if (clock.followedLeg === "secondary") {
     reasons.push({ level: "warn", text: "following the secondary PHC" });
   }

@@ -24,21 +24,16 @@ pub use backend::MonitoringBackend;
 use crate::{
     buffer::AudioBufferPointer,
     error::{ChildAppError, ChildAppResult},
-    formats::{Frames, MilliSeconds},
+    formats::{Frames, FramesPerSecond, MilliSeconds},
     legs::Leg,
     monitoring::{health::health, stats::stats},
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
-    time::{ClockSource, PhcStatus, Time},
+    time::{ClockSource, MILLIS_PER_SEC_F, PhcStatus, Time},
 };
 use rtp_rs::Seq;
 use serde::Serialize;
-use std::{
-    iter::Sum,
-    net::IpAddr,
-    ops::{Add, Div, Sub},
-    time::SystemTime,
-};
+use std::{net::IpAddr, time::SystemTime};
 use tokio::{
     spawn,
     sync::{
@@ -115,60 +110,27 @@ pub enum StatsReport {
     Receiver(ReceiverStatsReport),
 }
 
-#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+/// A duration in media time that may be negative, e.g. the delay of a packet that arrived before its
+/// timestamp.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Delay {
-    frames: Frames,
-    millis: MilliSeconds,
+    pub frames: i64,
+    pub millis: MilliSeconds,
 }
 
-impl Add for Delay {
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self::Output {
+impl Delay {
+    pub fn from_frames(frames: i64, sample_rate: FramesPerSecond) -> Self {
         Delay {
-            frames: self.frames.saturating_add(rhs.frames),
-            millis: self.millis + rhs.millis,
-        }
-    }
-}
-
-impl Sum for Delay {
-    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.fold(Delay::default(), |acc, x| acc + x)
-    }
-}
-
-impl Sub for Delay {
-    type Output = Self;
-
-    fn sub(self, rhs: Self) -> Self::Output {
-        Delay {
-            frames: self.frames.saturating_sub(rhs.frames),
-            millis: (self.millis - rhs.millis).max(0.0),
+            frames,
+            millis: (frames as f64 * MILLIS_PER_SEC_F as f64 / sample_rate as f64) as MilliSeconds,
         }
     }
 }
 
 /// The difference in arrival time between the two copies of a packet of a redundant stream. Positive
 /// if the secondary leg's copy arrives later than the primary one.
-#[derive(Debug, Clone, Copy, Default, Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Skew {
-    pub frames: i64,
-    pub millis: MilliSeconds,
-}
-
-impl Div<usize> for Delay {
-    type Output = Self;
-
-    fn div(self, rhs: usize) -> Self::Output {
-        Delay {
-            frames: (self.frames as f64 / rhs as f64).round() as Frames,
-            millis: self.millis as MilliSeconds / rhs as MilliSeconds,
-        }
-    }
-}
+pub type Skew = Delay;
 
 #[derive(Debug, Clone)]
 pub enum VscStatsReport {
@@ -238,19 +200,24 @@ pub enum ReceiverStatsReport {
         receiver: String,
         offset: u64,
     },
+    /// The average time from a packet's timestamp to its arrival, over the last reporting interval.
+    /// Negative if packets arrive before their timestamps, i.e. the sender's clock or timestamps are
+    /// ahead of the local media clock.
     Delay {
         receiver: String,
-        average: Delay,
-        delays: Vec<Delay>,
+        delay: Delay,
     },
+    /// The average delay minus the packet time: the time from when the last frame of a packet was
+    /// sampled to its arrival, over the last reporting interval. Includes the sender's latency.
     NetworkDelay {
         receiver: String,
         delay: Delay,
     },
-    MeasuredLinkOffset {
+    /// The smallest link offset that would have been enough for every playout over the last
+    /// reporting interval.
+    RequiredLinkOffset {
         receiver: String,
-        link_offset_frames: Frames,
-        link_offset_ms: MilliSeconds,
+        link_offset: Delay,
     },
     /// The total number of packets lost so far. `leg` is `None` for the stream as a whole, i.e. for
     /// packets that were lost on all legs. Per-leg numbers are only reported for redundant streams.
@@ -368,6 +335,7 @@ pub enum RxStats {
     },
     Playout {
         ingress_time: Frames,
+        buffer_size: usize,
         latest_received_frame: Frames,
     },
     Stopped,

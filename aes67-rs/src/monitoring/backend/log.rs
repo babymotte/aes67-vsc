@@ -16,11 +16,11 @@
  */
 
 use crate::{
-    formats::{Frames, MilliSeconds},
+    formats::MilliSeconds,
     legs::Leg,
     monitoring::{
-        ReceiverState, ReceiverStatsReport, Report, SenderCounter, SenderState, SenderStatsReport,
-        StateEvent, StatsReport,
+        Delay, ReceiverState, ReceiverStatsReport, Report, SenderCounter, SenderState,
+        SenderStatsReport, StateEvent, StatsReport,
     },
 };
 use std::collections::HashMap;
@@ -60,6 +60,8 @@ struct ReceiverLog {
     lost_packets: [usize; 3],
     late_packets: [usize; 3],
     link_offset_exceeded: bool,
+    /// Whether packets arrive before their timestamps on average.
+    packets_early: bool,
     /// Whether the receiver has played out audio yet. Being muted before that is expected.
     has_played: bool,
 }
@@ -170,6 +172,7 @@ fn receiver_state(receivers: &mut HashMap<String, ReceiverLog>, state: ReceiverS
                     lost_packets: [0; 3],
                     late_packets: [0; 3],
                     link_offset_exceeded: false,
+                    packets_early: false,
                     has_played: false,
                 },
             );
@@ -273,28 +276,52 @@ fn receiver_stats(receivers: &mut HashMap<String, ReceiverLog>, stats: ReceiverS
                 }
             }
         }
-        ReceiverStatsReport::MeasuredLinkOffset {
+        ReceiverStatsReport::RequiredLinkOffset {
             receiver,
-            link_offset_frames,
-            link_offset_ms,
-        } => measured_link_offset(receivers, receiver, link_offset_frames, link_offset_ms),
+            link_offset,
+        } => required_link_offset(receivers, receiver, link_offset),
+        ReceiverStatsReport::Delay { receiver, delay } => early_packets(receivers, receiver, delay),
         ReceiverStatsReport::MediaClockOffsetChanged { .. }
-        | ReceiverStatsReport::Delay { .. }
         | ReceiverStatsReport::NetworkDelay { .. }
         | ReceiverStatsReport::LegSkew { .. } => {}
     }
 }
 
-fn measured_link_offset(
+fn early_packets(receivers: &mut HashMap<String, ReceiverLog>, receiver: String, delay: Delay) {
+    let Some(r) = receivers.get_mut(&receiver) else {
+        return;
+    };
+    let early = delay.frames < 0;
+    if early == r.packets_early {
+        return;
+    }
+    r.packets_early = early;
+    if early {
+        warn!(
+            "Packets of receiver '{}' ({receiver}) arrive {:.2} ms before their timestamps: the sender's clock or timestamps are ahead of the local media clock",
+            r.label, -delay.millis
+        );
+    } else {
+        info!(
+            "Packets of receiver '{}' ({receiver}) no longer arrive before their timestamps",
+            r.label
+        );
+    }
+}
+
+fn required_link_offset(
     receivers: &mut HashMap<String, ReceiverLog>,
     receiver: String,
-    link_offset_frames: Frames,
-    link_offset_ms: MilliSeconds,
+    link_offset: Delay,
 ) {
     let Some(r) = receivers.get_mut(&receiver) else {
         return;
     };
-    let exceeded = link_offset_ms >= r.link_offset;
+    let Delay {
+        frames: link_offset_frames,
+        millis: link_offset_ms,
+    } = link_offset;
+    let exceeded = link_offset_ms > r.link_offset;
     if exceeded == r.link_offset_exceeded {
         return;
     }
@@ -306,7 +333,7 @@ fn measured_link_offset(
         );
     } else {
         info!(
-            "Receiver '{}' ({receiver}) is back within its configured link offset of {:.1} ms (measured {link_offset_ms:.1} ms)",
+            "Receiver '{}' ({receiver}) is back within its configured link offset of {:.1} ms (needs {link_offset_ms:.1} ms)",
             r.label, r.link_offset
         );
     }

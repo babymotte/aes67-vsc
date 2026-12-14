@@ -16,7 +16,7 @@
  */
 
 use crate::{
-    formats::{Frames, MilliSeconds},
+    formats::Frames,
     legs::Leg,
     monitoring::{
         Delay, ReceiverStatsReport, Report, RxStats, Skew, StatsReport,
@@ -24,12 +24,10 @@ use crate::{
     },
     receiver::config::ReceiverConfig,
     seq_window::{Reception, SeqWindow, packet_index},
-    time::{MICROS_PER_MILLI_F, MICROS_PER_SEC, MILLIS_PER_SEC_F},
-    utils::AverageCalculationBuffer,
+    time::MICROS_PER_SEC,
 };
 use rtp_rs::Seq;
 use std::{
-    collections::VecDeque,
     net::IpAddr,
     time::{Instant, SystemTime},
 };
@@ -61,29 +59,36 @@ impl LegStats {
     }
 }
 
-/// Average skew between the legs, accumulated over one report interval.
+/// Values accumulated over one report interval.
 #[derive(Default)]
-struct SkewStats {
+struct IntervalStats {
     sum: i64,
     count: i64,
+    max: i64,
     since: Option<Instant>,
 }
 
-impl SkewStats {
-    fn add(&mut self, frames: i64) {
-        self.sum += frames;
+impl IntervalStats {
+    fn add(&mut self, value: i64) {
+        self.max = if self.count == 0 {
+            value
+        } else {
+            self.max.max(value)
+        };
+        self.sum += value;
         self.count += 1;
         self.since.get_or_insert_with(Instant::now);
     }
 
-    fn due(&mut self) -> Option<i64> {
+    /// The average and the maximum of the values, once per report interval.
+    fn due(&mut self) -> Option<(i64, i64)> {
         let since = self.since?;
         if since.elapsed() < REPORT_INTERVAL || self.count == 0 {
             return None;
         }
-        let average = self.sum / self.count;
-        *self = SkewStats::default();
-        Some(average)
+        let values = (self.sum / self.count, self.max);
+        *self = IntervalStats::default();
+        Some(values)
     }
 }
 
@@ -91,13 +96,15 @@ pub struct ReceiverStats {
     id: String,
     tx: mpsc::Sender<Report>,
     config: Option<ReceiverConfig>,
-    delay_buffer: AverageCalculationBuffer<Frames>,
-    measured_link_offset: AverageCalculationBuffer<Frames>,
     timestamp_offset: Option<u64>,
     muted: bool,
     buffer_address: Option<crate::buffer::AudioBufferPointer>,
-    delays: VecDeque<Delay>,
-    packet_counter: u64,
+    /// From a packet's timestamp to its arrival.
+    delay: IntervalStats,
+    /// From the sampling of a packet's last frame to its arrival.
+    network_delay: IntervalStats,
+    /// The link offset each playout needed.
+    required_link_offset: IntervalStats,
     ptime_frames: Frames,
     packet_size: usize,
     /// Per-leg statistics, indexed by [`Leg::index`].
@@ -109,7 +116,7 @@ pub struct ReceiverStats {
     stream: SeqWindow<STREAM_WINDOW, (Leg, Frames)>,
     stream_lost: Counter,
     stream_late: Counter,
-    skew: SkewStats,
+    skew: IntervalStats,
 }
 
 impl ReceiverStats {
@@ -119,19 +126,18 @@ impl ReceiverStats {
             tx,
             config: None,
             buffer_address: None,
-            measured_link_offset: AverageCalculationBuffer::new(vec![0; 1000].into()),
-            delay_buffer: AverageCalculationBuffer::new(vec![0; 1000].into()),
             timestamp_offset: None,
             muted: false,
-            delays: VecDeque::new(),
-            packet_counter: 0,
+            delay: IntervalStats::default(),
+            network_delay: IntervalStats::default(),
+            required_link_offset: IntervalStats::default(),
             ptime_frames: 0,
             packet_size: 0,
             legs: [LegStats::new(), LegStats::new()],
             stream: SeqWindow::new(),
             stream_lost: Counter::default(),
             stream_late: Counter::default(),
-            skew: SkewStats::default(),
+            skew: IntervalStats::default(),
         }
     }
 
@@ -190,11 +196,9 @@ impl ReceiverStats {
             }
             RxStats::Playout {
                 ingress_time,
+                buffer_size,
                 latest_received_frame,
-            } => {
-                self.process_playout(ingress_time, latest_received_frame)
-                    .await;
-            }
+            } => self.process_playout(ingress_time, buffer_size, latest_received_frame),
             RxStats::Stopped => {
                 // TODO
             }
@@ -329,8 +333,7 @@ impl ReceiverStats {
                     self.stream_late.add(1);
                 }
                 // delays are those of the copy that is actually played out
-                self.update_delays(payload_len, ingress_time, media_time_at_reception)
-                    .await;
+                self.update_delays(payload_len, ingress_time, media_time_at_reception);
             }
             Reception::Duplicate((first_leg, first_arrival)) if first_leg != leg => {
                 let secondary_later = media_time_at_reception as i64 - first_arrival as i64;
@@ -343,27 +346,22 @@ impl ReceiverStats {
         }
     }
 
-    async fn update_delays(
+    fn update_delays(
         &mut self,
         payload_len: usize,
         ingress_time: Frames,
         media_time_at_reception: Frames,
     ) {
-        self.packet_counter += 1;
-
-        let Some(config) = &self.config.clone() else {
+        let Some(config) = &self.config else {
             return;
         };
-
-        // TODO monitor and report packet time
-        let frames_in_packet = config.frames_in_buffer(payload_len);
-
-        let delay = media_time_at_reception.saturating_sub(ingress_time);
-        self.update_delay(config, delay).await;
-
-        let network_delay = delay.saturating_sub(frames_in_packet);
-        self.evaluate_network_delay(config, frames_in_packet, network_delay)
-            .await;
+        // negative if the packet arrived before its timestamp, i.e. the sender's clock or timestamps
+        // are ahead of the local media clock
+        let delay = media_time_at_reception as i64 - ingress_time as i64;
+        self.delay.add(delay);
+        // a packet cannot be sent before its last frame was sampled
+        self.network_delay
+            .add(delay - config.frames_in_buffer(payload_len) as i64);
     }
 
     async fn report_due_stats(&mut self) {
@@ -409,19 +407,45 @@ impl ReceiverStats {
                 }
             }
 
-            if let (Some(frames), Some(config)) = (self.skew.due(), &self.config) {
-                let millis = frames as f64 * MILLIS_PER_SEC_F as f64
-                    / config.audio_format.sample_rate as f64;
+            if let (Some((frames, _)), Some(config)) = (self.skew.due(), &self.config) {
+                let skew = Skew::from_frames(frames, config.audio_format.sample_rate);
                 debug!(
-                    "{}: Skew between legs: {frames} frames / {millis:.3} ms",
-                    self.id
+                    "{}: Skew between legs: {frames} frames / {:.3} ms",
+                    self.id, skew.millis
                 );
                 reports.push(ReceiverStatsReport::LegSkew {
                     receiver: self.id.clone(),
-                    skew: Skew {
-                        frames,
-                        millis: millis as MilliSeconds,
-                    },
+                    skew,
+                });
+            }
+        }
+
+        if let Some(config) = &self.config {
+            let sample_rate = config.audio_format.sample_rate;
+            if let Some((average, _)) = self.delay.due() {
+                reports.push(ReceiverStatsReport::Delay {
+                    receiver: self.id.clone(),
+                    delay: Delay::from_frames(average, sample_rate),
+                });
+            }
+            if let Some((average, _)) = self.network_delay.due() {
+                reports.push(ReceiverStatsReport::NetworkDelay {
+                    receiver: self.id.clone(),
+                    delay: Delay::from_frames(average, sample_rate),
+                });
+            }
+            if let Some((_, max)) = self.required_link_offset.due() {
+                let link_offset = Delay::from_frames(max.max(0), sample_rate);
+                debug!(
+                    "{}: Required link offset: {} frames / {:.2} ms (configured {:.2} ms)",
+                    self.id,
+                    link_offset.frames,
+                    link_offset.millis,
+                    config.link_offset.get()
+                );
+                reports.push(ReceiverStatsReport::RequiredLinkOffset {
+                    receiver: self.id.clone(),
+                    link_offset,
                 });
             }
         }
@@ -456,106 +480,21 @@ impl ReceiverStats {
             .ok();
     }
 
-    async fn update_delay(&mut self, config: &ReceiverConfig, delay: Frames) {
-        let frames = delay;
-        let delay = Delay {
-            frames,
-            millis: config.frames_to_duration(frames).as_micros() as MilliSeconds
-                / MICROS_PER_MILLI_F,
-        };
-        while self.delays.len() >= 1000 {
-            self.delays.pop_front();
-        }
-        self.delays.push_back(delay);
-        if self.packet_counter.is_multiple_of(1000) {
-            self.evaluate_delays().await;
-        }
-    }
-
-    async fn evaluate_delays(&self) {
-        let average = self.delays.iter().map(ToOwned::to_owned).sum::<Delay>() / self.delays.len();
-        self.tx
-            .send(Report::Stats(StatsReport::Receiver(
-                ReceiverStatsReport::Delay {
-                    receiver: self.id.clone(),
-                    average,
-                    delays: self.delays.clone().into(),
-                },
-            )))
-            .await
-            .ok();
-    }
-
-    async fn evaluate_network_delay(
+    /// How much of the link offset a playout did not need: the frames received beyond the last one it
+    /// read. With a link offset smaller by that, the playout would still have found all its data.
+    fn process_playout(
         &mut self,
-        config: &ReceiverConfig,
-        frames_in_packet: Frames,
-        network_delay: Frames,
+        ingress_time: Frames,
+        buffer_size: usize,
+        latest_received_frame: Frames,
     ) {
-        if network_delay == 0 {
-            // TODO report potential clock sync issue
-        }
-
-        if network_delay >= 2 * frames_in_packet {
-            // TODO report potential network or clock issue
-        }
-
-        if let Some(average) = self.delay_buffer.update(network_delay) {
-            let delay_duration = config.frames_to_duration_float(network_delay as f64);
-            let micros = delay_duration.as_micros() as u64;
-            let packets = average as f32 / frames_in_packet as f32;
-            debug!("Network delay: {average} frames / {micros} µs / {packets:.1} packets");
-
-            self.tx
-                .send(Report::Stats(StatsReport::Receiver(
-                    ReceiverStatsReport::NetworkDelay {
-                        receiver: self.id.clone(),
-                        delay: Delay {
-                            frames: network_delay as Frames,
-                            millis: delay_duration.as_micros() as MilliSeconds / MICROS_PER_MILLI_F,
-                        },
-                    },
-                )))
-                .await
-                .ok();
-        }
-    }
-
-    async fn process_playout(&mut self, ingress_time: Frames, latest_received_frame: Frames) {
         let Some(config) = &self.config else {
             return;
         };
-
-        if ingress_time > latest_received_frame {
-            return;
-        }
-
-        let data_ready_since = latest_received_frame - ingress_time;
-
-        if let Some(measured_link_offset) = self.measured_link_offset.update(data_ready_since) {
-            let link_offset_ms = measured_link_offset as f32 * MILLIS_PER_SEC_F
-                / config.audio_format.sample_rate as f32;
-
-            if link_offset_ms < config.link_offset.get() {
-                debug!(
-                    "Measured link offset: {measured_link_offset} frames / {link_offset_ms:.1} ms (ok)"
-                );
-            } else {
-                debug!(
-                    "Measured link offset: {measured_link_offset} frames / {link_offset_ms:.1} ms (too high)"
-                );
-            }
-            self.tx
-                .send(Report::Stats(StatsReport::Receiver(
-                    ReceiverStatsReport::MeasuredLinkOffset {
-                        receiver: self.id.clone(),
-                        link_offset_frames: measured_link_offset,
-                        link_offset_ms,
-                    },
-                )))
-                .await
-                .ok();
-        }
+        let last_read_frame = ingress_time + buffer_size as Frames - 1;
+        let spare = latest_received_frame as i64 - last_read_frame as i64;
+        self.required_link_offset
+            .add(config.frames_in_link_offset() as i64 - spare);
     }
 
     async fn process_media_clock_offset_change(&mut self, offset: u64, rtp_timestamp: u32) {
@@ -681,6 +620,63 @@ mod test {
             playout_time: ingress_time + 192,
             media_time_at_reception: ingress_time + 48,
         }
+    }
+
+    #[tokio::test]
+    async fn delays_of_early_packets_are_negative() {
+        let (tx, _rx) = mpsc::channel(1024);
+        let mut stats = ReceiverStats::new("rx".to_owned(), None, tx);
+        stats
+            .process(RxStats::Started(config(), AudioBufferPointer::new(0, 0)))
+            .await;
+
+        let early = |seq: u16, ingress_time: Frames, arrival: Frames| RxStats::PacketReceived {
+            leg: Leg::Primary,
+            seq: seq.into(),
+            payload_len: 48 * 6,
+            packet_size: 12 + 48 * 6,
+            ingress_time,
+            playout_time: ingress_time + 192,
+            media_time_at_reception: arrival,
+        };
+        // 10 frames before its timestamp, and 30 frames after it
+        stats.process(early(0, 48_000, 47_990)).await;
+        stats.process(early(1, 48_048, 48_078)).await;
+
+        assert_eq!(stats.delay.sum, 20);
+        assert_eq!(stats.delay.count, 2);
+        // minus the 48 frames of the packet
+        assert_eq!(stats.network_delay.sum, 20 - 2 * 48);
+    }
+
+    #[tokio::test]
+    async fn required_link_offset_is_the_largest_one_needed() {
+        let (tx, _rx) = mpsc::channel(1024);
+        let mut stats = ReceiverStats::new("rx".to_owned(), None, tx);
+        stats
+            .process(RxStats::Started(config(), AudioBufferPointer::new(0, 0)))
+            .await;
+        // 4 ms
+        let configured = 192;
+
+        let playout = |ingress_time: Frames, latest_received_frame: Frames| RxStats::Playout {
+            ingress_time,
+            buffer_size: 96,
+            latest_received_frame,
+        };
+        // 100 frames received beyond the last one read
+        stats.process(playout(10_000, 10_000 + 95 + 100)).await;
+        // just enough
+        stats.process(playout(10_096, 10_096 + 95)).await;
+        assert_eq!(stats.required_link_offset.max, configured);
+
+        // received data ahead of the media clock: less is needed than configured
+        let mut stats = ReceiverStats::new("rx".to_owned(), None, mpsc::channel(1).0);
+        stats
+            .process(RxStats::Started(config(), AudioBufferPointer::new(0, 0)))
+            .await;
+        stats.process(playout(10_000, 10_000 + 95 + 100)).await;
+        assert_eq!(stats.required_link_offset.max, configured - 100);
     }
 
     #[tokio::test]

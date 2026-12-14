@@ -198,7 +198,7 @@ impl ReceiverBufferConsumer {
         }
 
         if latest_received_frame > 0 {
-            self.report_playout(ingress_time, latest_received_frame);
+            self.report_playout(ingress_time, buffer_size, latest_received_frame);
         }
 
         Ok(ReadResult::Ok(buffer_size))
@@ -214,10 +214,12 @@ mod monitoring {
         pub(crate) fn report_playout(
             &mut self,
             ingress_time: Frames,
+            buffer_size: usize,
             latest_received_frame: Frames,
         ) {
             self.monitoring.receiver_stats(RxStats::Playout {
                 ingress_time,
+                buffer_size,
                 latest_received_frame,
             });
         }

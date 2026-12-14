@@ -17,7 +17,7 @@
 
 use crate::{
     buffer::AudioBufferPointer,
-    formats::{Frames, MilliSeconds},
+    formats::Frames,
     legs::{Leg, Legs},
     monitoring::{
         Delay, HealthReport, ReceiverHealthReport, ReceiverState, ReceiverStatsReport, Report,
@@ -77,11 +77,11 @@ struct ReceiverStats {
     ptime_frames: Frames,
     packet_size: usize,
     clock_offset: u64,
+    /// From a packet's timestamp to its arrival; negative if packets arrive before their timestamps.
     delay: Delay,
-    delays: Vec<Delay>,
     network_delay: Delay,
-    measured_link_offset_frames: Frames,
-    measured_link_offset_millis: f32,
+    /// The smallest link offset that would have been enough recently.
+    required_link_offset: Delay,
     /// Packets lost on all legs.
     lost_packets: EventCount,
     /// Packets whose first copy arrived too late for playout.
@@ -570,26 +570,21 @@ impl ObservabilityActor {
                 self.receiver_clock_offset_changed(receiver, offset).await;
             }
 
-            ReceiverStatsReport::Delay {
-                receiver,
-                average,
-                delays,
-            } => {
-                self.receiver_delay_changed(receiver, average, delays).await;
+            ReceiverStatsReport::Delay { receiver, delay } => {
+                self.update_receiver_stats(receiver, |stats| stats.delay = delay)
+                    .await;
             }
             ReceiverStatsReport::NetworkDelay { receiver, delay } => {
-                self.receiver_network_delay_changed(receiver, delay).await;
+                self.update_receiver_stats(receiver, |stats| stats.network_delay = delay)
+                    .await;
             }
-            ReceiverStatsReport::MeasuredLinkOffset {
+            ReceiverStatsReport::RequiredLinkOffset {
                 receiver,
-                link_offset_frames,
-                link_offset_ms,
+                link_offset,
             } => {
-                self.receiver_measured_link_offset_changed(
-                    receiver,
-                    link_offset_frames,
-                    link_offset_ms,
-                )
+                self.update_receiver_stats(receiver, |stats| {
+                    stats.required_link_offset = link_offset
+                })
                 .await;
             }
             ReceiverStatsReport::LostPackets {
@@ -640,45 +635,6 @@ impl ObservabilityActor {
             return;
         };
         receiver.stats.clock_offset = offset;
-        let stats = receiver.stats.clone();
-        self.publish_receiver_stats(&qualified_id, stats).await;
-    }
-
-    async fn receiver_delay_changed(
-        &mut self,
-        qualified_id: String,
-        average: Delay,
-        delays: Vec<Delay>,
-    ) {
-        let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
-            return;
-        };
-        receiver.stats.delay = average;
-        receiver.stats.delays = delays;
-        let stats = receiver.stats.clone();
-        self.publish_receiver_stats(&qualified_id, stats).await;
-    }
-
-    async fn receiver_network_delay_changed(&mut self, qualified_id: String, delay: Delay) {
-        let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
-            return;
-        };
-        receiver.stats.network_delay = delay;
-        let stats = receiver.stats.clone();
-        self.publish_receiver_stats(&qualified_id, stats).await;
-    }
-
-    async fn receiver_measured_link_offset_changed(
-        &mut self,
-        qualified_id: String,
-        link_offset_frames: Frames,
-        link_offset_ms: MilliSeconds,
-    ) {
-        let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
-            return;
-        };
-        receiver.stats.measured_link_offset_frames = link_offset_frames;
-        receiver.stats.measured_link_offset_millis = link_offset_ms;
         let stats = receiver.stats.clone();
         self.publish_receiver_stats(&qualified_id, stats).await;
     }

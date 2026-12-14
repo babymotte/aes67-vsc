@@ -521,9 +521,11 @@ impl Receiver {
                 &rtp,
                 ingress_time,
             );
-            self.calibrate_timestamp_offset(ts)?;
-            // TODO check how far packet is off and if it is save to insert into the buffer
-            // return Ok(());
+            // slightly early packets come from a sender whose clock or timestamps are ahead, which the
+            // stats report; packets a wrap ahead were placed with the wrong wrap offset
+            if ingress_time - media_time_at_reception > U32_WRAP / 2 {
+                self.calibrate_timestamp_offset(ts)?;
+            }
         }
 
         leg.last_valid_data = Some(Instant::now());

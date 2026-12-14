@@ -48,8 +48,8 @@ export type ReceiverStats = {
   packetSize?: number;
   delay?: Duration;
   networkDelay?: Duration;
-  measuredLinkOffsetFrames?: number;
-  measuredLinkOffsetMillis?: number;
+  /** The smallest link offset that would have been enough recently. */
+  requiredLinkOffset?: Duration;
   lostPackets?: EventCount;
   latePackets?: EventCount;
   muted?: boolean;
