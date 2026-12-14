@@ -1,3 +1,4 @@
+import Select from "../Select";
 import { appName, running } from "../../vscState";
 import { createEffect, createSignal, For } from "solid-js";
 import { set, subscribeLs } from "../../worterbuch";
@@ -43,11 +44,11 @@ function valueForPtptMode(pm: PtpMode): string {
 function NetworkInterfaceOption(props: { nic: string }) {
   const [enabled] = createWbSignal<boolean, boolean>(
     `/networkInterfaces/${props.nic}/active`,
-    false
+    false,
   );
   const [ptpEnabled] = createWbSignal<boolean, boolean>(
     `/networkInterfaces/${props.nic}/ptp`,
-    false
+    false,
   );
   return (
     <option disabled={!enabled()} value={props.nic}>
@@ -62,12 +63,12 @@ export default function VSC() {
     if (running) {
       stopVsc().catch((err) =>
         // TODO show error to user
-        console.error("Failed to stop VSC:", err)
+        console.error("Failed to stop VSC:", err),
       );
     } else {
       startVsc().catch((err) =>
         // TODO show error to user
-        console.error("Failed to start VSC:", err)
+        console.error("Failed to start VSC:", err),
       );
     }
   };
@@ -77,7 +78,7 @@ export default function VSC() {
     subscribeLs(`${appName()}/networkInterfaces`, (ch) => {
       console.log("available:", ch);
       setAvailableNics(ch);
-    })
+    }),
   );
   const [anics, setANics] = createSignal<string[]>([]);
   const [pnics, setPNics] = createSignal<string[]>([]);
@@ -121,24 +122,13 @@ export default function VSC() {
   });
   const [ptpMode, setPtpMode] = createWbSignal<PtpMode, PtpMode>(
     `/config/ptp`,
-    "system"
+    "system",
   );
   const [ptpNic, setPtpNic] = createSignal<string | undefined>(undefined);
-  const [ptpNicSelectionDisabled, setPtpNicSelectionDisabled] =
-    createSignal<boolean>(false);
-
+  const ptpNicSelectionDisabled = () => running() || ptpMode() === "system";
+  // keeps the last interface while the system clock is selected, so it is preselected when switching back
   createEffect(() => {
-    if (running()) {
-      setPtpNicSelectionDisabled(true);
-      return;
-    }
-    const pm = ptpMode();
-    if (pm === "system") {
-      setPtpNicSelectionDisabled(true);
-    } else {
-      setPtpNicSelectionDisabled(false);
-    }
-    const nic = nicForPtptMode(pm);
+    const nic = nicForPtptMode(ptpMode());
     if (nic) {
       setPtpNic(nic);
     }
@@ -206,7 +196,7 @@ export default function VSC() {
   const [sampleRate, setSampleRate] = createWbSignal<string, number>(
     `/config/audio/sampleRate`,
     "48000",
-    [(s) => parseInt(s), (v) => v.toString()]
+    [(s) => parseInt(s), (v) => v.toString()],
   );
   const updateSampleRate = (e: Event) => {
     const select = e.target as HTMLSelectElement;
@@ -245,7 +235,7 @@ export default function VSC() {
       <label class="key" for="sample-rate">
         Sample Rate:
       </label>
-      <select
+      <Select
         disabled={running()}
         id="sample-rate"
         on:change={updateSampleRate}
@@ -254,12 +244,12 @@ export default function VSC() {
         <option value="44100">44.1 kHz</option>
         <option value="48000">48 kHz</option>
         <option value="96000">96 kHz</option>
-      </select>
+      </Select>
 
       <label class="key" for="audio-nic">
         Multicast Interface:
       </label>
-      <select
+      <Select
         disabled={running()}
         id="audio-nic"
         on:change={updateAudioNic}
@@ -268,12 +258,12 @@ export default function VSC() {
         <For each={anics()}>
           {(nic) => <NetworkInterfaceOption nic={nic} />}
         </For>
-      </select>
+      </Select>
 
       <label class="key" for="secondary-audio-nic">
         Secondary Multicast Interface (ST 2022-7):
       </label>
-      <select
+      <Select
         classList={{
           invalid:
             secondaryAudioNic() !== "" && secondaryAudioNic() === audioNic(),
@@ -287,13 +277,13 @@ export default function VSC() {
         <For each={anics().filter((nic) => nic !== audioNic())}>
           {(nic) => <NetworkInterfaceOption nic={nic} />}
         </For>
-      </select>
+      </Select>
 
       <h3>PTP</h3>
       <label class="key" for="ptp-mode">
         Clock Source:
       </label>
-      <select
+      <Select
         disabled={running()}
         id="ptp-mode"
         on:change={updatePtpMode}
@@ -302,12 +292,12 @@ export default function VSC() {
         <option value="system">System Clock</option>
         <option value="internal">Internal PTP Client</option>
         <option value="phc">Network Interface PHC</option>
-      </select>
+      </Select>
 
       <label class="key" for="ptp-nic">
         Network Interface:
       </label>
-      <select
+      <Select
         disabled={ptpNicSelectionDisabled()}
         id="ptp-nic"
         on:change={updatePtpNic}
@@ -316,12 +306,12 @@ export default function VSC() {
         <For each={pnics()}>
           {(nic) => <NetworkInterfaceOption nic={nic} />}
         </For>
-      </select>
+      </Select>
 
       <label class="key" for="ptp-secondary-nic">
         Secondary Network Interface (ST 2022-7):
       </label>
-      <select
+      <Select
         classList={{
           invalid:
             secondaryNicForPtpMode(ptpMode()) !== "" &&
@@ -336,7 +326,7 @@ export default function VSC() {
         <For each={pnics().filter((nic) => nic !== ptpNic())}>
           {(nic) => <NetworkInterfaceOption nic={nic} />}
         </For>
-      </select>
+      </Select>
     </div>
   );
 }

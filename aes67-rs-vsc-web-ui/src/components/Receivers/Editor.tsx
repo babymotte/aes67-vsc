@@ -1,3 +1,4 @@
+import Select from "../Select";
 import {
   createWbSignal,
   invalidChannels,
@@ -186,7 +187,7 @@ export default function Editor(props: { id: string }) {
       <label class="key" for="sampleFormat">
         Bit Depth:
       </label>
-      <select
+      <Select
         classList={{ invalid: invalidSampleFormat(sampleFormat()) }}
         id="sampleFormat"
         value={sampleFormat() || "0"}
@@ -195,7 +196,7 @@ export default function Editor(props: { id: string }) {
       >
         <option value="L16">16 Bit</option>
         <option value="L24">24 Bit</option>
-      </select>
+      </Select>
 
       <label class="key" for="linkOffset">
         Link Offset:

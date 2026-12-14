@@ -1,3 +1,4 @@
+import Select from "../Select";
 import {
   createWbSignal,
   invalidChannels,
@@ -173,7 +174,7 @@ export default function Editor(props: { id: string }) {
       <label class="key" for="sampleFormat">
         Bit Depth:
       </label>
-      <select
+      <Select
         classList={{ invalid: invalidSampleFormat(sampleFormat()) }}
         id="sampleFormat"
         value={sampleFormat() || "0"}
@@ -182,12 +183,12 @@ export default function Editor(props: { id: string }) {
       >
         <option value="L16">16 Bit</option>
         <option value="L24">24 Bit</option>
-      </select>
+      </Select>
 
       <label class="key" for="ptime">
         Packet Time (ms):
       </label>
-      <select
+      <Select
         id="ptime"
         value={packetTime() || "1"}
         onChange={updatePacketTime}
@@ -198,7 +199,7 @@ export default function Editor(props: { id: string }) {
         <option value="1">1.0</option>
         <option value="0.25">0.25</option>
         <option value="0.125">0.125</option>
-      </select>
+      </Select>
 
       <LegEditor fields={primary} prefix="Destination" disabled={running()} />
       <LegEditor fields={secondary} prefix="Destination" disabled={running()} />
