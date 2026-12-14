@@ -114,6 +114,12 @@ impl From<ManagementAgentError> for (StatusCode, String) {
             ManagementAgentError::ClockError(e) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }
+            ManagementAgentError::ConfigError(ConfigError::SdpUnavailable(_)) => {
+                (StatusCode::BAD_GATEWAY, e.to_string())
+            }
+            ManagementAgentError::ConfigError(
+                ConfigError::InvalidSdp(_) | ConfigError::UnsupportedSampleFormat(_),
+            ) => (StatusCode::BAD_REQUEST, e.to_string()),
             ManagementAgentError::ConfigError(e) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }

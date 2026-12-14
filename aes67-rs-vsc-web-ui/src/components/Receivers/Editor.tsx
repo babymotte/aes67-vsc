@@ -2,11 +2,11 @@ import {
   createWbSignal,
   invalidChannels,
   invalidSampleFormat,
-  transceiverID,
   invalidLinkOffset,
   invalidRtpOffset,
 } from "../../utils";
 import { pDelete, set } from "../../worterbuch";
+import { monitoring } from "../../monitoring";
 import { appName } from "../../vscState";
 import { createEffect, createSignal } from "solid-js";
 import { IoPlay } from "solid-icons/io";
@@ -15,43 +15,40 @@ import { IoTrash } from "solid-icons/io";
 import { createReceiver, deleteReceiver } from "../../api";
 import { LegEditor, legInvalid, receiverLegFields } from "../Legs";
 
-export default function Editor(props: { receiver: [string, string] }) {
+export default function Editor(props: { id: string }) {
   const [name, setName] = createWbSignal<string, string>(
-    `/config/rx/${transceiverID(props.receiver)}/name`,
-    props.receiver[1],
+    `/config/rx/${props.id}/name`,
+    monitoring.configured.rx[props.id] ?? "",
   );
 
   const [channels, setChannels] = createWbSignal<string, number>(
-    `/config/rx/${transceiverID(props.receiver)}/channels`,
+    `/config/rx/${props.id}/channels`,
     "0",
     [(s) => parseInt(s, 10) || 0, (n) => n.toString()],
   );
 
   const [sampleFormat, setSampleFormat] = createWbSignal<string, string>(
-    `/config/rx/${transceiverID(props.receiver)}/sampleFormat`,
+    `/config/rx/${props.id}/sampleFormat`,
     "L24",
   );
 
-  const primary = receiverLegFields(transceiverID(props.receiver), "primary");
-  const secondary = receiverLegFields(
-    transceiverID(props.receiver),
-    "secondary",
-  );
+  const primary = receiverLegFields(props.id, "primary");
+  const secondary = receiverLegFields(props.id, "secondary");
 
   const [linkOffset, setLinkOffset] = createWbSignal<string, number>(
-    `/config/rx/${transceiverID(props.receiver)}/linkOffset`,
+    `/config/rx/${props.id}/linkOffset`,
     "4",
     [(s) => parseInt(s, 10) || 0, (n) => n.toString()],
   );
 
   const [rtpOffset, setRtpOffset] = createWbSignal<string, number>(
-    `/config/rx/${transceiverID(props.receiver)}/rtpOffset`,
+    `/config/rx/${props.id}/rtpOffset`,
     "0",
     [(s) => parseInt(s, 10) || 0, (n) => n.toString()],
   );
 
   const [channelLabels, setChannelLabels] = createWbSignal<string, string[]>(
-    `/config/rx/${transceiverID(props.receiver)}/channelLabels`,
+    `/config/rx/${props.id}/channelLabels`,
     "0",
     [(s) => s.split(",").map((str) => str.trim()), (n) => n.join(", ")],
   );
@@ -107,31 +104,25 @@ export default function Editor(props: { receiver: [string, string] }) {
   };
 
   const [running] = createWbSignal<boolean, boolean>(
-    `/rx/${transceiverID(props.receiver)}/running`,
+    `/rx/${props.id}/running`,
     false,
   );
 
   const start = () => {
-    console.log(`Starting receiver ${transceiverID(props.receiver)}...`);
-    set(
-      `${appName()}/config/rx/${transceiverID(props.receiver)}/autostart`,
-      true,
-    );
+    console.log(`Starting receiver ${props.id}...`);
+    set(`${appName()}/config/rx/${props.id}/autostart`, true);
 
-    createReceiver(parseInt(transceiverID(props.receiver), 10)).catch((err) =>
+    createReceiver(parseInt(props.id, 10)).catch((err) =>
       // TODO show error to user
       console.error("Failed to start receiver:", err),
     );
   };
 
   const stop = () => {
-    console.log(`Stopping receiver ${transceiverID(props.receiver)}...`);
-    set(
-      `${appName()}/config/rx/${transceiverID(props.receiver)}/autostart`,
-      false,
-    );
+    console.log(`Stopping receiver ${props.id}...`);
+    set(`${appName()}/config/rx/${props.id}/autostart`, false);
 
-    deleteReceiver(parseInt(transceiverID(props.receiver), 10)).catch((err) =>
+    deleteReceiver(parseInt(props.id, 10)).catch((err) =>
       // TODO show error to user
       console.error("Failed to stop receiver:", err),
     );
@@ -147,7 +138,7 @@ export default function Editor(props: { receiver: [string, string] }) {
 
   const deleteReceiverConfig = () => {
     // TODO show confirmation dialog
-    pDelete(`${appName()}/config/rx/${transceiverID(props.receiver)}/#`);
+    pDelete(`${appName()}/config/rx/${props.id}/#`);
   };
 
   return (

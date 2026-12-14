@@ -34,83 +34,47 @@ export async function startVsc(): Promise<void> {
   }
 }
 
-export async function createSenderConfig(): Promise<void> {
-  const apiUrl = "/api/v1/vsc/tx/create/config";
-  const response = await fetch(apiUrl, {
+/** The ID in a `{ id }` response, as a string like in worterbuch keys. */
+async function createdId(response: Response): Promise<string> {
+  const { id } = (await response.json()) as { id: number };
+  return String(id);
+}
+
+/** Creates the configuration of a new sender and returns its ID. */
+export async function createSenderConfig(): Promise<string> {
+  const response = await fetch("/api/v1/vsc/tx/create/config", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
   });
 
   if (!response.ok) {
     throw new Error(`Failed to create sender config: ${response.statusText}`);
   }
+
+  return createdId(response);
 }
 
-export async function createReceiverConfigForSession(
-  sessionId: string,
-): Promise<void> {
-  const apiUrl = "/api/v1/vsc/rx/create/config";
-  const response = await fetch(apiUrl, {
+/** Where the configuration of a new receiver comes from; none for a blank one. */
+export type ReceiverSource =
+  { sessionId: string } | { content: string } | { url: string };
+
+/** Creates the configuration of a new receiver and returns its ID. */
+export async function createReceiverConfig(
+  source?: ReceiverSource,
+): Promise<string> {
+  const response = await fetch("/api/v1/vsc/rx/create/config", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ sdp: { sessionId } }),
+    body: JSON.stringify({ sdp: source ?? null }),
   });
 
   if (!response.ok) {
-    throw new Error(`Failed to create receiver config: ${response.statusText}`);
+    // the agent responds with the reason, e.g. why an SDP could not be used
+    throw new Error((await response.text()) || response.statusText);
   }
-}
 
-export async function createReceiverConfig(): Promise<void> {
-  const apiUrl = "/api/v1/vsc/rx/create/config";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ sdp: null }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to create receiver config: ${response.statusText}`);
-  }
-}
-
-export async function createReceiverConfigFromSdpContent(
-  content: string,
-): Promise<void> {
-  const apiUrl = "/api/v1/vsc/rx/create/config";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ sdp: { content } }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to create receiver config: ${response.statusText}`);
-  }
-}
-export async function createReceiverConfigFromSdpUrl(
-  url: string,
-): Promise<void> {
-  const apiUrl = "/api/v1/vsc/rx/create/config";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ sdp: { url } }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to create receiver config: ${response.statusText}`);
-  }
+  return createdId(response);
 }
 
 export async function createSender(id: number): Promise<void> {

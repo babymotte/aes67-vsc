@@ -189,6 +189,8 @@ pub enum ConfigError {
     IoError(#[from] io::Error),
     #[error("Invalid SDP: {0}")]
     InvalidSdp(String),
+    #[error("Could not fetch SDP: {0}")]
+    SdpUnavailable(String),
     #[error("Invalid localIP: {0}")]
     InvalidLocalIP(String),
     #[error("Invalid IP address: {0}")]
@@ -396,7 +398,7 @@ impl GetErrorCode for ConfigError {
         let code = match self {
             ConfigError::YamlError(_) => ErrorCode::YamlError,
             ConfigError::IoError(_) => ErrorCode::IoError,
-            ConfigError::InvalidSdp(_) => ErrorCode::InvalidSdp,
+            ConfigError::InvalidSdp(_) | ConfigError::SdpUnavailable(_) => ErrorCode::InvalidSdp,
             ConfigError::InvalidLocalIP(_) | ConfigError::InvalidIp(_) => ErrorCode::InvalidIp,
             ConfigError::UnsupportedSampleFormat(_) => ErrorCode::UnknownSampleFormat,
             ConfigError::InvalidPacketTimeFormat(_) => ErrorCode::ParseError,

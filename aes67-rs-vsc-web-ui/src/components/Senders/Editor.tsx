@@ -3,9 +3,9 @@ import {
   invalidChannels,
   invalidPacketTime,
   invalidSampleFormat,
-  transceiverID,
 } from "../../utils";
 import { pDelete, set } from "../../worterbuch";
+import { monitoring } from "../../monitoring";
 import { appName } from "../../vscState";
 import { createEffect, createSignal } from "solid-js";
 import { IoPlay } from "solid-icons/io";
@@ -14,34 +14,34 @@ import { IoTrash } from "solid-icons/io";
 import { createSender, deleteSender } from "../../api";
 import { LegEditor, legInvalid, senderLegFields } from "../Legs";
 
-export default function Editor(props: { sender: [string, string] }) {
+export default function Editor(props: { id: string }) {
   const [name, setName] = createWbSignal<string, string>(
-    `/config/tx/${transceiverID(props.sender)}/name`,
-    props.sender[1],
+    `/config/tx/${props.id}/name`,
+    monitoring.configured.tx[props.id] ?? "",
   );
 
   const [channels, setChannels] = createWbSignal<string, number>(
-    `/config/tx/${transceiverID(props.sender)}/channels`,
+    `/config/tx/${props.id}/channels`,
     "0",
     [(s) => parseInt(s, 10) || 0, (n) => n.toString()],
   );
 
   const [sampleFormat, setSampleFormat] = createWbSignal<string, string>(
-    `/config/tx/${transceiverID(props.sender)}/sampleFormat`,
+    `/config/tx/${props.id}/sampleFormat`,
     "L24",
   );
 
   const [packetTime, setPacketTime] = createWbSignal<string, number>(
-    `/config/tx/${transceiverID(props.sender)}/packetTime`,
+    `/config/tx/${props.id}/packetTime`,
     "1",
     [(s) => parseFloat(s) || 1, (n) => n.toString()],
   );
 
-  const primary = senderLegFields(transceiverID(props.sender), "primary");
-  const secondary = senderLegFields(transceiverID(props.sender), "secondary");
+  const primary = senderLegFields(props.id, "primary");
+  const secondary = senderLegFields(props.id, "secondary");
 
   const [channelLabels, setChannelLabels] = createWbSignal<string, string[]>(
-    `/config/tx/${transceiverID(props.sender)}/channelLabels`,
+    `/config/tx/${props.id}/channelLabels`,
     "0",
     [(s) => s.split(",").map((str) => str.trim()), (n) => n.join(", ")],
   );
@@ -90,31 +90,25 @@ export default function Editor(props: { sender: [string, string] }) {
   };
 
   const [running] = createWbSignal<boolean, boolean>(
-    `/tx/${transceiverID(props.sender)}/running`,
+    `/tx/${props.id}/running`,
     false,
   );
 
   const start = () => {
-    console.log(`Starting sender ${transceiverID(props.sender)}...`);
-    set(
-      `${appName()}/config/tx/${transceiverID(props.sender)}/autostart`,
-      true,
-    );
+    console.log(`Starting sender ${props.id}...`);
+    set(`${appName()}/config/tx/${props.id}/autostart`, true);
 
-    createSender(parseInt(transceiverID(props.sender), 10)).catch((err) =>
+    createSender(parseInt(props.id, 10)).catch((err) =>
       // TODO show error to user
       console.error(`Failed to start sender:`, err),
     );
   };
 
   const stop = () => {
-    console.log(`Stopping sender ${transceiverID(props.sender)}...`);
-    set(
-      `${appName()}/config/tx/${transceiverID(props.sender)}/autostart`,
-      false,
-    );
+    console.log(`Stopping sender ${props.id}...`);
+    set(`${appName()}/config/tx/${props.id}/autostart`, false);
 
-    deleteSender(parseInt(transceiverID(props.sender), 10)).catch((err) =>
+    deleteSender(parseInt(props.id, 10)).catch((err) =>
       // TODO show error to user
       console.error("Failed to stop sender:", err),
     );
@@ -131,7 +125,7 @@ export default function Editor(props: { sender: [string, string] }) {
   const deleteSenderConfig = () => {
     // TODO show confirmation dialog
     // TODO invoke delete API and only remove config if successful
-    pDelete(`${appName()}/config/tx/${transceiverID(props.sender)}/#`);
+    pDelete(`${appName()}/config/tx/${props.id}/#`);
   };
 
   return (
@@ -207,11 +201,7 @@ export default function Editor(props: { sender: [string, string] }) {
       </select>
 
       <LegEditor fields={primary} prefix="Destination" disabled={running()} />
-      <LegEditor
-        fields={secondary}
-        prefix="Destination"
-        disabled={running()}
-      />
+      <LegEditor fields={secondary} prefix="Destination" disabled={running()} />
 
       <div class="separator" />
       <button

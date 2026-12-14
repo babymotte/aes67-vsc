@@ -102,8 +102,13 @@ button {
   transition: border-color 0.2s;
 }
 
-button:hover {
+button:hover:not(:disabled) {
   border-color: var(--accent);
+}
+
+button:disabled {
+  color: var(--text-faint);
+  cursor: not-allowed;
 }
 
 button:focus-visible {

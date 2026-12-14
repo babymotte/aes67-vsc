@@ -46,28 +46,32 @@ pub(crate) async fn vsc_stop(State(api): State<ManagementAgentApi>) -> Managemen
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct TransceiverSpec {
     id: SessionId,
 }
 
+/// Responds with the ID of the new sender.
 pub(crate) async fn vsc_tx_config_create(
     State(api): State<ManagementAgentApi>,
-) -> ManagementAgentResult<()> {
-    api.create_sender_config()
+) -> ManagementAgentResult<Json<TransceiverSpec>> {
+    let id = api
+        .create_sender_config()
         .await
         .log_error("Failed to create sender config")?;
-    Ok(())
+    Ok(Json(TransceiverSpec { id }))
 }
 
+/// Responds with the ID of the new receiver.
 pub(crate) async fn vsc_rx_config_create(
     State(api): State<ManagementAgentApi>,
     Json(sdp): Json<Option<Sdp>>,
-) -> ManagementAgentResult<()> {
-    api.create_receiver_config(sdp)
+) -> ManagementAgentResult<Json<TransceiverSpec>> {
+    let id = api
+        .create_receiver_config(sdp)
         .await
         .log_error("Failed to create receiver config")?;
-    Ok(())
+    Ok(Json(TransceiverSpec { id }))
 }
 
 pub(crate) async fn vsc_tx_create(

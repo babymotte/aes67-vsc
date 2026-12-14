@@ -195,36 +195,72 @@ select.invalid {
 
 /* menus */
 
+.dropdown {
+  position: relative;
+}
+
+.dropdown > button.active {
+  border-color: var(--accent);
+}
+
 .dropdown-menu {
-  display: none;
   position: absolute;
-  box-shadow: 0 8px 16px 0 var(--shadow);
+  top: calc(100% + 4px);
+  left: 0;
   z-index: 10;
+  display: flex;
+  flex-direction: column;
+  min-width: 16em;
+  max-width: min(32em, 90vw);
+  padding: 0.3em 0;
+  box-shadow: 0 8px 16px 0 var(--shadow);
   background-color: var(--bg-raised);
   border: 1px solid var(--border);
   border-radius: 6px;
-  flex-direction: column;
-}
-
-.dropdown-menu.open {
-  display: flex;
 }
 
 .menuitem {
-  padding: 0.6em 1em;
+  padding: 0.5em 1em;
   cursor: pointer;
   white-space: nowrap;
-}
-
-.menuitem.submenu {
-  display: flex;
-  flex-direction: row;
-  gap: 1em;
-  align-items: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .menuitem:hover {
   background-color: var(--bg-hover);
+}
+
+.menuitem.disabled {
+  cursor: not-allowed;
+  color: var(--text-faint);
+}
+
+.menuitem.disabled:hover {
+  background-color: transparent;
+}
+
+.menu-section {
+  margin-top: 0.3em;
+  padding: 0.6em 1em 0.3em;
+  border-top: 1px solid var(--border);
+  font-size: 0.85em;
+  color: var(--text-muted);
+}
+
+.menu-note {
+  padding: 0.5em 1em;
+  color: var(--text-faint);
+}
+
+.menu-filter {
+  margin: 0.2em 1em 0.4em;
+}
+
+/* long session lists scroll inside the menu */
+.menu-scroll {
+  max-height: min(24em, 60vh);
+  overflow-y: auto;
 }
 
 /* status */
@@ -450,4 +486,87 @@ select.invalid {
   .stream-page .stream-status {
     flex-direction: column;
   }
+}
+
+/* dialogs */
+
+dialog {
+  color: var(--text);
+  background-color: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px 0 var(--shadow);
+  padding: 1.2em 1.4em;
+}
+
+dialog::backdrop {
+  background-color: rgb(0 0 0 / 0.4);
+}
+
+.sdp-dialog {
+  width: min(40em, 90vw);
+}
+
+.sdp-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8em;
+}
+
+.sdp-dialog h3 {
+  margin: 0;
+}
+
+.sdp-dialog textarea {
+  font-family: ui-monospace, monospace;
+  font-size: 0.85em;
+  color: var(--text);
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.5em;
+  resize: vertical;
+}
+
+.sdp-dialog input[type="url"] {
+  padding: 0.4em 0.5em;
+}
+
+.dialog-error {
+  color: var(--error);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dialog-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.6em;
+}
+
+/* a choice between a few options, shown as joined buttons */
+.segmented {
+  display: flex;
+}
+
+.segmented button {
+  border-radius: 0;
+  color: var(--text-muted);
+}
+
+.segmented button:first-child {
+  border-radius: 6px 0 0 6px;
+}
+
+.segmented button:last-child {
+  border-radius: 0 6px 6px 0;
+}
+
+.segmented button + button {
+  border-left: none;
+}
+
+.segmented button.selected {
+  color: var(--text);
+  background-color: var(--bg-hover);
 }

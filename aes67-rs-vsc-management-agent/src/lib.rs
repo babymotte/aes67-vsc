@@ -94,8 +94,11 @@ enum VscApiMessage {
     DeleteSender(SessionId, oneshot::Sender<ManagementAgentResult<()>>),
     DeleteReceiver(SessionId, oneshot::Sender<ManagementAgentResult<()>>),
     Exit,
-    CreateSenderConfig(oneshot::Sender<ManagementAgentResult<()>>),
-    CreateReceiverConfig(Option<Sdp>, oneshot::Sender<ManagementAgentResult<()>>),
+    CreateSenderConfig(oneshot::Sender<ManagementAgentResult<SessionId>>),
+    CreateReceiverConfig(
+        Option<Sdp>,
+        oneshot::Sender<ManagementAgentResult<SessionId>>,
+    ),
 }
 
 #[derive(serde::Deserialize)]
@@ -161,27 +164,28 @@ impl ManagementAgentApi {
 
         Ok(())
     }
-    pub async fn create_sender_config(&self) -> ManagementAgentResult<()> {
+    /// Returns the ID of the new sender.
+    pub async fn create_sender_config(&self) -> ManagementAgentResult<SessionId> {
         info!("Creating sender config …");
         let (tx, rx) = oneshot::channel();
         self.api_tx
             .send(VscApiMessage::CreateSenderConfig(tx))
             .await?;
 
-        rx.await??;
-
-        Ok(())
+        rx.await?
     }
-    pub async fn create_receiver_config(&self, sdp: Option<Sdp>) -> ManagementAgentResult<()> {
+    /// Returns the ID of the new receiver.
+    pub async fn create_receiver_config(
+        &self,
+        sdp: Option<Sdp>,
+    ) -> ManagementAgentResult<SessionId> {
         info!("Creating receiver config …");
         let (tx, rx) = oneshot::channel();
         self.api_tx
             .send(VscApiMessage::CreateReceiverConfig(sdp, tx))
             .await?;
 
-        rx.await??;
-
-        Ok(())
+        rx.await?
     }
 
     pub async fn create_sender(&self, id: SessionId) -> ManagementAgentResult<()> {
@@ -617,7 +621,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         Ok(())
     }
 
-    async fn create_sender_config(&self) -> ManagementAgentResult<()> {
+    async fn create_sender_config(&self) -> ManagementAgentResult<SessionId> {
         self.wb
             .locked(topic!(self.app_id, "config", "tx"), || {
                 self.do_create_sender_config()
@@ -625,7 +629,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             .await?
     }
 
-    async fn do_create_sender_config(&self) -> ManagementAgentResult<()> {
+    async fn do_create_sender_config(&self) -> ManagementAgentResult<SessionId> {
         let id = self.next_id(true);
 
         let mut config = PartialSenderConfig::default();
@@ -655,10 +659,13 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         self.publish_sender_config(id, &config).await?;
 
-        Ok(())
+        Ok(id)
     }
 
-    async fn create_receiver_config(&mut self, sdp: Option<Sdp>) -> ManagementAgentResult<()> {
+    async fn create_receiver_config(
+        &mut self,
+        sdp: Option<Sdp>,
+    ) -> ManagementAgentResult<SessionId> {
         self.wb
             .locked(topic!(self.app_id, "config", "rx"), || {
                 self.do_create_receiver_config(sdp)
@@ -666,7 +673,10 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             .await?
     }
 
-    async fn do_create_receiver_config(&self, sdp: Option<Sdp>) -> ManagementAgentResult<()> {
+    async fn do_create_receiver_config(
+        &self,
+        sdp: Option<Sdp>,
+    ) -> ManagementAgentResult<SessionId> {
         let config = match sdp {
             Some(sdp) => match sdp.sdp {
                 Some(SdpSource::Content(content)) => {
@@ -685,7 +695,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         self.publish_receiver_config(id, &config).await?;
 
-        Ok(())
+        Ok(id)
     }
 
     async fn fetch_config_from_session(

@@ -140,6 +140,9 @@ impl From<(String, String, u32)> for RefClk {
     }
 }
 
+/// How long fetching an SDP from a URL may take.
+const SDP_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PartialReceiverConfig {
@@ -160,21 +163,31 @@ impl PartialReceiverConfig {
         it
     }
 
+    /// Surrounding whitespace, e.g. from pasting the SDP into a text field, is ignored.
     pub fn from_sdp_content(sdp_content: &str) -> Result<Self, ConfigError> {
+        let sdp_content = format!("{}\n", sdp_content.trim());
         let sd = SessionDescription::unmarshal(&mut Cursor::new(sdp_content))
             .map_err(|e| ConfigError::InvalidSdp(e.to_string()))?;
         let session_info = SessionInfo::try_from(&sd)?;
         Ok(Self::from_session_info(&session_info))
     }
 
+    /// Fetches the SDP from a URL, e.g. one published by a sender's web server.
     pub async fn from_sdp_url(sdp_url: &str) -> Result<Self, ConfigError> {
-        let response = reqwest::get(sdp_url)
+        let unavailable = |e: reqwest::Error| ConfigError::SdpUnavailable(e.to_string());
+        let client = reqwest::Client::builder()
+            .timeout(SDP_FETCH_TIMEOUT)
+            .build()
+            .map_err(unavailable)?;
+        let sdp_content = client
+            .get(sdp_url)
+            .send()
             .await
-            .map_err(|e| ConfigError::InvalidSdp(e.to_string()))?;
-        let sdp_content = response
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(unavailable)?
             .text()
             .await
-            .map_err(|e| ConfigError::InvalidSdp(e.to_string()))?;
+            .map_err(unavailable)?;
         Self::from_sdp_content(&sdp_content)
     }
 
@@ -755,8 +768,12 @@ a=mediaclk:direct=963214424
 
     #[test]
     fn receiver_config_is_created_from_sdp_content() {
-        // pasted SDP often has plain line feeds
-        for sdp in [TYPICAL.to_owned(), TYPICAL.replace('\n', "\r\n")] {
+        // pasted SDP often has plain line feeds and surrounding whitespace
+        for sdp in [
+            TYPICAL.to_owned(),
+            TYPICAL.replace('\n', "\r\n"),
+            format!("\n  {}\n\n", TYPICAL.trim()),
+        ] {
             let config = PartialReceiverConfig::from_sdp_content(&sdp).expect("valid AES67 SDP");
             assert_eq!(config.label.as_deref(), Some("Stage left I/O"));
             assert_eq!(
@@ -780,6 +797,54 @@ a=mediaclk:direct=963214424
         assert!(matches!(
             PartialReceiverConfig::from_sdp_content("this is not an SDP"),
             Err(ConfigError::InvalidSdp(_))
+        ));
+    }
+
+    /// Serves one HTTP response on a local port and returns the URL to request it from.
+    fn serve_once(status: &'static str, body: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        let url = format!(
+            "http://{}/stream.sdp",
+            listener.local_addr().expect("bound")
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("request");
+            // the request ends with an empty line
+            for line in BufReader::new(&stream).lines() {
+                if line.map_or(true, |it| it.is_empty()) {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .ok();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn receiver_config_is_created_from_sdp_url() {
+        let config = PartialReceiverConfig::from_sdp_url(&serve_once("200 OK", TYPICAL))
+            .await
+            .expect("SDP served");
+        assert_eq!(config.label.as_deref(), Some("Stage left I/O"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_sdp_url_is_not_parsed() {
+        let not_found = serve_once("404 Not Found", "<html>not found</html>");
+        assert!(matches!(
+            PartialReceiverConfig::from_sdp_url(&not_found).await,
+            Err(ConfigError::SdpUnavailable(_))
+        ));
+        // nothing listens on the port any more
+        assert!(matches!(
+            PartialReceiverConfig::from_sdp_url(&not_found).await,
+            Err(ConfigError::SdpUnavailable(_))
         ));
     }
 
