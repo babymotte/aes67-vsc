@@ -3352,9 +3352,9 @@ dependencies = [
 
 [[package]]
 name = "sap-rs"
-version = "1.0.0"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9235a4b0dcf45f752f1ba7dae45dd1d9bf1a8461e42521098960c86a5e41b6b1"
+checksum = "5582e5c3a585cb1b0e9c6ed065151112d97481ac68270b6c7c14feb0edb267b6"
 dependencies = [
  "if-addrs 0.16.0",
  "miette",
