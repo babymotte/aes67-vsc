@@ -1,68 +1,128 @@
+/*
+ * Colours. Dark is the default; light applies when the system prefers it (unless the dark theme is
+ * selected explicitly) or when the light theme is selected. See theme.tsx.
+ */
 :root {
-  font-family: system-ui, Avenir, Helvetica, Arial, sans-serif;
+  color-scheme: dark;
+  --bg: #1c1d20;
+  --bg-raised: #26282c;
+  --bg-hover: #31343a;
+  --border: #3a3d44;
+  --text: #dcdde0;
+  --text-muted: #9a9ea6;
+  --text-faint: #62666e;
+  --accent: #4a90d9;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --error: #f85149;
+  --neutral: #6e7681;
+  --shadow: rgba(0, 0, 0, 0.4);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg: #f5f6f8;
+    --bg-raised: #ffffff;
+    --bg-hover: #eaecf0;
+    --border: #d3d7dd;
+    --text: #1f2328;
+    --text-muted: #57606a;
+    --text-faint: #9aa1a9;
+    --accent: #0969da;
+    --ok: #1a7f37;
+    --warn: #9a6700;
+    --error: #cf222e;
+    --neutral: #8c959f;
+    --shadow: rgba(0, 0, 0, 0.12);
+  }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f6f8;
+  --bg-raised: #ffffff;
+  --bg-hover: #eaecf0;
+  --border: #d3d7dd;
+  --text: #1f2328;
+  --text-muted: #57606a;
+  --text-faint: #9aa1a9;
+  --accent: #0969da;
+  --ok: #1a7f37;
+  --warn: #9a6700;
+  --error: #cf222e;
+  --neutral: #8c959f;
+  --shadow: rgba(0, 0, 0, 0.12);
+}
+
+:root {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   line-height: 1.5;
   font-weight: 400;
-
-  color-scheme: light dark;
-  color: rgba(255, 255, 255, 0.87);
-  background-color: #242424;
-
+  color: var(--text);
+  background-color: var(--bg);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-a {
-  font-weight: 500;
-  color: #646cff;
-  text-decoration: inherit;
-}
-a:hover {
-  color: #535bf2;
-}
-
 body {
   margin: 0;
-  display: flex;
-  place-items: center;
   min-width: 320px;
   min-height: 100vh;
 }
 
-h1 {
-  font-size: 3.2em;
-  line-height: 1.1;
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+h1,
+h2,
+h3 {
+  font-weight: 500;
+  line-height: 1.2;
 }
 
 button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  padding: 0.4em 1em;
   font-size: 1em;
   font-weight: 500;
   font-family: inherit;
-  background-color: #1a1a1a;
+  color: var(--text);
+  background-color: var(--bg-raised);
   cursor: pointer;
-  transition: border-color 0.25s;
-}
-button:hover {
-  border-color: #646cff;
-}
-button:focus,
-button:focus-visible {
-  outline: 4px auto -webkit-focus-ring-color;
+  transition: border-color 0.2s;
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    color: #213547;
-    background-color: #ffffff;
-  }
-  a:hover {
-    color: #747bff;
-  }
-  button {
-    background-color: #f9f9f9;
-  }
+button:hover {
+  border-color: var(--accent);
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+input,
+select {
+  font-family: inherit;
+  font-size: 1em;
+  color: var(--text);
+  background-color: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.2em 0.4em;
+}
+
+input:disabled,
+select:disabled {
+  color: var(--text-faint);
 }

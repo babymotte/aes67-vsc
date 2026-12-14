@@ -5,6 +5,8 @@ import { Route, Router } from "@solidjs/router";
 import App from "./App";
 import { Worterbuch } from "./worterbuch";
 import { VscState } from "./vscState";
+import { Monitoring } from "./monitoring";
+import { ThemeApplier } from "./theme";
 
 const wrapper = document.getElementById("root");
 
@@ -17,10 +19,21 @@ render(
     <>
       <Worterbuch />
       <VscState />
+      <Monitoring />
+      <ThemeApplier />
       <Router>
-        <Route path="/rx" component={() => <App tab={1} />} />
-        <Route path="/config" component={() => <App tab={2} />} />
-        <Route path="*" component={() => <App tab={0} />} />
+        <Route path="/" component={() => <App page="overview" />} />
+        <Route
+          path="/tx/:id?"
+          component={(props) => <App page="tx" streamId={props.params.id} />}
+        />
+        <Route
+          path="/rx/:id?"
+          component={(props) => <App page="rx" streamId={props.params.id} />}
+        />
+        <Route path="/clock" component={() => <App page="clock" />} />
+        <Route path="/config" component={() => <App page="config" />} />
+        <Route path="*" component={() => <App page="overview" />} />
       </Router>
     </>
   ),

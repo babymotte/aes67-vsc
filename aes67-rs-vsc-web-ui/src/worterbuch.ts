@@ -2,6 +2,7 @@ import { createEffect, createSignal, onCleanup } from "solid-js";
 import {
   connect,
   type LsCallback,
+  type PStateCallback,
   type StateCallback,
   type TransactionID,
   type Value,
@@ -148,6 +149,33 @@ export function pSubscribe<T extends Value>(
           true
         )
       );
+    }
+  });
+  onCleanup(() => {
+    const wb = wbClient();
+    const id = tid();
+    if (wb && id) {
+      wb.unsubscribe(id);
+    }
+  });
+}
+
+/**
+ * Subscribe to a pattern and get every change as it happens (unlike `pSubscribe`, which hands over
+ * all values matching the pattern each time). `onSubscribe` is called before each (re-)subscription,
+ * e.g. after a reconnect, so that state built from earlier events can be reset.
+ */
+export function pSubscribeEvents<T extends Value>(
+  pattern: string,
+  cb: PStateCallback<T>,
+  onSubscribe?: () => void,
+) {
+  const [tid, setTid] = createSignal<TransactionID | null>(null);
+  createEffect(() => {
+    const wb = wbClient();
+    if (wb) {
+      onSubscribe?.();
+      setTid(wb.pSubscribe(pattern, cb, true));
     }
   });
   onCleanup(() => {

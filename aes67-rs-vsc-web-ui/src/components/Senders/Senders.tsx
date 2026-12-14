@@ -12,16 +12,19 @@ import {
 import { pSubscribe } from "../../worterbuch";
 import { appName } from "../../vscState";
 import {
-  createWbSignal,
   sortSenders,
   transceiverID,
   transceiverLabel,
 } from "../../utils";
 import Editor from "./Editor";
-import Indicator from "../Indicator";
+import { StatusDot } from "../Status";
+import { monitoring, now } from "../../monitoring";
+import { senderStatus } from "../../status";
 
+/** `select`: the ID of the sender to show first. */
 export default function Senders(props: {
   tabSignal: [Accessor<number>, Setter<number>];
+  select?: string;
 }) {
   const [tab, setTab] = props.tabSignal;
   const [pending, start] = useTransition();
@@ -45,24 +48,35 @@ export default function Senders(props: {
     }
   });
 
+  let selected = false;
+  createEffect(() => {
+    if (selected || props.select == null) {
+      return;
+    }
+    const index = sortedSenders().findIndex(
+      (it) => transceiverID(it) === props.select,
+    );
+    if (index >= 0) {
+      selected = true;
+      setTab(index);
+    }
+  });
+
   function SenderTab(props: {
     sender: [string, string];
     index: Accessor<number>;
   }) {
-    const [running] = createWbSignal(
-      `/tx/${transceiverID(props.sender)}/running`,
-      false,
-    );
+    const status = () =>
+      senderStatus(monitoring.tx[transceiverID(props.sender)], now());
     return (
       <li
         classList={{ selected: tab() === props.index() }}
         onClick={updateTab(props.index())}
       >
-        <Indicator
-          onLabel={transceiverLabel(props.sender)}
-          offLabel={transceiverLabel(props.sender)}
-          on={running}
-        />
+        <span class="icon-label" style={{ "justify-content": "start" }}>
+          <StatusDot level={status().level} />
+          {transceiverLabel(props.sender)}
+        </span>
       </li>
     );
   }

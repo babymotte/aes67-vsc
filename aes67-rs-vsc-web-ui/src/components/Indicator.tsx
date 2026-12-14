@@ -1,5 +1,5 @@
 import type { Accessor } from "solid-js";
-import "./Indicator.css";
+import { StatusDot } from "./Status";
 
 export default function Indicator(props: {
   onLabel: string;
@@ -7,11 +7,9 @@ export default function Indicator(props: {
   on: Accessor<boolean>;
 }) {
   return (
-    <div class="running-indicator" classList={{ running: props.on() }}>
+    <span class="icon-label">
+      <StatusDot level={props.on() ? "ok" : "error"} />
       <span>{props.on() ? props.onLabel : props.offLabel}</span>
-      <span class="indicator" classList={{ active: props.on() }}>
-        {props.on() ? "🟢" : "🔴"}
-      </span>
-    </div>
+    </span>
   );
 }

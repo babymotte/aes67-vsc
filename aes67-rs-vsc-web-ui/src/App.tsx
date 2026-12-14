@@ -11,6 +11,9 @@ import {
 import Receivers from "./components/Receivers/Receivers";
 import Senders from "./components/Senders/Senders";
 import Config from "./components/Config/Config";
+import Overview from "./components/Overview/Overview";
+import Clock from "./components/Clock/Clock";
+import { ThemeToggle } from "./theme";
 import "./App.css";
 import { appName, running } from "./vscState";
 import { connected, pSubscribe } from "./worterbuch";
@@ -142,7 +145,18 @@ function AddReceiverButton(props: {
   );
 }
 
-export default function App(props: { tab?: number }) {
+export type Page = "overview" | "tx" | "rx" | "clock" | "config";
+
+const pages: { page: Page; path: string; label: string }[] = [
+  { page: "overview", path: "/", label: "Overview" },
+  { page: "tx", path: "/tx", label: "Senders" },
+  { page: "rx", path: "/rx", label: "Receivers" },
+  { page: "clock", path: "/clock", label: "Clock" },
+  { page: "config", path: "/config", label: "Config" },
+];
+
+/** `streamId` selects a sender or receiver on their pages. */
+export default function App(props: { page: Page; streamId?: string }) {
   const navigate = useNavigate();
 
   const senderTab = createSignal<number>(0);
@@ -152,49 +166,48 @@ export default function App(props: { tab?: number }) {
     <>
       <div class="header">
         <ul class="main-menu">
-          <li
-            classList={{ selected: props.tab == null || props.tab === 0 }}
-            onClick={() => navigate("/tx")}
-          >
-            Senders
-          </li>
-          <li
-            classList={{ selected: props.tab === 1 }}
-            onClick={() => navigate("/rx")}
-          >
-            Receivers
-          </li>
-          <li
-            classList={{ selected: props.tab === 2 }}
-            onClick={() => navigate("/config")}
-          >
-            Config
-          </li>
+          <For each={pages}>
+            {(page) => (
+              <li
+                classList={{ selected: props.page === page.page }}
+                onClick={() => navigate(page.path)}
+              >
+                {page.label}
+              </li>
+            )}
+          </For>
         </ul>
         <Switch>
-          <Match when={props.tab === 0}>
+          <Match when={props.page === "tx"}>
             <AddSenderButton tabSignal={senderTab} />
           </Match>
-          <Match when={props.tab === 1}>
+          <Match when={props.page === "rx"}>
             <AddReceiverButton tabSignal={receiverTab} />
           </Match>
         </Switch>
         <div class="spacer"></div>
-        <div>
+        <div class="header-status">
           <Indicator onLabel="Service" offLabel="Service" on={connected} />
           <Indicator onLabel="VSC" offLabel="VSC" on={running} />
+          <ThemeToggle />
         </div>
       </div>
       <div class="tab">
         <Suspense fallback={<div class="loader">Loading...</div>}>
           <Switch>
-            <Match when={props.tab === 0}>
-              <Senders tabSignal={senderTab} />
+            <Match when={props.page === "overview"}>
+              <Overview />
             </Match>
-            <Match when={props.tab === 1}>
-              <Receivers tabSignal={receiverTab} />
+            <Match when={props.page === "tx"}>
+              <Senders tabSignal={senderTab} select={props.streamId} />
             </Match>
-            <Match when={props.tab === 2}>
+            <Match when={props.page === "rx"}>
+              <Receivers tabSignal={receiverTab} select={props.streamId} />
+            </Match>
+            <Match when={props.page === "clock"}>
+              <Clock />
+            </Match>
+            <Match when={props.page === "config"}>
               <Config />
             </Match>
           </Switch>
