@@ -95,22 +95,9 @@ pub fn create_tx_socket(
     // the socket must match the target's address family, whatever addresses the interface has
     let socket = match target {
         SocketAddr::V4(_) => {
-            let v4_address = iface
-                .ips
-                .iter()
-                .find_map(|it| match it.ip() {
-                    IpAddr::V4(ip) => Some(ip),
-                    _ => None,
-                })
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        format!("interface {} has no IPv4 address", iface.name),
-                    )
-                })?;
             let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SockProto::UDP))?;
             socket.bind_device_by_index_v4(NonZeroU32::new(iface.index))?;
-            socket.set_multicast_if_v4(&v4_address)?;
+            set_multicast_if_by_index_v4(&socket, iface.index)?;
             socket
         }
         SocketAddr::V6(_) => {
@@ -125,6 +112,32 @@ pub fn create_tx_socket(
     socket.set_nonblocking(true)?;
 
     Ok(socket.into())
+}
+
+/// Select the interface for outgoing IPv4 multicast by its index only. Unlike selecting it by address,
+/// this doesn't fix the source address: the kernel uses the interface's current address for every packet,
+/// so the socket keeps working when the address changes (e.g. with a new DHCP lease after the link was
+/// down), and it can be created while the interface has no address yet.
+fn set_multicast_if_by_index_v4(socket: &Socket, index: u32) -> io::Result<()> {
+    let request = libc::ip_mreqn {
+        imr_multiaddr: libc::in_addr { s_addr: 0 },
+        imr_address: libc::in_addr { s_addr: 0 },
+        imr_ifindex: index as libc::c_int,
+    };
+    // SAFETY: `request` is a valid ip_mreqn that lives for the duration of the call, and its size is passed
+    let res = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_IF,
+            (&raw const request).cast(),
+            size_of::<libc::ip_mreqn>() as libc::socklen_t,
+        )
+    };
+    if res != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The most sockets [`wait_writable`] can wait for, one per leg.
@@ -312,6 +325,30 @@ mod test {
     }
 
     use pnet::datalink;
+
+    /// Sends one packet to an administratively scoped multicast group. Run with
+    /// `AES67_TEST_MULTICAST_NIC=<interface> cargo test -- --ignored multicast_is_sent`.
+    #[test]
+    #[ignore = "sends to the network, set AES67_TEST_MULTICAST_NIC"]
+    fn multicast_is_sent_from_the_interfaces_current_address() {
+        let name =
+            std::env::var("AES67_TEST_MULTICAST_NIC").expect("AES67_TEST_MULTICAST_NIC is set");
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.name == name)
+            .expect("interface exists");
+        let socket = create_tx_socket("239.255.67.67:5004".parse().expect("address"), iface)
+            .expect("socket created");
+        let sock_ref = socket2::SockRef::from(&socket);
+        // no source address is fixed, the kernel picks the interface's current one
+        assert_eq!(
+            sock_ref.multicast_if_v4().expect("multicast interface"),
+            Ipv4Addr::UNSPECIFIED
+        );
+        socket
+            .send_to(&[0; 16], "239.255.67.67:5004")
+            .expect("sent");
+    }
 
     fn loopback() -> NetworkInterface {
         datalink::interfaces()

@@ -315,9 +315,11 @@ impl SyncTask {
             };
         };
 
+        let link_up = link_up(&phc.interface);
         let sampling = match phc.sync() {
             Ok(Some(step)) => {
-                if tracker.health == Health::Usable {
+                // without a link, some PHCs run at a wrong rate, which shows as a step; that is not news
+                if tracker.health == Health::Usable && link_up != Some(false) {
                     warn!("PHC {} was stepped by {step} ns.", phc.path);
                 } else {
                     debug!("PHC {} was stepped by {step} ns.", phc.path);
@@ -337,7 +339,7 @@ impl SyncTask {
         let health = health(
             sampling,
             tracker.stable_samples,
-            link_up(&phc.interface),
+            link_up,
             &tracker.ptp_status.borrow(),
         );
         if health != tracker.health {
