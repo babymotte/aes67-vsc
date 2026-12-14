@@ -46,13 +46,13 @@ pub enum ManagementAgentError {
     AlreadyRunning,
     #[error("Internal communication error")]
     ChannelError,
-    #[error("VSC api error: {0}")]
+    #[error(transparent)]
     VscApiError(#[from] VscApiError),
     #[error("Clock creation error: {0}")]
     ClockCreationError(#[from] ClockCreationError),
     #[error("Clock error: {0}")]
     ClockError(#[from] ClockError),
-    #[error("Config error: {0}")]
+    #[error(transparent)]
     ConfigError(#[from] ConfigError),
     #[error("I/O Handler error: {0}")]
     IoHandlerError(#[from] IoHandlerError),

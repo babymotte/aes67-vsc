@@ -13,6 +13,7 @@ import { IoPlay } from "solid-icons/io";
 import { IoStop } from "solid-icons/io";
 import { IoTrash } from "solid-icons/io";
 import { createSender, deleteSender } from "../../api";
+import { showError } from "../../notifications";
 import { LegEditor, legInvalid, senderLegFields } from "../Legs";
 
 export default function Editor(props: { id: string }) {
@@ -96,22 +97,20 @@ export default function Editor(props: { id: string }) {
   );
 
   const start = () => {
-    console.log(`Starting sender ${props.id}...`);
     set(`${appName()}/config/tx/${props.id}/autostart`, true);
 
-    createSender(parseInt(props.id, 10)).catch((err) =>
-      // TODO show error to user
-      console.error(`Failed to start sender:`, err),
-    );
+    createSender(parseInt(props.id, 10)).catch((err) => {
+      // it would fail again when the VSC is started the next time
+      set(`${appName()}/config/tx/${props.id}/autostart`, false);
+      showError(`Could not start sender ${props.id}`, err);
+    });
   };
 
   const stop = () => {
-    console.log(`Stopping sender ${props.id}...`);
     set(`${appName()}/config/tx/${props.id}/autostart`, false);
 
     deleteSender(parseInt(props.id, 10)).catch((err) =>
-      // TODO show error to user
-      console.error("Failed to stop sender:", err),
+      showError(`Could not stop sender ${props.id}`, err),
     );
   };
 

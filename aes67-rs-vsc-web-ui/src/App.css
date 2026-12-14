@@ -570,3 +570,44 @@ dialog::backdrop {
   color: var(--text);
   background-color: var(--bg-hover);
 }
+
+/* errors shown to the user, see Notifications.tsx */
+.notifications {
+  position: fixed;
+  right: 1em;
+  bottom: 1em;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5em;
+  max-width: min(32em, calc(100vw - 2em));
+}
+
+.notification {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75em;
+  margin: 0;
+  border-left: 4px solid var(--error);
+  box-shadow: 0 4px 16px var(--shadow);
+}
+
+.notification-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25em;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.notification-text span {
+  color: var(--text-muted);
+}
+
+.notification .icon-button {
+  padding: 0.1em;
+  border: none;
+  background: none;
+  font-size: 1.2em;
+  line-height: 1;
+}

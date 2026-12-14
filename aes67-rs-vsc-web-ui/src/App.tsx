@@ -11,6 +11,7 @@ import { connected } from "./worterbuch";
 import Indicator from "./components/Indicator";
 import { useNavigate } from "@solidjs/router";
 import { AddReceiverButton, AddSenderButton } from "./components/AddStream";
+import Notifications from "./components/Notifications";
 
 export type Page = "overview" | "tx" | "rx" | "clock" | "config";
 
@@ -77,6 +78,7 @@ export default function App(props: { page: Page; streamId?: string }) {
           </Switch>
         </Suspense>
       </div>
+      <Notifications />
     </>
   );
 }

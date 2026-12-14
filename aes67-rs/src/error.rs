@@ -56,17 +56,18 @@ pub type ChildAppResult<T> = Result<T, ChildAppError>;
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum VscApiError {
-    #[error("Internal error: {0}")]
+    // these only pass errors on, which are shown to users as they are
+    #[error(transparent)]
     Internal(#[from] Box<VscInternalError>),
-    #[error("Sender error: {0}")]
+    #[error(transparent)]
     Sender(#[from] Box<SenderApiError>),
-    #[error("Receiver error: {0}")]
+    #[error(transparent)]
     Receiver(#[from] Box<ReceiverApiError>),
     #[error("Channel error.")]
     ChannelError(#[from] oneshot::error::RecvError),
     #[error("Clock error: {0}")]
     ClockError(#[from] ClockError),
-    #[error("Config error: {0}")]
+    #[error(transparent)]
     ConfigError(#[from] ConfigError),
     #[error("VSC is already running.")]
     AlreadyRunning,
@@ -87,7 +88,7 @@ pub enum VscApiError {
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum SenderApiError {
-    #[error("Internal error: {0}")]
+    #[error(transparent)]
     Internal(#[from] Box<SenderInternalError>),
     #[error("Channel error.")]
     ChannelError(#[from] oneshot::error::RecvError),
@@ -95,7 +96,7 @@ pub enum SenderApiError {
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum ReceiverApiError {
-    #[error("Internal error: {0}")]
+    #[error(transparent)]
     Internal(#[from] Box<ReceiverInternalError>),
     #[error("Channel error.")]
     ChannelError(#[from] oneshot::error::RecvError),
@@ -103,7 +104,7 @@ pub enum ReceiverApiError {
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum VscInternalError {
-    #[error("Config error: {0}")]
+    #[error(transparent)]
     ConfigError(#[from] ConfigError),
     #[error("I/O error: {0}")]
     IoError(#[from] io::Error),
@@ -118,7 +119,7 @@ pub enum VscInternalError {
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum SenderInternalError {
-    #[error("Config error: {0}")]
+    #[error(transparent)]
     ConfigError(#[from] ConfigError),
     #[error("Clock Error: {0}.")]
     ClockError(#[from] ClockError),
@@ -165,7 +166,7 @@ pub enum SenderInternalError {
 
 #[derive(Error, Debug, Diagnostic)]
 pub enum ReceiverInternalError {
-    #[error("Config error: {0}")]
+    #[error(transparent)]
     ConfigError(#[from] ConfigError),
     #[error("Clock Error: {0}.")]
     ClockError(#[from] ClockError),

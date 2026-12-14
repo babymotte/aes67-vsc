@@ -19,6 +19,7 @@ import {
   createSenderConfig,
   type ReceiverSource,
 } from "../api";
+import { showError } from "../notifications";
 import { appName } from "../vscState";
 import { pSubscribe } from "../worterbuch";
 
@@ -27,7 +28,7 @@ export function AddSenderButton() {
   const add = () =>
     createSenderConfig()
       .then((id) => navigate(`/tx/${id}`))
-      .catch((error) => console.error("Error creating sender config:", error));
+      .catch((error) => showError("Could not add a sender", error));
   return (
     <button title="Add sender" onClick={add}>
       +
@@ -103,9 +104,7 @@ export function AddReceiverButton() {
     setFilter("");
     createReceiverConfig(source)
       .then((id) => navigate(`/rx/${id}`))
-      .catch((error) =>
-        console.error("Error creating receiver config:", error),
-      );
+      .catch((error) => showError("Could not add a receiver", error));
   };
 
   return (

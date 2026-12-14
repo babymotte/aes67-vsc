@@ -14,6 +14,7 @@ import { IoPlay } from "solid-icons/io";
 import { IoStop } from "solid-icons/io";
 import { IoTrash } from "solid-icons/io";
 import { createReceiver, deleteReceiver } from "../../api";
+import { showError } from "../../notifications";
 import { LegEditor, legInvalid, receiverLegFields } from "../Legs";
 
 export default function Editor(props: { id: string }) {
@@ -110,22 +111,20 @@ export default function Editor(props: { id: string }) {
   );
 
   const start = () => {
-    console.log(`Starting receiver ${props.id}...`);
     set(`${appName()}/config/rx/${props.id}/autostart`, true);
 
-    createReceiver(parseInt(props.id, 10)).catch((err) =>
-      // TODO show error to user
-      console.error("Failed to start receiver:", err),
-    );
+    createReceiver(parseInt(props.id, 10)).catch((err) => {
+      // it would fail again when the VSC is started the next time
+      set(`${appName()}/config/rx/${props.id}/autostart`, false);
+      showError(`Could not start receiver ${props.id}`, err);
+    });
   };
 
   const stop = () => {
-    console.log(`Stopping receiver ${props.id}...`);
     set(`${appName()}/config/rx/${props.id}/autostart`, false);
 
     deleteReceiver(parseInt(props.id, 10)).catch((err) =>
-      // TODO show error to user
-      console.error("Failed to stop receiver:", err),
+      showError(`Could not stop receiver ${props.id}`, err),
     );
   };
 

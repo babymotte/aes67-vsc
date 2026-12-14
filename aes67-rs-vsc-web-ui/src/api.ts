@@ -1,37 +1,41 @@
-export async function fetchAppName(): Promise<string> {
-  const apiUrl = "/api/v1/backend/app-name";
+/*
+ * The REST API of the management agent. Failed requests throw an error whose message is the agent's
+ * reason, e.g. why a sender could not be started, so that it can be shown to the user.
+ */
 
-  const response = await fetch(apiUrl, {
+async function request(
+  url: string,
+  init: { method: "GET" | "POST"; body?: unknown },
+): Promise<Response> {
+  const response = await fetch(url, {
+    method: init.method,
+    ...(init.body !== undefined && {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(init.body),
+    }),
+  });
+  if (!response.ok) {
+    throw new Error((await response.text()) || response.statusText);
+  }
+  return response;
+}
+
+const post = (url: string, body?: unknown) =>
+  request(url, { method: "POST", body });
+
+export async function fetchAppName(): Promise<string> {
+  const response = await request("/api/v1/backend/app-name", {
     method: "GET",
   });
-
-  if (!response.ok) {
-    throw new Error(`Failed to fetch app name: ${response.statusText}`);
-  }
-
   return await response.text();
 }
 
 export async function stopVsc(): Promise<void> {
-  const apiUrl = "/api/v1/vsc/stop";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to stop VSC: ${response.statusText}`);
-  }
+  await post("/api/v1/vsc/stop");
 }
 
 export async function startVsc(): Promise<void> {
-  const apiUrl = "/api/v1/vsc/start";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to start VSC: ${response.statusText}`);
-  }
+  await post("/api/v1/vsc/start");
 }
 
 /** The ID in a `{ id }` response, as a string like in worterbuch keys. */
@@ -42,15 +46,7 @@ async function createdId(response: Response): Promise<string> {
 
 /** Creates the configuration of a new sender and returns its ID. */
 export async function createSenderConfig(): Promise<string> {
-  const response = await fetch("/api/v1/vsc/tx/create/config", {
-    method: "POST",
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to create sender config: ${response.statusText}`);
-  }
-
-  return createdId(response);
+  return createdId(await post("/api/v1/vsc/tx/create/config"));
 }
 
 /** Where the configuration of a new receiver comes from; none for a blank one. */
@@ -61,108 +57,35 @@ export type ReceiverSource =
 export async function createReceiverConfig(
   source?: ReceiverSource,
 ): Promise<string> {
-  const response = await fetch("/api/v1/vsc/rx/create/config", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ sdp: source ?? null }),
-  });
-
-  if (!response.ok) {
-    // the agent responds with the reason, e.g. why an SDP could not be used
-    throw new Error((await response.text()) || response.statusText);
-  }
-
-  return createdId(response);
+  return createdId(
+    await post("/api/v1/vsc/rx/create/config", { sdp: source ?? null }),
+  );
 }
 
+/** Starts the sender with the given ID. */
 export async function createSender(id: number): Promise<void> {
-  const apiUrl = "/api/v1/vsc/tx/create";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ id }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to create sender: ${response.statusText}`);
-  }
+  await post("/api/v1/vsc/tx/create", { id });
 }
 
+/** Starts the receiver with the given ID. */
 export async function createReceiver(id: number): Promise<void> {
-  const apiUrl = "/api/v1/vsc/rx/create";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ id }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to create receiver: ${response.statusText}`);
-  }
+  await post("/api/v1/vsc/rx/create", { id });
 }
 
 export async function updateSender(id: number): Promise<void> {
-  const apiUrl = "/api/v1/vsc/tx/update";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ id }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to update sender: ${response.statusText}`);
-  }
+  await post("/api/v1/vsc/tx/update", { id });
 }
 
 export async function updateReceiver(id: number): Promise<void> {
-  const url = "/api/v1/vsc/rx/update";
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ id }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to update receiver: ${response.statusText}`);
-  }
+  await post("/api/v1/vsc/rx/update", { id });
 }
 
+/** Stops the sender with the given ID. */
 export async function deleteSender(id: number): Promise<void> {
-  const apiUrl = "/api/v1/vsc/tx/delete";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ id }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to delete sender: ${response.statusText}`);
-  }
+  await post("/api/v1/vsc/tx/delete", { id });
 }
 
+/** Stops the receiver with the given ID. */
 export async function deleteReceiver(id: number): Promise<void> {
-  const apiUrl = "/api/v1/vsc/rx/delete";
-  const response = await fetch(apiUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ id }),
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to delete receiver: ${response.statusText}`);
-  }
+  await post("/api/v1/vsc/rx/delete", { id });
 }

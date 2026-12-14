@@ -3,6 +3,7 @@ import { appName, running } from "../../vscState";
 import { createEffect, createSignal, For } from "solid-js";
 import { set, subscribeLs } from "../../worterbuch";
 import { startVsc, stopVsc } from "../../api";
+import { showError } from "../../notifications";
 import { IoPlay, IoStop } from "solid-icons/io";
 import { createWbSignal } from "../../utils";
 
@@ -61,15 +62,9 @@ export default function VSC() {
   const startStopVSC = async (running: boolean) => {
     set(`${appName()}/config/autostart`, !running);
     if (running) {
-      stopVsc().catch((err) =>
-        // TODO show error to user
-        console.error("Failed to stop VSC:", err),
-      );
+      stopVsc().catch((err) => showError("Could not stop the VSC", err));
     } else {
-      startVsc().catch((err) =>
-        // TODO show error to user
-        console.error("Failed to start VSC:", err),
-      );
+      startVsc().catch((err) => showError("Could not start the VSC", err));
     }
   };
 
