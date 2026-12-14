@@ -22,9 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install rust toolchain (from rust-toolchain.toml)
-        run: rustup toolchain install
-
       # aes67-rs and its workspace dependencies; all other crates are `publish = false`
       - name: Publish to crates.io
         run: cargo publish --locked -p ptp-management -p aes67-rs
@@ -51,9 +48,6 @@ jobs:
 
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjack-jackd2-dev
-
-      - name: Install rust toolchain (from rust-toolchain.toml)
-        run: rustup toolchain install
 
       - name: Build
         run: cargo build --locked --release -p aes67-rs-jack-vsc

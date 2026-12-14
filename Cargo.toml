@@ -24,21 +24,15 @@ axum = { version = "0.8", features = ["http2", "ws", "macros"] }
 axum-server = "0.9"
 clap = { version = "4", features = ["derive", "env"] }
 clock-steering = "0.2"
-console-subscriber = "0.5"
 dashmap = "6"
 dirs = "7"
 dotenvy = "0.15"
 futures-lite = "2"
 hex = "0.4"
-jack = "0.13"
+jack = "0.14"
 lazy_static = "1"
 libc = "0.2"
 miette = "7"
-opentelemetry = "0.31"
-opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
-opentelemetry-resource-detectors = "0.10"
-opentelemetry-semantic-conventions = "0.31"
-opentelemetry_sdk = "0.31"
 pin-project-lite = "0.2"
 pnet = "0.35"
 rand = { version = "0.10", default-features = false }
@@ -65,7 +59,6 @@ tokio = "1"
 tokio-metrics = "0.5"
 tosub = "4"
 tracing = "0.1"
-tracing-opentelemetry = "0.32"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 worterbuch = { version = "1.7.0-rc.21", default-features = false, features = [
     "sqlite",

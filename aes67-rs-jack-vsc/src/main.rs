@@ -15,7 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-mod telemetry;
+mod logging;
 
 use aes67_rs::utils::prevent_deep_c_state;
 use aes67_rs_jack_vsc::io_handler::JackIoHandler;
@@ -30,13 +30,12 @@ use tracing::info;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> miette::Result<()> {
     dotenvy::dotenv().ok();
+    logging::init();
 
     let args = Args::get();
 
     let app_id = "aes67-jack-vsc".to_owned();
     let config = AppConfig::load(&args.config).await?;
-
-    telemetry::init(&app_id, config.telemetry.as_ref()).await?;
 
     info!("Starting {} …", app_id);
 
