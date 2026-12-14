@@ -132,6 +132,9 @@ impl Decision {
 
 /// Chooses the PHC to follow:
 ///
+/// - until a PHC has been followed, any usable one is selected, the primary one preferred: the clock is
+///   not on any PHC's timescale yet, so there is none to stay on (e.g. when starting with only the
+///   secondary network connected);
 /// - the selected PHC is kept as long as it is usable;
 /// - if it becomes unusable, the other one is selected, but only if both agreed the last time both were
 ///   usable. Two PHCs that don't agree run on different timescales (e.g. because the networks have
@@ -139,9 +142,11 @@ impl Decision {
 ///   make the media time jump. Without such a PHC, the clock keeps running on its last model;
 /// - the primary PHC is preferred: after a failover, it is selected again once it has been usable and
 ///   agreed with the secondary one for [`RETURN_HOLD_NS`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Selector {
     selected: Option<Leg>,
+    /// Whether a PHC has been followed yet, i.e. whether the clock is on a PHC's timescale.
+    followed: bool,
     /// Whether the PHCs agreed the last time both were usable.
     agreed: bool,
     /// Since when the primary PHC is usable and agrees with the secondary one, while the secondary one
@@ -149,17 +154,12 @@ pub(super) struct Selector {
     primary_back_since: Option<u64>,
 }
 
-impl Default for Selector {
-    fn default() -> Self {
-        Selector {
-            selected: Some(Leg::Primary),
-            agreed: false,
-            primary_back_since: None,
-        }
-    }
-}
-
 impl Selector {
+    /// Whether switching to the other PHC keeps the clock on its timescale, or there is none to keep.
+    fn may_switch(&self) -> bool {
+        self.agreed || !self.followed
+    }
+
     pub fn select(&mut self, now_raw_ns: u64, legs: Legs<LegView>) -> Decision {
         let usable = |leg| legs.get(leg).is_some_and(|it: &LegView| it.usable);
         let difference_ns = match &legs.secondary {
@@ -195,18 +195,19 @@ impl Selector {
                     Leg::Primary => Leg::Secondary,
                     Leg::Secondary => Leg::Primary,
                 };
-                (usable(other) && self.agreed).then_some(other)
+                (usable(other) && self.may_switch()).then_some(other)
             }
-            // running on the last model; any usable PHC is better, but the secondary one only if it is
-            // known to agree with the primary one
+            // running on the last model (or on none yet); any usable PHC is better, but the secondary
+            // one only if it is known to agree with the primary one
             None => {
                 if usable(Leg::Primary) {
                     Some(Leg::Primary)
                 } else {
-                    (usable(Leg::Secondary) && self.agreed).then_some(Leg::Secondary)
+                    (usable(Leg::Secondary) && self.may_switch()).then_some(Leg::Secondary)
                 }
             }
         };
+        self.followed |= selected.is_some();
         if selected != Some(Leg::Secondary) || !agrees_now {
             self.primary_back_since = None;
         }
@@ -336,8 +337,11 @@ mod test {
         let mut selector = Selector::default();
         let d = selector.select(0, both(view(0, true), view(50, true)));
         assert_eq!(d.selected, Some(Leg::Primary));
-        assert!(!d.changed);
+        // the first PHC the clock follows
+        assert!(d.changed);
         assert_eq!(d.agreement(), Some(true));
+        let d = selector.select(SEC / 20, both(view(0, true), view(50, true)));
+        assert!(!d.changed);
 
         // the primary link goes down
         let d = selector.select(SEC / 10, both(view(95_000_000, false), view(50, true)));
@@ -427,9 +431,33 @@ mod test {
         assert_eq!(d.selected, Some(Leg::Secondary));
 
         let mut selector = Selector::default();
-        selector.select(0, Legs::single(view(0, false)));
-        // never compared, so the secondary is not trusted
-        let d = selector.select(SEC, both(view(0, false), view(0, true)));
+        selector.select(0, Legs::single(view(0, true)));
+        selector.select(SEC, Legs::single(view(0, false)));
+        // never compared with the primary the clock followed, so the secondary is not trusted
+        let d = selector.select(2 * SEC, both(view(0, false), view(0, true)));
         assert_eq!(d.selected, None);
+    }
+
+    #[test]
+    fn secondary_is_followed_if_the_primary_was_never_usable() {
+        // e.g. started with only the secondary network connected
+        let mut selector = Selector::default();
+        let d = selector.select(0, both(view(5_000_000_000, false), view(0, false)));
+        assert_eq!(d.selected, None);
+        let d = selector.select(SEC, both(view(5_000_000_000, false), view(0, true)));
+        assert_eq!(d.selected, Some(Leg::Secondary));
+        assert!(d.changed);
+
+        // the primary network is connected; the PHCs disagree until ptp4l has synchronized the primary
+        let d = selector.select(2 * SEC, both(view(5_000_000_000, true), view(0, true)));
+        assert_eq!(d.selected, Some(Leg::Secondary));
+        // once they agree, the primary is preferred again after the hold time
+        selector.select(10 * SEC, both(view(20, true), view(0, true)));
+        let d = selector.select(16 * SEC, both(view(20, true), view(0, true)));
+        assert_eq!(d.selected, Some(Leg::Primary));
+
+        // from now on the secondary is only trusted while it agrees
+        let d = selector.select(17 * SEC, both(view(20, false), view(0, true)));
+        assert_eq!(d.selected, Some(Leg::Secondary));
     }
 }

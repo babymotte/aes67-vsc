@@ -311,11 +311,18 @@ impl SyncTask {
                     let jump = view.model.extrapolate(now_raw) as i64
                         - source.model.load().extrapolate(now_raw) as i64;
                     let leg = decision.selected.unwrap_or(Leg::Primary);
-                    let phc = source.phcs.get(leg).map(|it| it.path.as_str());
-                    warn!(
-                        "Media clock now follows the PHC {} of the {leg} network interface (time changed by {jump} ns).",
-                        phc.unwrap_or_default()
-                    );
+                    let phc = source
+                        .phcs
+                        .get(leg)
+                        .map(|it| it.path.as_str())
+                        .unwrap_or_default();
+                    if self.last_followed.is_some() {
+                        warn!(
+                            "Media clock now follows the PHC {phc} of the {leg} network interface (time changed by {jump} ns)."
+                        );
+                    } else {
+                        info!("Media clock follows the PHC {phc} of the {leg} network interface.");
+                    }
                     if let Some(from) = self.last_followed
                         && from != leg
                     {

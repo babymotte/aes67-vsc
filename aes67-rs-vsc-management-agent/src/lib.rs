@@ -53,7 +53,6 @@ use aes67_rs_discovery::{DiscoveryApi, start_discovery};
 use axum::routing::{get, post};
 use axum_server::Handle;
 use miette::{Context, IntoDiagnostic, Result};
-use pnet::datalink::NetworkInterface;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::{
@@ -1341,13 +1340,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         let iface_name = self.audio_nic_name(Leg::Primary).await?.ok_or_else(|| {
             ConfigError::NoSuchNIC("no multicast audio network interface configured".to_owned())
         })?;
-        let iface = find_nic_with_name(iface_name)?;
         let refclk = self.refclock().await?;
 
         let primary = SessionLeg {
             destination_ip: config.legs.primary.target.ip(),
             destination_port: config.legs.primary.target.port(),
-            origin_ip: self.local_ip(&iface).await?,
+            origin_ip: self.origin_ip(Leg::Primary, &iface_name)?,
             refclk: refclk.clone(),
         };
         let secondary = match &config.legs.secondary {
@@ -1358,11 +1356,10 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                             .to_owned(),
                     )
                 })?;
-                let iface = find_nic_with_name(iface_name)?;
                 Some(SessionLeg {
                     destination_ip: target.ip(),
                     destination_port: target.port(),
-                    origin_ip: self.local_ip(&iface).await?,
+                    origin_ip: self.origin_ip(Leg::Secondary, &iface_name)?,
                     refclk,
                 })
             }
@@ -1414,23 +1411,16 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             .filter(|it| !it.trim().is_empty()))
     }
 
-    async fn local_ip(&self, iface: &NetworkInterface) -> ManagementAgentResult<IpAddr> {
+    /// The address a sender's packets leave from on a leg: the interface's current IPv4 address, or,
+    /// while it has none (e.g. while its cable is unplugged), the last known one. Without either the
+    /// session cannot be described yet; it is announced once the interface has an address, see
+    /// [`Self::check_audio_addresses`].
+    fn origin_ip(&self, leg: Leg, nic: &str) -> ManagementAgentResult<IpAddr> {
         // TODO how does this work with unicast streams?
-
-        let ip = iface
-            .ips
-            .iter()
-            .find(|a| a.is_ipv4())
-            .or_else(|| iface.ips.first())
-            .map(|a| a.ip())
-            .ok_or_else(|| {
-                ConfigError::NoSuchNIC(format!(
-                    "could not find IP address for network interface '{}'",
-                    iface.name
-                ))
-            })?;
-
-        Ok(ip)
+        current_ipv4(nic)
+            .or_else(|| self.audio_addresses.as_ref()?.get(leg)?.address)
+            .map(IpAddr::V4)
+            .ok_or_else(|| ConfigError::NoIPAddressForNIC(nic.to_owned()).into())
     }
 
     async fn refclock(&self) -> ManagementAgentResult<RefClk> {

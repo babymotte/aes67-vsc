@@ -21,7 +21,6 @@ pub mod state_transformers;
 
 use crate::error::{DiscoveryError, DiscoveryResult};
 use aes67_rs::{
-    formats::SessionVersion,
     legs::{Leg, Legs},
     receiver::config::SessionInfo,
 };
@@ -29,13 +28,18 @@ use aes67_rs_sdp::SdpWrapper;
 use sap::SapLeg;
 use sdp::SessionDescription;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, hash::Hash, time::SystemTime};
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    time::{Duration, SystemTime},
+};
 use tokio::{
     select,
     sync::{mpsc, oneshot},
+    time::MissedTickBehavior,
 };
 use tosub::Subsystem;
-use tracing::info;
+use tracing::{info, warn};
 use worterbuch_client::{Worterbuch, topic};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,13 +164,24 @@ impl DiscoveryApi {
     }
 }
 
+/// How often SAP is tried again on an audio network interface it could not be started on, e.g. because
+/// the interface has no address while its cable is unplugged.
+const SAP_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
 struct ApiActor {
     subsys: Subsystem,
     api_rx: mpsc::Receiver<DiscoveryApiMessage>,
     app_id: String,
     wb: Worterbuch,
-    sap: Option<Legs<SapLeg>>,
-    pending_sessions: HashMap<SessionVersion, SessionInfo>,
+    /// The audio network interfaces SAP runs on, while it is started
+    nics: Option<Legs<String>>,
+    /// SAP on each leg, indexed by [`Leg::index`]; `None` until it could be started there
+    sap: [Option<SapLeg>; 2],
+    /// Why SAP could not be started on each leg, to report each reason once
+    sap_errors: [Option<String>; 2],
+    /// The sessions to announce, by session ID. Each is announced on the legs it has, as soon as SAP runs
+    /// there.
+    sessions: HashMap<u64, SessionInfo>,
 }
 
 pub fn start_discovery(subsys: &Subsystem, app_id: String, wb: Worterbuch) -> DiscoveryApi {
@@ -190,8 +205,10 @@ async fn discovery(
             api_rx,
             app_id,
             wb,
-            sap: None,
-            pending_sessions: HashMap::new(),
+            nics: None,
+            sap: [None, None],
+            sap_errors: [None, None],
+            sessions: HashMap::new(),
         }
         .run()
         .await
@@ -208,9 +225,12 @@ fn start_state_transformers(subsys: &Subsystem, app_idc: String, wbc: Worterbuch
 
 impl ApiActor {
     async fn run(mut self) -> DiscoveryResult<()> {
+        let mut retry = tokio::time::interval(SAP_RETRY_INTERVAL);
+        retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             select! {
                 Some(msg) = self.api_rx.recv() => self.process_message(msg).await?,
+                _ = retry.tick(), if self.sap_missing() => self.start_missing_sap().await,
                 _ = self.subsys.shutdown_requested() => break,
             }
         }
@@ -246,19 +266,26 @@ impl ApiActor {
         Ok(res)
     }
 
+    /// SAP on the legs it runs on.
+    fn running_sap(&self) -> impl Iterator<Item = (Leg, &SapLeg)> {
+        [Leg::Primary, Leg::Secondary]
+            .into_iter()
+            .filter_map(|leg| Some((leg, self.sap[leg.index()].as_ref()?)))
+    }
+
     async fn announce_session(&mut self, session_info: SessionInfo) -> Result<(), DiscoveryError> {
         info!(
             "Announcing session: {} with version {}",
             session_info.id.id, session_info.id.version
         );
 
-        if let Some(sap) = &self.sap {
-            announce(sap, &session_info).await?;
-        } else {
-            info!("SAP discovery not running, storing session for later announcement");
-            self.pending_sessions
-                .insert(session_info.id.id, session_info.clone());
+        let sd = SessionDescription::from(&session_info);
+        for (leg, sap) in self.running_sap() {
+            if session_info.legs.get(leg).is_some() {
+                sap.sap.announce_session(sd.clone()).await?;
+            }
         }
+        self.sessions.insert(session_info.id.id, session_info);
 
         Ok(())
     }
@@ -266,73 +293,84 @@ impl ApiActor {
     async fn revoke_session(&mut self, session_id: u64) -> Result<(), DiscoveryError> {
         info!("Revoking session {}", session_id);
 
-        if let Some(sap) = &self.sap {
-            for (_, sap) in sap.iter() {
-                sap.sap.delete_session(session_id).await?;
-            }
-        } else {
-            info!("SAP discovery not running, cannot revoke session");
-            self.pending_sessions.remove(&session_id);
+        self.sessions.remove(&session_id);
+        for (_, sap) in self.running_sap() {
+            sap.sap.delete_session(session_id).await?;
         }
 
         Ok(())
     }
 
+    /// Start SAP on the given interfaces. Where it cannot be started yet, e.g. because the interface has
+    /// no address while its cable is unplugged, it is tried again until it can.
     async fn start_sap_discovery(&mut self, nics: Legs<String>) -> Result<(), DiscoveryError> {
-        if self.sap.is_some() {
+        if self.nics.is_some() {
             return Err(DiscoveryError::SapAlreadyRunning);
         }
-
-        let primary = sap::start_discovery(
-            &self.subsys,
-            self.app_id.clone(),
-            self.wb.clone(),
-            Leg::Primary,
-            &nics.primary,
-        )
-        .await?;
-        let secondary = match &nics.secondary {
-            Some(nic) => Some(
-                sap::start_discovery(
-                    &self.subsys,
-                    self.app_id.clone(),
-                    self.wb.clone(),
-                    Leg::Secondary,
-                    nic,
-                )
-                .await?,
-            ),
-            None => None,
-        };
-        let sap = Legs { primary, secondary };
-
-        for (_, session_info) in self.pending_sessions.drain() {
-            announce(&sap, &session_info).await?;
-        }
-
-        self.sap = Some(sap);
-
+        self.nics = Some(nics);
+        self.start_missing_sap().await;
         Ok(())
+    }
+
+    /// Whether SAP is started, but not yet running on all its interfaces.
+    fn sap_missing(&self) -> bool {
+        self.nics
+            .as_ref()
+            .is_some_and(|nics| nics.iter().any(|(leg, _)| self.sap[leg.index()].is_none()))
+    }
+
+    async fn start_missing_sap(&mut self) {
+        let Some(nics) = self.nics.clone() else {
+            return;
+        };
+        for (leg, nic) in nics.iter() {
+            if self.sap[leg.index()].is_some() {
+                continue;
+            }
+            match sap::start_discovery(&self.subsys, self.app_id.clone(), self.wb.clone(), leg, nic)
+                .await
+            {
+                Ok(sap) => {
+                    self.sap_errors[leg.index()] = None;
+                    // sessions announced while SAP was not running here
+                    let sessions = self
+                        .sessions
+                        .values()
+                        .filter(|it| it.legs.get(leg).is_some());
+                    for session_info in sessions {
+                        let sd = SessionDescription::from(session_info);
+                        if let Err(e) = sap.sap.announce_session(sd).await {
+                            warn!(
+                                "Could not announce session {} on {leg} network interface {nic}: {e}",
+                                session_info.id.id
+                            );
+                        }
+                    }
+                    self.sap[leg.index()] = Some(sap);
+                }
+                Err(e) => {
+                    let reason = e.to_string();
+                    if self.sap_errors[leg.index()].as_ref() != Some(&reason) {
+                        warn!(
+                            "Could not start SAP on {leg} network interface {nic}, retrying: {reason}"
+                        );
+                        self.sap_errors[leg.index()] = Some(reason);
+                    }
+                }
+            }
+        }
     }
 
     async fn stop_sap_discovery(&mut self) {
-        let Some(sap) = self.sap.take() else {
+        if self.nics.take().is_none() {
             return;
-        };
+        }
         info!("Stopping SAP discovery …");
-        for (_, sap) in sap.iter() {
-            sap.stop().await;
+        for sap in &mut self.sap {
+            if let Some(sap) = sap.take() {
+                sap.stop().await;
+            }
         }
+        self.sap_errors = [None, None];
     }
-}
-
-/// Announce a session on the networks it has a leg on.
-async fn announce(sap: &Legs<SapLeg>, session_info: &SessionInfo) -> DiscoveryResult<()> {
-    let sd = SessionDescription::from(session_info);
-    for (leg, sap) in sap.iter() {
-        if session_info.legs.get(leg).is_some() {
-            sap.sap.announce_session(sd.clone()).await?;
-        }
-    }
-    Ok(())
 }

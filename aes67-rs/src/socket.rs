@@ -22,7 +22,8 @@ use crate::{
 use miette::{IntoDiagnostic, Result};
 use pnet::datalink::NetworkInterface;
 use socket2::{
-    Domain, InterfaceIndexOrAddress, Protocol as SockProto, SockAddr, Socket, TcpKeepalive, Type,
+    Domain, InterfaceIndexOrAddress, Protocol as SockProto, SockAddr, SockRef, Socket,
+    TcpKeepalive, Type,
 };
 use std::{
     io,
@@ -196,6 +197,31 @@ pub(crate) fn wait_readable<const N: usize>(
     Ok(fds.map(|fd| fd.revents & (libc::POLLIN | libc::POLLERR) != 0))
 }
 
+/// Leave the multicast group a receive socket has joined on an interface, and join it again. Joining
+/// makes the kernel report the membership right away. Switches with IGMP/MLD snooping only forward a
+/// group to ports a membership was reported on, and a report sent while the interface had no link (or no
+/// address) is lost; without a new one the switch only learns about the membership when its querier
+/// asks next, which can take minutes.
+pub(crate) fn rejoin_multicast(
+    socket: &UdpSocket,
+    group: IpAddr,
+    iface_index: u32,
+) -> io::Result<()> {
+    let socket = SockRef::from(socket);
+    match group {
+        IpAddr::V4(group) => {
+            let iface = InterfaceIndexOrAddress::Index(iface_index);
+            // fails if the membership was lost, e.g. with the interface; joining restores it
+            socket.leave_multicast_v4_n(&group, &iface).ok();
+            socket.join_multicast_v4_n(&group, &iface)
+        }
+        IpAddr::V6(group) => {
+            socket.leave_multicast_v6(&group, iface_index).ok();
+            socket.join_multicast_v6(&group, iface_index)
+        }
+    }
+}
+
 #[instrument]
 pub fn create_ipv4_rx_socket(
     ip_addr: Ipv4Addr,
@@ -267,6 +293,37 @@ pub fn create_ipv6_rx_socket(
 mod test {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn multicast_group_is_received_after_rejoining() {
+        let lo = pnet::datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let group = Ipv4Addr::new(239, 69, 251, 17);
+        let rx: UdpSocket = create_ipv4_rx_socket(group, lo.clone(), 0)
+            .expect("rx socket")
+            .into();
+        rx.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        let port = rx.local_addr().expect("bound").port();
+
+        rejoin_multicast(&rx, IpAddr::V4(group), lo.index).expect("rejoined");
+        // also when the membership was lost
+        SockRef::from(&rx)
+            .leave_multicast_v4_n(&group, &InterfaceIndexOrAddress::Index(lo.index))
+            .expect("left");
+        rejoin_multicast(&rx, IpAddr::V4(group), lo.index).expect("joined again");
+
+        let tx = create_tx_socket(SocketAddr::new(IpAddr::V4(group), port), lo).expect("tx");
+        SockRef::from(&tx)
+            .set_multicast_loop_v4(true)
+            .expect("loop");
+        tx.send_to(b"rtp", (group, port)).expect("sent");
+        let mut buf = [0; 16];
+        let (len, _) = rx.recv_from(&mut buf).expect("received after rejoining");
+        assert_eq!(&buf[..len], b"rtp");
+    }
 
     /// A connected, non-blocking socket pair whose sending end is full.
     fn full_socket_pair() -> (

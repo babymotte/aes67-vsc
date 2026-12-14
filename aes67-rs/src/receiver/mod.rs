@@ -27,12 +27,13 @@ use crate::{
     error::{ConfigError, ReceiverInternalResult},
     legs::{Leg, Legs},
     monitoring::{Monitoring, ReceiverState, RxStats},
+    nic::link_up,
     receiver::{
         api::{ReceiverApi, ReceiverApiMessage},
         config::{ReceiverConfig, ReceiverLeg},
     },
     seq_window::{Reception, SeqWindow, packet_index},
-    socket::{create_rx_socket, wait_readable},
+    socket::{create_rx_socket, rejoin_multicast, wait_readable},
     time::{Clock, MediaClock},
     utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority},
 };
@@ -145,6 +146,9 @@ const SOCKET_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 const RECEIVE_TIMEOUT: Duration = Duration::from_millis(100);
 /// A leg that has not delivered a valid packet for this long is reported as down.
 const LEG_TIMEOUT: Duration = Duration::from_millis(100);
+/// How often a leg that receives nothing re-joins its multicast group while its interface has a link,
+/// see [`rejoin_multicast`].
+const REJOIN_INTERVAL: Duration = Duration::from_secs(2);
 /// The sequence tracking of a leg that has not delivered valid data for this long is reset, so that a
 /// restarted stream is picked up again.
 const RESET_TIMEOUT: Duration = Duration::from_secs(1);
@@ -158,6 +162,12 @@ const WRITTEN_WINDOW: usize = 1024;
 struct ReceiverLegState {
     leg: Leg,
     socket: UdpSocket,
+    /// The multicast group the socket has joined, `None` for unicast streams.
+    group: Option<IpAddr>,
+    interface: String,
+    interface_index: u32,
+    /// When the multicast group is joined again at the earliest, while nothing is received.
+    next_rejoin: Instant,
     origin_ip: IpAddr,
     last_timestamp: Option<u32>,
     last_sequence_number: Option<Seq>,
@@ -173,15 +183,22 @@ impl ReceiverLegState {
         nic: NetworkInterface,
         redundant: bool,
     ) -> ReceiverInternalResult<Self> {
+        let interface = nic.name.clone();
+        let interface_index = nic.index;
         let socket = create_rx_socket(config.source, nic)?;
         if redundant {
             // readiness of the sockets of a redundant receiver is checked with poll, receiving must
             // then never block
             socket.set_nonblocking(true)?;
         }
+        let group = Some(config.source.ip()).filter(IpAddr::is_multicast);
         Ok(ReceiverLegState {
             leg,
             socket,
+            group,
+            interface,
+            interface_index,
+            next_rejoin: Instant::now() + REJOIN_INTERVAL,
             origin_ip: config.origin_ip,
             last_timestamp: None,
             last_sequence_number: None,
@@ -194,6 +211,32 @@ impl ReceiverLegState {
     fn reset_sequence_tracking(&mut self) {
         self.last_sequence_number = None;
         self.last_timestamp = None;
+    }
+
+    /// While the leg receives nothing, join its multicast group again from time to time, in case the
+    /// switch does not know about the membership, e.g. because the cable was plugged in after joining.
+    fn rejoin_if_due(&mut self) {
+        let Some(group) = self.group else {
+            return;
+        };
+        let now = Instant::now();
+        if now < self.next_rejoin {
+            return;
+        }
+        self.next_rejoin = now + REJOIN_INTERVAL;
+        // without a link the report would be lost again
+        if link_up(&self.interface) == Some(false) {
+            return;
+        }
+        match rejoin_multicast(&self.socket, group, self.interface_index) {
+            Ok(()) => debug!(
+                "Re-joined multicast group {group} on {} leg ({}).",
+                self.leg, self.interface
+            ),
+            Err(e) => self
+                .socket_errors
+                .error("Could not re-join multicast group", &e),
+        }
     }
 
     /// Whether the leg has not delivered valid data for at least `timeout`.
@@ -352,6 +395,9 @@ impl Receiver {
             if leg.up && leg.idle_for(LEG_TIMEOUT) {
                 leg.up = false;
                 self.report_leg_status(leg.leg, false);
+            }
+            if !leg.up {
+                leg.rejoin_if_due();
             }
             if leg.last_sequence_number.is_some() && leg.idle_for(RESET_TIMEOUT) {
                 debug!(
