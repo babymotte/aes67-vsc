@@ -46,7 +46,7 @@ regex = "1"
 reqwest = "0.13"
 rtp-rs = "0.6"
 safer-ffi = "0.1"
-sap-rs = "1.0.1"
+sap-rs = "1"
 scopeguard = "1"
 sdp = "0.17"
 serde = { version = "1", features = ["derive"] }
