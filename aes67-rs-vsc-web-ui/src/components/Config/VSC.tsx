@@ -274,6 +274,10 @@ export default function VSC() {
         Secondary Multicast Interface (ST 2022-7):
       </label>
       <select
+        classList={{
+          invalid:
+            secondaryAudioNic() !== "" && secondaryAudioNic() === audioNic(),
+        }}
         disabled={running()}
         id="secondary-audio-nic"
         on:change={updateSecondaryAudioNic}
@@ -318,6 +322,11 @@ export default function VSC() {
         Secondary Network Interface (ST 2022-7):
       </label>
       <select
+        classList={{
+          invalid:
+            secondaryNicForPtpMode(ptpMode()) !== "" &&
+            secondaryNicForPtpMode(ptpMode()) === ptpNic(),
+        }}
         disabled={running() || valueForPtptMode(ptpMode()) !== "phc"}
         id="ptp-secondary-nic"
         on:change={updatePtpSecondaryNic}

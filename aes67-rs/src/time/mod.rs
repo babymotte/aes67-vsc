@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io,
     ops::Sub,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
@@ -237,6 +237,15 @@ pub enum Clock {
 }
 
 impl Clock {
+    pub fn sample_rate(&self) -> FramesPerSecond {
+        match self {
+            Clock::System(clock) => clock.sample_rate,
+            Clock::Phc(clock) => clock.sample_rate(),
+            #[cfg(feature = "statime")]
+            Clock::Statime(clock) => clock.sample_rate(),
+        }
+    }
+
     /// Whether the clock still follows its time source. A clock that stopped doing so (e.g. because the
     /// task tracking it was shut down) is replaced the next time a clock is requested.
     fn is_tracking(&self) -> bool {
@@ -471,7 +480,24 @@ fn create_phc_clock(
             ptp4l_socket: nic.ptp4l_socket,
         })
     })?;
+    if let Some(secondary) = &devices.secondary
+        && same_phc(&devices.primary.path, &secondary.path)
+    {
+        return Err(ClockCreationError::SamePhcForBothLegs(
+            devices.primary.interface.name.clone(),
+            secondary.interface.name.clone(),
+            devices.primary.path.display().to_string(),
+        ));
+    }
     PhcClock::open(subsys, devices, sample_rate)
+}
+
+/// Whether two PHC device paths refer to the same clock (two ports of a NIC may share one).
+fn same_phc(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 #[cfg(feature = "statime")]
@@ -495,6 +521,25 @@ pub fn to_nanos(tp: timespec) -> i128 {
 mod test {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_phc_reached_through_a_link_is_the_same_phc() {
+        let dir = std::env::temp_dir().join(format!("aes67-same-phc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ptp0 = dir.join("ptp0");
+        let ptp1 = dir.join("ptp1");
+        let link = dir.join("link");
+        std::fs::write(&ptp0, "").expect("ptp0");
+        std::fs::write(&ptp1, "").expect("ptp1");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&ptp0, &link).expect("link");
+
+        assert!(same_phc(&ptp0, &ptp0));
+        assert!(same_phc(&ptp0, &link));
+        assert!(!same_phc(&ptp0, &ptp1));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// The clock cache is global, tests using it must not run concurrently.
     static CACHE_LOCK: Mutex<()> = Mutex::new(());

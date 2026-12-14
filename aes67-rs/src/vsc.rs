@@ -16,7 +16,7 @@
  */
 
 use crate::error::{SenderInternalError, SenderInternalResult};
-use crate::formats::SessionId;
+use crate::formats::{FramesPerSecond, SessionId};
 use crate::legs::Legs;
 use crate::monitoring::{Monitoring, MonitoringBackend, VscState, start_monitoring_service};
 use crate::sender::config::SenderConfig;
@@ -24,8 +24,8 @@ use crate::sender::start_sender;
 use crate::time::Clock;
 use crate::{
     error::{
-        ReceiverInternalError, ReceiverInternalResult, ToBoxedResult, VscApiError, VscApiResult,
-        VscInternalError, VscInternalResult,
+        ConfigError, ReceiverInternalError, ReceiverInternalResult, ToBoxedResult, VscApiError,
+        VscApiResult, VscInternalError, VscInternalResult,
     },
     receiver::{api::ReceiverApi, config::ReceiverConfig, start_receiver},
     sender::api::SenderApi,
@@ -93,6 +93,12 @@ impl VirtualSoundCardApi {
         clock: Clock,
         audio_nics: Legs<NetworkInterface>,
     ) -> VscInternalResult<ApiMessageSender> {
+        if let Some(secondary) = &audio_nics.secondary
+            && secondary.name == audio_nics.primary.name
+        {
+            return Err(ConfigError::SameNicForBothLegs(secondary.name.clone()).into());
+        }
+
         let subsystem_name = name.clone();
         let (api_tx, api_rx) = mpsc::channel(1024);
 
@@ -244,6 +250,11 @@ impl VirtualSoundCard {
         info!("Virtual sound card '{vsc_id}' stopped.");
     }
 
+    /// All streams of a VSC run at the sample rate of its clock.
+    fn check_sample_rate(&self, stream: FramesPerSecond) -> Result<(), ConfigError> {
+        check_sample_rate(stream, self.clock.sample_rate())
+    }
+
     async fn create_sender(
         &mut self,
         config: SenderConfig,
@@ -252,6 +263,7 @@ impl VirtualSoundCard {
         let label = config.label.clone();
         let qualified_id = format!("{}/tx/{}", self.name, id);
         info!("Creating sender '{label}' ({qualified_id}) …");
+        self.check_sample_rate(config.audio_format.sample_rate)?;
 
         let monitoring = self.monitoring.child(qualified_id.clone());
         let sender_api = start_sender(
@@ -295,6 +307,7 @@ impl VirtualSoundCard {
         let label = config.label.clone();
         let qualified_id = format!("{}/rx/{}", self.name, id);
         info!("Creating receiver '{label}' ({qualified_id}) …");
+        self.check_sample_rate(config.audio_format.sample_rate)?;
 
         let clock = self.clock.clone();
         let monitoring = self.monitoring.child(qualified_id.clone());
@@ -329,5 +342,30 @@ impl VirtualSoundCard {
         info!("Receiver '{id}' successfully destroyed.");
 
         Ok(())
+    }
+}
+
+fn check_sample_rate(stream: FramesPerSecond, vsc: FramesPerSecond) -> Result<(), ConfigError> {
+    if stream == vsc {
+        Ok(())
+    } else {
+        Err(ConfigError::SampleRateMismatch { stream, vsc })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn streams_must_match_the_vsc_sample_rate() {
+        assert!(check_sample_rate(48_000, 48_000).is_ok());
+        assert!(matches!(
+            check_sample_rate(96_000, 48_000),
+            Err(ConfigError::SampleRateMismatch {
+                stream: 96_000,
+                vsc: 48_000
+            })
+        ));
     }
 }

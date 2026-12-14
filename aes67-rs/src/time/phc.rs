@@ -91,6 +91,10 @@ pub(crate) struct PhcDevice {
 }
 
 impl PhcClock {
+    pub fn sample_rate(&self) -> FramesPerSecond {
+        self.sample_rate
+    }
+
     /// Open the PHCs and start tracking them. The status of the ptp4l instances synchronizing them is
     /// monitored through their management sockets.
     pub(crate) fn open(

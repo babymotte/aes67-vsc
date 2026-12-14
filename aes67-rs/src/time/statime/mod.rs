@@ -33,6 +33,10 @@ pub struct StatimePtpMediaClock {
 }
 
 impl StatimePtpMediaClock {
+    pub fn sample_rate(&self) -> FramesPerSecond {
+        self.sample_rate
+    }
+
     pub fn new(
         root_key: String,
         iface: NetworkInterface,

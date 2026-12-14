@@ -15,7 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use crate::formats::{MilliSeconds, SessionId};
+use crate::formats::{FramesPerSecond, MilliSeconds, SessionId};
 use axum::{http::StatusCode, response::IntoResponse};
 use miette::Diagnostic;
 use rtp_rs::{RtpPacketBuildError, RtpReaderError};
@@ -209,6 +209,17 @@ pub enum ConfigError {
     InvalidPacketTimeFormat(String),
     #[error("Redundant (SMPTE ST 2022-7) streams need a secondary network interface")]
     NoSecondaryNic,
+    #[error(
+        "Primary and secondary network interface are both '{0}'; redundant (SMPTE ST 2022-7) operation needs two separate networks"
+    )]
+    SameNicForBothLegs(String),
+    #[error(
+        "Stream sample rate {stream} Hz does not match the virtual sound card's sample rate {vsc} Hz"
+    )]
+    SampleRateMismatch {
+        stream: FramesPerSecond,
+        vsc: FramesPerSecond,
+    },
 }
 
 #[derive(Error, Debug, Diagnostic, Clone)]
@@ -229,6 +240,10 @@ pub enum ClockCreationError {
         "The internal PTP clock is already running with a different configuration; it cannot be replaced without restarting the application."
     )]
     InternalClockInUse,
+    #[error(
+        "Primary and secondary PTP network interface ('{0}' and '{1}') share the same PHC {2}; clock failover needs two separate clocks"
+    )]
+    SamePhcForBothLegs(String, String, String),
 }
 pub type ClockCreationResult<T> = Result<T, ClockCreationError>;
 

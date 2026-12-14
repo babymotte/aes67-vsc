@@ -16,7 +16,6 @@ Backlog:
     expose enough or are raw libspa bindings required
   - alternative if JACK2 support is needed: adaptive resampling in jack-vsc (CPU cost with many
     channels, a few samples of added latency)
-- check if configured receiver sample rates are consistent with VSC sample rate before starting receiver
 - detect and dynamically react to ptime changes in receivers
 - allow dynamic link offset changes in receivers
 - make sure senders cannot be created in a way that allows MTU to be exceeded

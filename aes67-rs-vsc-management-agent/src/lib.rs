@@ -1026,6 +1026,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         if let Some(audio_format) = &config.audio_format {
             self.wb
                 .set_async(
+                    topic!(self.app_id, "config", "rx", id, "sampleRate"),
+                    audio_format.sample_rate,
+                )
+                .await?;
+            self.wb
+                .set_async(
                     topic!(self.app_id, "config", "rx", id, "channels"),
                     audio_format.frame_format.channels,
                 )
@@ -1099,12 +1105,21 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 "receiver channels not configured",
             )
             .await?;
-        let sample_rate = self
-            .config_param(
-                topic!(self.app_id, "config", "audio", "sampleRate"),
-                "audio sample rate not configured",
-            )
-            .await?;
+        // receivers configured by hand have no sample rate of their own and run at the VSC's
+        let sample_rate = match self
+            .wb
+            .get(topic!(self.app_id, "config", "rx", id, "sampleRate"))
+            .await?
+        {
+            Some(sample_rate) => sample_rate,
+            None => {
+                self.config_param(
+                    topic!(self.app_id, "config", "audio", "sampleRate"),
+                    "audio sample rate not configured",
+                )
+                .await?
+            }
+        };
         let sample_format = self
             .config_param(
                 topic!(self.app_id, "config", "rx", id, "sampleFormat"),
