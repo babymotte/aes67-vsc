@@ -21,8 +21,8 @@ use crate::{
     legs::{Leg, Legs},
     monitoring::{
         Delay, HealthReport, ReceiverHealthReport, ReceiverState, ReceiverStatsReport, Report,
-        SenderCounter, SenderHealthReport, SenderState, SenderStatsReport, Skew, StateEvent,
-        StatsReport, TransmitDelay, VscHealthReport, VscState, VscStatsReport,
+        RtcpSender, SenderCounter, SenderHealthReport, SenderState, SenderStatsReport, Skew,
+        StateEvent, StatsReport, TransmitDelay, VscHealthReport, VscState, VscStatsReport,
     },
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
@@ -99,6 +99,9 @@ struct LegStats {
     up: bool,
     lost_packets: EventCount,
     late_packets: EventCount,
+    /// What the sender's RTCP packets tell about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender: Option<RtcpSender>,
 }
 
 /// How the status of PHCs is published, see `docs/design/monitoring.md`.
@@ -522,6 +525,22 @@ impl ObservabilityActor {
                 })
                 .await;
             }
+            SenderStatsReport::RtcpReceiver {
+                sender,
+                leg,
+                receiver,
+            } => {
+                if self.senders.contains_key(&sender) {
+                    let key = rtcp_receiver_key(&sender, leg, receiver.ssrc);
+                    self.publish_changed(key, receiver).await;
+                }
+            }
+            SenderStatsReport::RtcpReceiverGone { sender, leg, ssrc } => {
+                let key = rtcp_receiver_key(&sender, leg, ssrc);
+                self.wb.pdelete_async(topic!(key, "#"), true).await.ok();
+                let prefix = topic!(key, "");
+                self.published.retain(|key, _| !key.starts_with(&prefix));
+            }
         }
     }
 
@@ -613,6 +632,18 @@ impl ObservabilityActor {
             }
             ReceiverStatsReport::Muted { receiver, muted } => {
                 self.receiver_muted_changed(receiver, muted).await
+            }
+            ReceiverStatsReport::RtcpSender {
+                receiver,
+                leg,
+                sender,
+            } => {
+                self.update_receiver_stats(receiver, |stats| {
+                    if let Some(leg) = leg_stats(stats, leg) {
+                        leg.sender = Some(sender);
+                    }
+                })
+                .await;
             }
         }
     }
@@ -845,6 +876,11 @@ fn individual_values(key: String, object: Value, values: &mut Vec<(String, Value
     } else {
         values.push((key, object));
     }
+}
+
+/// Where a receiver that sends RTCP reports about a leg of a sender is published.
+fn rtcp_receiver_key(sender: &str, leg: Leg, ssrc: u32) -> String {
+    topic!(sender, "rtcp", leg, format!("{ssrc:08x}"))
 }
 
 fn sender_leg_stats(stats: &mut SenderStats, leg: Leg) -> Option<&mut SenderLegStats> {

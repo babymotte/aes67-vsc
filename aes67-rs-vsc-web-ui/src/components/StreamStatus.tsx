@@ -1,12 +1,16 @@
 /*
  * The status panels above the sender and receiver editors, see docs/design/web-ui.md.
  */
-import { Show, type JSX } from "solid-js";
+import { For, Show, type JSX } from "solid-js";
 import {
+  LEGS,
   monitoring,
   now,
   type Duration,
+  type Leg,
   type ReceiverStats,
+  type RtcpReceiver,
+  type RtcpSender,
   type SenderStats,
   type Stream,
 } from "../monitoring";
@@ -50,11 +54,12 @@ function PacketTimeRow(props: {
   );
 }
 
-/** The stream as a whole on the left, its legs on the right. */
+/** The stream as a whole on the left, its legs on the right, anything else below. */
 function Panel(props: {
   running: boolean | undefined;
   stream: JSX.Element;
   legs: JSX.Element;
+  extra?: JSX.Element;
 }) {
   return (
     <div class="card stream-status">
@@ -63,9 +68,79 @@ function Panel(props: {
           <tbody>{props.stream}</tbody>
         </table>
         {props.legs}
+        {props.extra}
       </Show>
     </div>
   );
+}
+
+/** The receivers that report on a sender's stream via RTCP, on all legs. */
+function RtcpReceivers(props: { sender: Stream<SenderStats> | undefined }) {
+  const receivers = () =>
+    LEGS.flatMap((leg) =>
+      Object.values(props.sender?.rtcp?.[leg] ?? {}).map(
+        (receiver): [Leg, RtcpReceiver] => [leg, receiver],
+      ),
+    );
+  const redundant = () => props.sender?.stats?.legs?.secondary != null;
+  return (
+    <table class="details-table">
+      <thead>
+        <tr>
+          <th>RTCP receivers</th>
+          <Show when={redundant()}>
+            <th>Leg</th>
+          </Show>
+          <th>Loss</th>
+          <th>Jitter</th>
+          <th>Round trip</th>
+        </tr>
+      </thead>
+      <tbody>
+        <For
+          each={receivers()}
+          fallback={
+            <tr>
+              <td class="empty">none</td>
+            </tr>
+          }
+        >
+          {([leg, receiver]) => (
+            <tr>
+              <td title={receiver.address}>
+                {receiver.cname ?? receiver.address ?? "–"}
+              </td>
+              <Show when={redundant()}>
+                <td>{leg}</td>
+              </Show>
+              <td
+                title={`${formatCount(receiver.cumulativeLost)} packets lost in total`}
+              >
+                {fixed(
+                  receiver.fractionLost == null
+                    ? null
+                    : receiver.fractionLost * 100,
+                  1,
+                  "%",
+                )}
+              </td>
+              <td>{fixed(receiver.jitterMs, 2, "ms")}</td>
+              <td>{fixed(receiver.roundTripMs, 2, "ms")}</td>
+            </tr>
+          )}
+        </For>
+      </tbody>
+    </table>
+  );
+}
+
+/** A stream's sender as its RTCP packets describe it. */
+function rtcpSender(sender: RtcpSender | undefined): string {
+  if (sender == null) {
+    return "–";
+  }
+  const name = sender.cname ?? "unknown";
+  return sender.ended ? `${name} (ended the stream)` : name;
 }
 
 export function SenderStatus(props: { id: string }) {
@@ -105,6 +180,11 @@ export function SenderStatus(props: { id: string }) {
             </td>
           </Row>
         </>
+      }
+      extra={
+        <Show when={sender()?.config?.rtcp}>
+          <RtcpReceivers sender={sender()} />
+        </Show>
       }
       legs={
         <table class="details-table">
@@ -168,6 +248,11 @@ export function ReceiverStatus(props: { id: string }) {
                 <LegUp up={leg(legs()[0])?.up} />
               </td>
             </Row>
+            <Show when={receiver()?.config?.rtcp}>
+              <Row label="Sender">
+                <td>{rtcpSender(leg(legs()[0])?.sender)}</td>
+              </Row>
+            </Show>
           </Show>
           <Row label="Playout">
             <td>{stats()?.muted ? "muted" : "playing"}</td>
@@ -212,6 +297,13 @@ export function ReceiverStatus(props: { id: string }) {
                 legs={legs()}
                 cell={(l) => <LegUp up={leg(l)?.up} />}
               />
+              <Show when={receiver()?.config?.rtcp}>
+                <LegRow
+                  label="Sender"
+                  legs={legs()}
+                  cell={(l) => rtcpSender(leg(l)?.sender)}
+                />
+              </Show>
               <LegRow
                 label="Lost packets"
                 legs={legs()}

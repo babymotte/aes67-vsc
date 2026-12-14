@@ -132,6 +132,37 @@ impl Delay {
 /// if the secondary leg's copy arrives later than the primary one.
 pub type Skew = Delay;
 
+/// A receiver of a sender's stream, as its RTCP receiver reports describe it.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RtcpReceiver {
+    pub ssrc: u32,
+    /// The receiver's canonical name (RTCP SDES CNAME), once it has sent one.
+    pub cname: Option<String>,
+    /// Where the receiver's reports come from.
+    pub address: IpAddr,
+    /// The fraction of packets lost between the receiver's last two reports, from 0 to 1.
+    pub fraction_lost: f32,
+    /// The packets lost since the receiver started receiving; negative if it received duplicates.
+    pub cumulative_lost: i32,
+    /// Interarrival jitter.
+    pub jitter_ms: f32,
+    /// The round trip time between the sender and the receiver, once the receiver has received a
+    /// sender report.
+    pub round_trip_ms: Option<f32>,
+}
+
+/// The sender of a receiver's stream, as its RTCP packets describe it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RtcpSender {
+    pub ssrc: u32,
+    /// The sender's canonical name (RTCP SDES CNAME), once it has sent one.
+    pub cname: Option<String>,
+    /// Whether the sender has ended the stream (RTCP BYE) and not sent a report since.
+    pub ended: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum VscStatsReport {
     /// What the media clock follows; reported once when the virtual sound card starts.
@@ -162,6 +193,14 @@ pub enum SenderStatsReport {
         transmit_delay: TransmitDelay,
         max_send_duration_us: u64,
     },
+    /// A receiver sent an RTCP receiver report about one leg of the stream.
+    RtcpReceiver {
+        sender: String,
+        leg: Leg,
+        receiver: RtcpReceiver,
+    },
+    /// A receiver left (RTCP BYE) or has not sent RTCP for a while.
+    RtcpReceiverGone { sender: String, leg: Leg, ssrc: u32 },
 }
 
 /// What a sender counts.
@@ -251,6 +290,12 @@ pub enum ReceiverStatsReport {
         receiver: String,
         skew: Skew,
     },
+    /// What the sender's RTCP packets on one leg tell about it changed.
+    RtcpSender {
+        receiver: String,
+        leg: Leg,
+        sender: RtcpSender,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +343,10 @@ pub enum TxStats {
     PeriodsRejected(usize),
     /// Packets could not be sent on a leg (`up == false`), or can be sent again.
     LegStatus { leg: Leg, up: bool },
+    /// A receiver sent an RTCP receiver report about one leg of the stream.
+    RtcpReceiver { leg: Leg, receiver: RtcpReceiver },
+    /// A receiver left (RTCP BYE) or has not sent RTCP for a while.
+    RtcpReceiverGone { leg: Leg, ssrc: u32 },
 }
 
 /// What happened to a packet on one leg of a sender.
@@ -347,6 +396,11 @@ pub enum RxStats {
         leg: Leg,
         up: bool,
     },
+    /// What the sender's RTCP packets on one leg tell about it changed.
+    RtcpSender {
+        leg: Leg,
+        sender: RtcpSender,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +449,18 @@ impl Monitoring {
             parent: MonitoringParent(parent_tx),
             tx,
         }
+    }
+
+    /// A monitoring handle whose events can be read from the returned receiver, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn channel() -> (Self, mpsc::Receiver<MonitoringEvent>) {
+        let (parent_tx, _) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1024);
+        let monitoring = Monitoring {
+            parent: MonitoringParent(parent_tx),
+            tx,
+        };
+        (monitoring, rx)
     }
 
     pub fn child(&self, id: String) -> Monitoring {

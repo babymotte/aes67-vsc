@@ -30,7 +30,7 @@ use regex::Regex;
 use sdp::{
     MediaDescription, SessionDescription,
     description::{
-        common::{Address, Attribute, ConnectionInformation},
+        common::{Address, Attribute, Bandwidth, ConnectionInformation},
         media::{MediaName, RangedPort},
         session::{TimeDescription, Timing},
     },
@@ -152,6 +152,7 @@ pub struct PartialReceiverConfig {
     pub link_offset: Option<MilliSeconds>,
     pub rtp_offset: Option<u32>,
     pub channel_labels: Vec<String>,
+    pub rtcp: Option<bool>,
 }
 
 impl PartialReceiverConfig {
@@ -212,6 +213,7 @@ impl PartialReceiverConfig {
             link_offset,
             rtp_offset,
             channel_labels,
+            rtcp: session_info.rtcp,
         }
     }
 }
@@ -231,6 +233,7 @@ impl Default for PartialReceiverConfig {
             link_offset: Some(4.0),
             rtp_offset: Some(0),
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
+            rtcp: Some(false),
         }
     }
 }
@@ -247,6 +250,9 @@ pub struct ReceiverConfig {
     pub link_offset: MutableDuration,
     #[serde(default)]
     pub delay_calculation_interval: Option<Seconds>,
+    /// Whether to take part in RTCP: report reception to the sender and follow its reports.
+    #[serde(default)]
+    pub rtcp: bool,
 }
 
 /// Where one leg of a stream is received from.
@@ -258,6 +264,9 @@ pub struct ReceiverLeg {
     pub source: SocketAddr,
     /// The IP address of the sender. Packets from other senders are ignored.
     pub origin_ip: IpAddr,
+    /// The RTCP port, if it is not the RTP port + 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtcp_port: Option<u16>,
 }
 
 impl From<&SessionLeg> for ReceiverLeg {
@@ -265,6 +274,7 @@ impl From<&SessionLeg> for ReceiverLeg {
         ReceiverLeg {
             source: SocketAddr::new(leg.destination_ip, leg.destination_port),
             origin_ip: leg.origin_ip,
+            rtcp_port: leg.rtcp_port,
         }
     }
 }
@@ -341,6 +351,10 @@ pub struct SessionInfo {
     pub channel_labels: Vec<String>,
     pub rtp_offset: u32,
     pub payload_type: u8,
+    /// Whether the sender takes part in RTCP: announced with `a=rtcp` (RFC 3605), ruled out with
+    /// `b=RS:0` and `b=RR:0` (RFC 3556). `None` if the session description says neither.
+    #[serde(default)]
+    pub rtcp: Option<bool>,
 }
 
 /// The parts of a session description that differ between the legs of a redundant stream.
@@ -352,6 +366,9 @@ pub struct SessionLeg {
     /// The IP address of the sender on this leg's network.
     pub origin_ip: IpAddr,
     pub refclk: RefClk,
+    /// The RTCP port, if it is not the RTP port + 1 or is given explicitly (`a=rtcp`, RFC 3605).
+    #[serde(default)]
+    pub rtcp_port: Option<u16>,
 }
 
 impl From<&SessionInfo> for SessionDescription {
@@ -484,12 +501,61 @@ fn media_description(info: &SessionInfo, leg: &SessionLeg, mid: Option<&str>) ->
         "mediaclk".to_owned(),
         Some(format!("direct={}", info.rtp_offset)),
     ));
+    match info.rtcp {
+        Some(true) => {
+            let port = leg
+                .rtcp_port
+                .unwrap_or(crate::rtcp::rtcp_port(leg.destination_port));
+            media
+                .attributes
+                .push(Attribute::new("rtcp".to_owned(), Some(port.to_string())));
+        }
+        Some(false) => {
+            // no bandwidth for RTCP senders and receivers means no RTCP (RFC 3556)
+            for bandwidth_type in ["RS", "RR"] {
+                media.bandwidth.push(Bandwidth {
+                    experimental: false,
+                    bandwidth_type: bandwidth_type.to_owned(),
+                    bandwidth: 0,
+                });
+            }
+        }
+        None => {}
+    }
     if let Some(mid) = mid {
         media
             .attributes
             .push(Attribute::new("mid".to_owned(), Some(mid.to_owned())));
     }
     media
+}
+
+/// The RTCP port of a media description's `a=rtcp:<port> [<address>]` attribute (RFC 3605).
+fn rtcp_port_attribute(media: &MediaDescription) -> Option<u16> {
+    media
+        .attribute("rtcp")
+        .flatten()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Whether a session takes part in RTCP, as far as its description tells: `a=rtcp` announces it, zero
+/// bandwidth for RTCP senders and receivers (`b=RS:0`, `b=RR:0`, RFC 3556) rules it out.
+fn rtcp_signalled(sd: &SessionDescription, media: &MediaDescription) -> Option<bool> {
+    if media.attribute("rtcp").is_some() {
+        return Some(true);
+    }
+    let zero = |bandwidth_type: &str| {
+        media
+            .bandwidth
+            .iter()
+            .chain(&sd.bandwidth)
+            .find(|it| it.bandwidth_type == bandwidth_type)
+            .is_some_and(|it| it.bandwidth == 0)
+    };
+    (zero("RS") && zero("RR")).then_some(false)
 }
 
 /// TTL used for IPv4 multicast addresses in generated SDP.
@@ -604,6 +670,7 @@ fn session_leg(
         destination_port,
         origin_ip,
         refclk,
+        rtcp_port: rtcp_port_attribute(media),
     })
 }
 
@@ -708,6 +775,8 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             .parse()
             .map_err(|_| ConfigError::InvalidSdp("invalid payload type".to_owned()))?;
 
+        let rtcp = rtcp_signalled(sd, media);
+
         let legs = Legs {
             primary: media,
             secondary: secondary_media,
@@ -725,6 +794,7 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             channel_labels,
             rtp_offset,
             payload_type,
+            rtcp,
         })
     }
 }
@@ -781,6 +851,7 @@ a=mediaclk:direct=963214424
                 Some(Legs::single(ReceiverLeg {
                     source: SocketAddr::from(([239, 69, 1, 1], 5004)),
                     origin_ip: IpAddr::from([192, 168, 1, 1]),
+                    rtcp_port: None,
                 }))
             );
             assert_eq!(config.rtp_offset, Some(963214424));
@@ -903,6 +974,7 @@ a=mid:Secondary
                     destination_port: 5004,
                     origin_ip: IpAddr::from([10, 47, 1, 109]),
                     refclk: refclk.clone(),
+                    rtcp_port: None,
                 },
                 SessionLeg {
                     destination_ip: IpAddr::from([239, 1, 2, 210]),
@@ -910,6 +982,7 @@ a=mid:Secondary
                     // from the source filter, the o= line only has the primary network's address
                     origin_ip: IpAddr::from([10, 47, 2, 102]),
                     refclk,
+                    rtcp_port: None,
                 }
             )
         );
@@ -958,6 +1031,7 @@ a=mid:Secondary
             Some(ReceiverLeg {
                 source: SocketAddr::from(([239, 1, 2, 210], 5004)),
                 origin_ip: IpAddr::from([10, 47, 2, 102]),
+                rtcp_port: None,
             })
         );
     }
@@ -1082,6 +1156,7 @@ a=ptime:0.125
                 destination_port: 5004,
                 origin_ip: IpAddr::from([192, 168, 1, 10]),
                 refclk,
+                rtcp_port: None,
             }),
             channels: 2,
             sample_format: SampleFormat::L16,
@@ -1090,6 +1165,7 @@ a=ptime:0.125
             channel_labels: vec!["L".to_owned(), "R".to_owned()],
             rtp_offset: 12345,
             payload_type: 97,
+            rtcp: None,
         }
     }
 
@@ -1110,6 +1186,7 @@ a=ptime:0.125
             destination_port: 5006,
             origin_ip: IpAddr::from([192, 168, 2, 10]),
             refclk: RefClk::Traceable,
+            rtcp_port: None,
         };
         info.legs.secondary = Some(secondary.clone());
 
@@ -1174,5 +1251,62 @@ a=ptime:0.125
             assert_eq!(parsed.channel_labels, info.channel_labels);
             assert_eq!(parsed.id, info.id);
         }
+    }
+
+    #[test]
+    fn generated_sdp_signals_whether_the_sender_takes_part_in_rtcp() {
+        let mut info = session_info(IpAddr::from([239, 69, 1, 1]), RefClk::Traceable);
+
+        info.rtcp = Some(true);
+        let (text, parsed) = round_trip(&info);
+        assert!(text.contains("a=rtcp:5005\r\n"), "{text}");
+        assert!(!text.contains("b="), "{text}");
+        assert_eq!(parsed.rtcp, Some(true));
+        assert_eq!(parsed.legs.primary.rtcp_port, Some(5005));
+
+        info.rtcp = Some(false);
+        let (text, parsed) = round_trip(&info);
+        assert!(text.contains("b=RS:0\r\nb=RR:0\r\n"), "{text}");
+        assert!(!text.contains("a=rtcp"), "{text}");
+        assert_eq!(parsed.rtcp, Some(false));
+        assert_eq!(parsed.legs.primary.rtcp_port, None);
+
+        info.rtcp = None;
+        let (text, parsed) = round_trip(&info);
+        assert!(!text.contains("a=rtcp") && !text.contains("b="), "{text}");
+        assert_eq!(parsed.rtcp, None);
+    }
+
+    #[test]
+    fn rtcp_port_and_address_are_read_from_the_rtcp_attribute() {
+        let sdp = TYPICAL.replace("a=ptime:1\n", "a=ptime:1\na=rtcp:5011 IN IP4 239.69.1.2\n");
+        let info = parse(&sdp).expect("valid SDP");
+        assert_eq!(info.rtcp, Some(true));
+        assert_eq!(info.legs.primary.rtcp_port, Some(5011));
+
+        let config = PartialReceiverConfig::from_session_info(&info);
+        assert_eq!(config.rtcp, Some(true));
+        assert_eq!(config.legs.expect("legs").primary.rtcp_port, Some(5011));
+    }
+
+    #[test]
+    fn rtcp_is_off_only_with_zero_bandwidth_for_rtcp_senders_and_receivers() {
+        // session level bandwidth applies to all media
+        let off = TYPICAL.replace("t=0 0\n", "b=RS:0\nb=RR:0\nt=0 0\n");
+        let info = parse(&off).expect("valid SDP");
+        assert_eq!(info.rtcp, Some(false));
+        assert_eq!(
+            PartialReceiverConfig::from_session_info(&info).rtcp,
+            Some(false)
+        );
+
+        // receivers may still report
+        let partly = TYPICAL.replace(
+            "c=IN IP4 239.69.1.1/32\n",
+            "c=IN IP4 239.69.1.1/32\nb=RS:0\n",
+        );
+        assert_eq!(parse(&partly).expect("valid SDP").rtcp, None);
+
+        assert_eq!(parse(TYPICAL).expect("valid SDP").rtcp, None);
     }
 }

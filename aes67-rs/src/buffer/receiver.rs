@@ -301,11 +301,13 @@ mod test {
             legs: Legs::single(ReceiverLeg {
                 source: ([239, 69, 67, 1], 5004).into(),
                 origin_ip: [192, 168, 1, 1].into(),
+                rtcp_port: None,
             }),
             rtp_offset: 0,
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
+            rtcp: false,
         }
     }
 

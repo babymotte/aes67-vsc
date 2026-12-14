@@ -93,6 +93,13 @@ impl<T> Legs<T> {
         }
     }
 
+    pub fn get_mut(&mut self, leg: Leg) -> Option<&mut T> {
+        match leg {
+            Leg::Primary => Some(&mut self.primary),
+            Leg::Secondary => self.secondary.as_mut(),
+        }
+    }
+
     /// The secondary leg, or the primary one if there is no secondary leg.
     pub fn secondary_or_primary(&self) -> &T {
         self.secondary.as_ref().unwrap_or(&self.primary)

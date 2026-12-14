@@ -114,6 +114,17 @@ export function receiverStatus(
     };
   }
   const stats = receiver.stats;
+  const down = legsOf(stats?.legs).filter(
+    (leg) => stats?.legs?.[leg]?.up === false,
+  );
+  // a stream the sender ended on purpose (RTCP BYE) is not a fault
+  if (
+    down.length > 0 &&
+    down.length === legsOf(stats?.legs).length &&
+    down.every((leg) => stats?.legs?.[leg]?.sender?.ended)
+  ) {
+    return assess([{ level: "warn", text: "sender ended the stream" }]);
+  }
   const reasons = legReasons(stats?.legs, "no packets received");
   if (stats?.muted) {
     reasons.push({ level: "error", text: "muted" });

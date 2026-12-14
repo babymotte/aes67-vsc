@@ -1,6 +1,8 @@
 import type { Accessor } from "solid-js";
 import { Show } from "solid-js";
 import { createWbSignal, invalidIP, invalidPort } from "../utils";
+import { appName } from "../vscState";
+import { pDelete } from "../worterbuch";
 
 /** The legs of a stream; the secondary one is only used for redundant (SMPTE ST 2022-7) streams. */
 export type Leg = "primary" | "secondary";
@@ -14,13 +16,30 @@ function portSignal(path: string): Field {
   ]);
 }
 
+/** An optional port: empty removes it from the configuration. */
+function optionalPortSignal(path: string): Field {
+  const [value, setValue] = createWbSignal<string, number>(path, "", [
+    (s) => parseInt(s, 10) || 0,
+    (n) => n.toString(),
+  ]);
+  return [
+    value,
+    (s) => (s.trim() === "" ? pDelete(`${appName()}${path}`) : setValue(s)),
+  ];
+}
+
 /** A leg's address fields. A secondary leg without an IP is not configured and therefore valid. */
 export type LegFields = {
   leg: Leg;
   ip: Field;
   port: Field;
   origin?: Field;
+  /** Receivers only; empty for the RTP port + 1. */
+  rtcpPort?: Field;
 };
+
+const invalidOptionalPort = (value: string) =>
+  value.trim() !== "" && invalidPort(value);
 
 export function legConfigured(fields: LegFields): boolean {
   return fields.leg === "primary" || fields.ip[0]().trim() !== "";
@@ -33,7 +52,8 @@ export function legInvalid(fields: LegFields): boolean {
   return (
     invalidIP(fields.ip[0]()) ||
     invalidPort(fields.port[0]()) ||
-    (fields.origin != null && invalidIP(fields.origin[0]()))
+    (fields.origin != null && invalidIP(fields.origin[0]())) ||
+    (fields.rtcpPort != null && invalidOptionalPort(fields.rtcpPort[0]()))
   );
 }
 
@@ -44,6 +64,7 @@ export function receiverLegFields(id: string, leg: Leg): LegFields {
     ip: createWbSignal<string, string>(`${base}/ip`, ""),
     port: portSignal(`${base}/port`),
     origin: createWbSignal<string, string>(`${base}/origin`, ""),
+    rtcpPort: optionalPortSignal(`${base}/rtcpPort`),
   };
 }
 
@@ -57,7 +78,9 @@ export function senderLegFields(id: string, leg: Leg): LegFields {
 }
 
 function legTitle(leg: Leg): string {
-  return leg === "primary" ? "Primary Network" : "Secondary Network (ST 2022-7)";
+  return leg === "primary"
+    ? "Primary Network"
+    : "Secondary Network (ST 2022-7)";
 }
 
 function FieldInput(props: {
@@ -66,6 +89,7 @@ function FieldInput(props: {
   field: Field;
   invalid: boolean;
   disabled: boolean;
+  placeholder?: string;
 }) {
   const [value, setValue] = props.field;
   return (
@@ -79,6 +103,7 @@ function FieldInput(props: {
         type="text"
         inputmode="numeric"
         value={value()}
+        placeholder={props.placeholder}
         onChange={(e) => setValue((e.target as HTMLInputElement).value)}
         disabled={props.disabled}
       />
@@ -119,6 +144,18 @@ export function LegEditor(props: {
             field={origin()}
             invalid={configured() && invalidIP(origin()[0]())}
             disabled={props.disabled}
+          />
+        )}
+      </Show>
+      <Show when={props.fields.rtcpPort}>
+        {(rtcpPort) => (
+          <FieldInput
+            id={`${leg}-rtcp-port`}
+            label="RTCP Port:"
+            field={rtcpPort()}
+            invalid={configured() && invalidOptionalPort(rtcpPort()[0]())}
+            disabled={props.disabled}
+            placeholder="RTP port + 1"
           />
         )}
       </Show>

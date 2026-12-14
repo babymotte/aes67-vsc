@@ -17,6 +17,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 - **Discovery**: sessions are announced and discovered with SAP. Receivers can be created from a discovered session, from an SDP file on a URL or from pasted SDP content.
 - **Robust against network changes**: the sound card starts with network cables unplugged, and streams start working as soon as a link comes up.
 - **Monitoring**: per-stream status in the web UI: link state per network, lost and late packets, packet and network delay, the link offset a receiver actually needs, transmit timing of senders and the state of the PTP clocks.
+- **RTCP** (optional, per stream): senders send sender reports and list the receivers that report back, with their packet loss, jitter and round trip time; receivers report their reception and show when a sender ended its stream (RTCP BYE).
 - **C API**: `aes67-rs` can be used from C as a shared library.
 
 ## Repository layout

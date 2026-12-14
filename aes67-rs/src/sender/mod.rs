@@ -27,6 +27,7 @@ use crate::{
     legs::{Leg, Legs},
     monitoring::{Monitoring, SendOutcome},
     nic::link_up,
+    rtcp::{self, RtcpLeg, SenderParticipant, cname, stats::SenderCounters},
     sender::{
         api::{SenderApi, SenderApiMessage},
         config::{SenderConfig, SenderLeg},
@@ -71,10 +72,31 @@ pub(crate) async fn start_sender(
     let sender_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
     let (tx, rx) = sender_buffer_channel(config.clone(), 5);
+    let rtcp_legs = if config.rtcp {
+        Some(open_rtcp_legs(&config, nics.clone())?)
+    } else {
+        None
+    };
     let legs = open_legs(&config, nics)?;
+    let ssrc = rand::random();
+    let counters = Arc::new(SenderCounters::default());
 
     let subsystem_name = id.clone();
     let subsystem = async move |s: Subsystem| {
+        if let Some(rtcp_legs) = rtcp_legs {
+            let participant = SenderParticipant::new(
+                ssrc,
+                cname(&app_id),
+                counters.clone(),
+                clock.clone(),
+                monitoring.clone(),
+            );
+            s.spawn("rtcp", async move |s: Subsystem| {
+                rtcp::run(s, rtcp_legs, participant).await;
+                Ok::<(), SenderInternalError>(())
+            });
+        }
+
         let sender = Sender {
             id,
             label,
@@ -85,7 +107,8 @@ pub(crate) async fn start_sender(
             rtp_buffer: [0u8; 65536],
             legs,
             monitoring,
-            ssrc: rand::random(),
+            ssrc,
+            rtcp_counters: counters,
             clock,
         };
 
@@ -132,6 +155,20 @@ fn open_legs(
     let secondary = match (config.legs.secondary, nics.secondary) {
         (None, _) => None,
         (Some(leg), Some(nic)) => Some(SenderLegState::open(Leg::Secondary, leg, nic)?),
+        (Some(_), None) => return Err(ConfigError::NoSecondaryNic.into()),
+    };
+    Ok(Legs { primary, secondary })
+}
+
+/// Open the RTCP sockets of all legs of the sender.
+fn open_rtcp_legs(
+    config: &SenderConfig,
+    nics: Legs<NetworkInterface>,
+) -> SenderInternalResult<Legs<RtcpLeg>> {
+    let primary = RtcpLeg::for_sender(Leg::Primary, config.legs.primary.target, nics.primary)?;
+    let secondary = match (config.legs.secondary, nics.secondary) {
+        (None, _) => None,
+        (Some(leg), Some(nic)) => Some(RtcpLeg::for_sender(Leg::Secondary, leg.target, nic)?),
         (Some(_), None) => return Err(ConfigError::NoSecondaryNic.into()),
     };
     Ok(Legs { primary, secondary })
@@ -333,6 +370,8 @@ struct Sender {
     legs: Legs<SenderLegState>,
     monitoring: Monitoring,
     ssrc: u32,
+    /// What the RTCP sender reports count.
+    rtcp_counters: Arc<SenderCounters>,
     clock: Clock,
 }
 
@@ -457,6 +496,7 @@ impl Sender {
         let timestamp = (ingress_time % U32_WRAP) as u32;
 
         let payload = self.rx.payload(payload_range);
+        let payload_len = payload.len();
 
         let len = RtpPacketBuilder::new()
             .payload_type(payload_type)
@@ -480,6 +520,7 @@ impl Sender {
 
         // errors are logged per leg, a failing leg never stops the other one
         let results = send_on_legs(&mut self.legs, &self.rtp_buffer[..len]);
+        self.rtcp_counters.packet_sent(payload_len);
 
         let post_send = self.clock.current_time();
 
@@ -687,6 +728,7 @@ mod pacing_test {
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec![],
+            rtcp: false,
         };
         // 8 channels L24, 1 ms: 12 + 1152 bytes
         assert!(check_packet_size(&config).is_ok());
@@ -869,6 +911,7 @@ mod realtime_test {
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec![],
+            rtcp: false,
         };
 
         let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -1003,6 +1046,7 @@ mod realtime_test {
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec![],
+            rtcp: false,
         };
 
         let write_period = |api: &mut SenderApi, clock: &mut Clock| {
@@ -1099,6 +1143,7 @@ mod realtime_test {
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec![],
+            rtcp: false,
         };
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1160,6 +1205,91 @@ mod realtime_test {
         assert!(!panicked.load(Ordering::SeqCst), "sender thread panicked");
     }
 
+    /// A sender taking part in RTCP leaves the session (RTCP BYE) when it is stopped.
+    #[tokio::test]
+    async fn rtcp_bye_is_sent_when_the_sender_stops() {
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let group = std::net::Ipv4Addr::new(239, 69, 251, 97);
+        let rtcp: UdpSocket = crate::socket::create_ipv4_rx_socket(group, iface.clone(), 46_021)
+            .expect("rtcp listener")
+            .into();
+        rtcp.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout set");
+        let config = SenderConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 2,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            legs: Legs::single(SenderLeg {
+                target: (group, 46_020).into(),
+            }),
+            packet_time: "1".parse().expect("valid packet time"),
+            payload_type: 98,
+            channel_labels: vec![],
+            rtcp: true,
+        };
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(1))
+            .start_raw(async move |s: Subsystem| {
+                let clock = Clock::System(UnixMediaClock::system_clock(48_000));
+                let api = start_sender(
+                    "app".to_owned(),
+                    "rtcp-bye".to_owned(),
+                    "test".to_owned(),
+                    Legs::single(iface),
+                    config,
+                    Monitoring::disconnected(),
+                    &s,
+                    clock,
+                )
+                .await
+                .expect("sender started");
+
+                api.stop();
+                let packets = tokio::task::spawn_blocking(move || {
+                    let mut buf = [0u8; 1500];
+                    loop {
+                        let (len, _) = rtcp.recv_from(&mut buf).expect("RTCP received");
+                        let packets =
+                            crate::rtcp::packet::parse_compound(&buf[..len]).expect("valid RTCP");
+                        if packets
+                            .iter()
+                            .any(|it| matches!(it, crate::rtcp::packet::RtcpPacket::Bye { .. }))
+                        {
+                            break packets;
+                        }
+                    }
+                })
+                .await
+                .expect("listener");
+                // a BYE is part of a compound packet that starts with a report
+                assert!(matches!(
+                    packets[0],
+                    crate::rtcp::packet::RtcpPacket::ReceiverReport { .. }
+                ));
+
+                done_tx.send(()).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+    }
+
     const PERIOD: usize = 4096;
     const PERIODS: usize = 20;
 
@@ -1191,6 +1321,7 @@ mod realtime_test {
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
+            rtcp: false,
         };
 
         let (result_tx, result_rx) = std::sync::mpsc::channel();

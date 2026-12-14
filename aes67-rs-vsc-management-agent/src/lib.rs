@@ -1007,6 +1007,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 &config.version,
             )
             .await?;
+        if let Some(rtcp) = config.rtcp {
+            self.wb
+                .set_async(topic!(self.app_id, "config", "tx", id, "rtcp"), rtcp)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1073,6 +1078,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             )
             .await?;
 
+        let rtcp = self
+            .wb
+            .get(topic!(self.app_id, "config", "tx", id, "rtcp"))
+            .await?
+            .unwrap_or(false);
+
         Ok(SenderConfig {
             id,
             label,
@@ -1081,6 +1092,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             payload_type,
             channel_labels,
             packet_time,
+            rtcp,
         })
     }
 
@@ -1120,7 +1132,15 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 .await?;
         }
         if let Some(legs) = &config.legs {
-            for (leg, ReceiverLeg { source, origin_ip }) in legs.iter() {
+            for (
+                leg,
+                ReceiverLeg {
+                    source,
+                    origin_ip,
+                    rtcp_port,
+                },
+            ) in legs.iter()
+            {
                 self.wb
                     .set_async(
                         topic!(self.app_id, "config", "rx", id, "source", leg, "ip"),
@@ -1139,6 +1159,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                         origin_ip.to_string(),
                     )
                     .await?;
+                let rtcp_port_key =
+                    topic!(self.app_id, "config", "rx", id, "source", leg, "rtcpPort");
+                match rtcp_port {
+                    Some(port) => self.wb.set_async(rtcp_port_key, port).await?,
+                    None => self.wb.delete_async(rtcp_port_key).await?,
+                };
             }
         }
         if let Some(link_offset) = &config.link_offset {
@@ -1163,6 +1189,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 &config.channel_labels,
             )
             .await?;
+        if let Some(rtcp) = config.rtcp {
+            self.wb
+                .set_async(topic!(self.app_id, "config", "rx", id, "rtcp"), rtcp)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1237,6 +1268,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             )
             .await?;
 
+        let rtcp = self
+            .wb
+            .get(topic!(self.app_id, "config", "rx", id, "rtcp"))
+            .await?
+            .unwrap_or(false);
+
         let config = ReceiverConfig {
             id,
             audio_format,
@@ -1245,6 +1282,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             label,
             link_offset,
             rtp_offset,
+            rtcp,
             legs: Legs {
                 primary: self.fetch_receiver_leg(id, Leg::Primary).await?.ok_or(
                     VscApiError::ReceiverConfigIncomplete("receiver source not configured"),
@@ -1311,9 +1349,22 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             )
             .await?
             .parse()?;
+        let rtcp_port = self
+            .wb
+            .get(topic!(
+                self.app_id,
+                "config",
+                "rx",
+                id,
+                "source",
+                leg,
+                "rtcpPort"
+            ))
+            .await?;
         Ok(Some(ReceiverLeg {
             source: SocketAddr::new(ip.parse()?, port),
             origin_ip,
+            rtcp_port,
         }))
     }
 
@@ -1347,6 +1398,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             destination_port: config.legs.primary.target.port(),
             origin_ip: self.origin_ip(Leg::Primary, &iface_name)?,
             refclk: refclk.clone(),
+            rtcp_port: None,
         };
         let secondary = match &config.legs.secondary {
             Some(SenderLeg { target }) => {
@@ -1361,6 +1413,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                     destination_port: target.port(),
                     origin_ip: self.origin_ip(Leg::Secondary, &iface_name)?,
                     refclk,
+                    rtcp_port: None,
                 })
             }
             None => None,
@@ -1387,6 +1440,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             channel_labels,
             rtp_offset,
             payload_type,
+            rtcp: Some(config.rtcp),
         })
     }
 

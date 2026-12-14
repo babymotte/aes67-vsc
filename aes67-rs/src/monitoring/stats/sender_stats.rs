@@ -133,6 +133,22 @@ impl SenderStats {
                 })
                 .await;
             }
+            TxStats::RtcpReceiver { leg, receiver } => {
+                self.send(SenderStatsReport::RtcpReceiver {
+                    sender: self.id.clone(),
+                    leg,
+                    receiver,
+                })
+                .await;
+            }
+            TxStats::RtcpReceiverGone { leg, ssrc } => {
+                self.send(SenderStatsReport::RtcpReceiverGone {
+                    sender: self.id.clone(),
+                    leg,
+                    ssrc,
+                })
+                .await;
+            }
         }
         self.report_due_stats().await;
     }

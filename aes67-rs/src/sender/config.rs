@@ -35,6 +35,7 @@ pub struct PartialSenderConfig {
     pub channel_labels: Vec<String>,
     pub packet_time: Option<MilliSeconds>,
     pub version: Option<SessionVersion>,
+    pub rtcp: Option<bool>,
 }
 
 impl Default for PartialSenderConfig {
@@ -55,6 +56,7 @@ impl Default for PartialSenderConfig {
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
             packet_time: Some(1.0),
             version: Some(1),
+            rtcp: Some(false),
         }
     }
 }
@@ -69,6 +71,9 @@ pub struct SenderConfig {
     pub packet_time: MutableDuration,
     pub payload_type: PayloadType,
     pub channel_labels: Vec<String>,
+    /// Whether to take part in RTCP: send sender reports and collect the receivers' reports.
+    #[serde(default)]
+    pub rtcp: bool,
 }
 
 /// Where one leg of a stream is sent to.

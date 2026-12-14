@@ -37,10 +37,31 @@ export type SenderStats = {
   rejectedPeriods?: EventCount;
 };
 
+/** The sender of a received stream, as its RTCP packets describe it. */
+export type RtcpSender = {
+  ssrc?: number;
+  cname?: string | null;
+  /** The sender ended the stream (RTCP BYE) and has not sent a report since. */
+  ended?: boolean;
+};
+
 export type ReceiverLegStats = {
   up?: boolean;
   lostPackets?: EventCount;
   latePackets?: EventCount;
+  sender?: RtcpSender;
+};
+
+/** A receiver of a sent stream, as its RTCP receiver reports describe it. */
+export type RtcpReceiver = {
+  ssrc?: number;
+  cname?: string | null;
+  address?: string;
+  /** Between the receiver's last two reports, from 0 to 1. */
+  fractionLost?: number;
+  cumulativeLost?: number;
+  jitterMs?: number;
+  roundTripMs?: number | null;
 };
 
 export type ReceiverStats = {
@@ -65,8 +86,11 @@ export type Stream<S> = {
   config?: {
     linkOffset?: number;
     audioFormat?: { sampleRate?: number };
+    rtcp?: boolean;
     [key: string]: unknown;
   };
+  /** Senders only: the receivers that send RTCP reports, by leg and SSRC (hex). */
+  rtcp?: Legs<Record<string, RtcpReceiver>>;
 };
 
 export type PtpStatus = {

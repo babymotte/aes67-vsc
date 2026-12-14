@@ -55,6 +55,14 @@ export default function Editor(props: { id: string }) {
     [(s) => s.split(",").map((str) => str.trim()), (n) => n.join(", ")],
   );
 
+  const [rtcp, setRtcp] = createWbSignal<string, boolean>(
+    `/config/rx/${props.id}/rtcp`,
+    "off",
+    [(s) => s === "on", (b) => (b ? "on" : "off")],
+  );
+  const updateRtcp = (e: Event) =>
+    setRtcp((e.target as HTMLSelectElement).value);
+
   const [vscRunning] = createWbSignal<boolean, boolean>(`/running`, false);
 
   const [configInvalid, setConfigInvalid] = createSignal<boolean>(false);
@@ -222,6 +230,19 @@ export default function Editor(props: { id: string }) {
         onChange={updateRtpOffset}
         disabled={running()}
       />
+
+      <label class="key" for="rtcp">
+        RTCP:
+      </label>
+      <Select
+        id="rtcp"
+        value={rtcp()}
+        onChange={updateRtcp}
+        disabled={running()}
+      >
+        <option value="off">Off</option>
+        <option value="on">On</option>
+      </Select>
 
       <LegEditor fields={primary} prefix="Source" disabled={running()} />
       <LegEditor fields={secondary} prefix="Source" disabled={running()} />

@@ -115,6 +115,47 @@ pub fn create_tx_socket(
     Ok(socket.into())
 }
 
+/// Create a non-blocking socket for RTCP on `iface`, bound to `bind`: a multicast group (which is joined),
+/// a local unicast address or the unspecified address. Multicast sent through the socket leaves through
+/// `iface`.
+pub(crate) fn create_rtcp_socket(
+    bind: SocketAddr,
+    iface: NetworkInterface,
+) -> ConfigResult<UdpSocket> {
+    let index = iface.index;
+    let socket = match bind {
+        SocketAddr::V4(addr) => {
+            let socket = if addr.ip().is_unspecified() {
+                let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SockProto::UDP))?;
+                socket.set_reuse_address(true)?;
+                socket.bind_device_by_index_v4(NonZeroU32::new(index))?;
+                socket.bind(&SockAddr::from(bind))?;
+                socket
+            } else {
+                create_ipv4_rx_socket(*addr.ip(), iface, addr.port())?
+            };
+            set_multicast_if_by_index_v4(&socket, index)?;
+            socket
+        }
+        SocketAddr::V6(addr) => {
+            let socket = if addr.ip().is_unspecified() {
+                let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(SockProto::UDP))?;
+                socket.set_reuse_address(true)?;
+                socket.bind_device_by_index_v6(NonZeroU32::new(index))?;
+                socket.bind(&SockAddr::from(bind))?;
+                socket
+            } else {
+                create_ipv6_rx_socket(*addr.ip(), iface, addr.port())?
+            };
+            socket.set_multicast_if_v6(index)?;
+            socket
+        }
+    };
+    socket.set_read_timeout(None)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
 /// Select the interface for outgoing IPv4 multicast by its index only. Unlike selecting it by address,
 /// this doesn't fix the source address: the kernel uses the interface's current address for every packet,
 /// so the socket keeps working when the address changes (e.g. with a new DHCP lease after the link was

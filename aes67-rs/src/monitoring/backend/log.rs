@@ -131,7 +131,10 @@ impl Log {
                 *total = count;
                 sender_counter(&sender, counter, new, count);
             }
-            SenderStatsReport::Timing { .. } => {}
+            // the RTCP session logs receivers coming and going
+            SenderStatsReport::Timing { .. }
+            | SenderStatsReport::RtcpReceiver { .. }
+            | SenderStatsReport::RtcpReceiverGone { .. } => {}
         }
     }
 }
@@ -283,7 +286,8 @@ fn receiver_stats(receivers: &mut HashMap<String, ReceiverLog>, stats: ReceiverS
         ReceiverStatsReport::Delay { receiver, delay } => early_packets(receivers, receiver, delay),
         ReceiverStatsReport::MediaClockOffsetChanged { .. }
         | ReceiverStatsReport::NetworkDelay { .. }
-        | ReceiverStatsReport::LegSkew { .. } => {}
+        | ReceiverStatsReport::LegSkew { .. }
+        | ReceiverStatsReport::RtcpSender { .. } => {}
     }
 }
 

@@ -378,6 +378,7 @@ mod test {
             packet_time: "1".parse().expect("valid packet time"),
             payload_type: 98,
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
+            rtcp: false,
         }
     }
 

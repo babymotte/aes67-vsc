@@ -24,7 +24,7 @@ pub mod config;
 
 use crate::{
     buffer::receiver::{ReceiverBufferProducer, receiver_buffer_channel},
-    error::{ConfigError, ReceiverInternalResult},
+    error::{ConfigError, ReceiverInternalError, ReceiverInternalResult},
     legs::{Leg, Legs},
     monitoring::{Monitoring, ReceiverState, RxStats},
     nic::link_up,
@@ -32,6 +32,7 @@ use crate::{
         api::{ReceiverApi, ReceiverApiMessage},
         config::{ReceiverConfig, ReceiverLeg},
     },
+    rtcp::{self, ReceiverParticipant, RtcpLeg, cname, stats::SourceTracker},
     seq_window::{Reception, SeqWindow, packet_index},
     socket::{create_rx_socket, rejoin_multicast, wait_readable},
     time::{Clock, MediaClock},
@@ -71,10 +72,29 @@ pub(crate) async fn start_receiver(
     let receiver_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
     let (tx, rx) = receiver_buffer_channel(config.clone(), monitoring.clone());
+    let rtcp_legs = if config.rtcp {
+        Some(open_rtcp_legs(&config, nics.clone())?)
+    } else {
+        None
+    };
     let legs = open_legs(&config, nics)?;
+    let sources = legs.as_ref().map(|leg| leg.source.stats());
 
     let subsystem_name = id.clone();
     let subsystem = async move |s: Subsystem| {
+        if let Some(rtcp_legs) = rtcp_legs {
+            let participant = ReceiverParticipant::new(
+                rand::random(),
+                cname(&app_id),
+                sources,
+                monitoring.clone(),
+            );
+            s.spawn("rtcp", async move |s: Subsystem| {
+                rtcp::run(s, rtcp_legs, participant).await;
+                Ok::<(), ReceiverInternalError>(())
+            });
+        }
+
         let receiver = Receiver {
             id,
             label,
@@ -140,6 +160,23 @@ fn open_legs(
     Ok(Legs { primary, secondary })
 }
 
+/// Open the RTCP sockets of all legs of the receiver.
+fn open_rtcp_legs(
+    config: &ReceiverConfig,
+    nics: Legs<NetworkInterface>,
+) -> ReceiverInternalResult<Legs<RtcpLeg>> {
+    let open = |leg, config: ReceiverLeg, nic| {
+        RtcpLeg::for_receiver(leg, config.source, config.origin_ip, config.rtcp_port, nic)
+    };
+    let primary = open(Leg::Primary, config.legs.primary, nics.primary)?;
+    let secondary = match (config.legs.secondary, nics.secondary) {
+        (None, _) => None,
+        (Some(leg), Some(nic)) => Some(open(Leg::Secondary, leg, nic)?),
+        (Some(_), None) => return Err(ConfigError::NoSecondaryNic.into()),
+    };
+    Ok(Legs { primary, secondary })
+}
+
 /// How long to wait before receiving again after an unexpected socket error.
 const SOCKET_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 /// How long to wait for packets before checking for API messages, shutdown and leg timeouts.
@@ -174,6 +211,8 @@ struct ReceiverLegState {
     last_valid_data: Option<Instant>,
     up: bool,
     socket_errors: RepeatedErrorLog,
+    /// The reception of the stream's source on this leg, for RTCP.
+    source: SourceTracker,
 }
 
 impl ReceiverLegState {
@@ -205,6 +244,7 @@ impl ReceiverLegState {
             last_valid_data: None,
             up: false,
             socket_errors: RepeatedErrorLog::default(),
+            source: SourceTracker::new(Default::default()),
         })
     }
 
@@ -513,6 +553,10 @@ impl Receiver {
             ingress_time,
             playout_time,
         );
+        // transit time in timestamp units, for the jitter
+        let transit = media_time_at_reception as i64 - ingress_time as i64;
+        leg.source
+            .packet_received(rtp.ssrc(), u16::from(seq), transit);
 
         if ingress_time > media_time_at_reception {
             self.report_time_travelling_packet(
@@ -747,11 +791,13 @@ mod test {
             legs: Legs::single(ReceiverLeg {
                 source,
                 origin_ip: [127, 0, 0, 1].into(),
+                rtcp_port: None,
             }),
             rtp_offset: 0,
             channel_labels: vec![],
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
+            rtcp: false,
         };
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -897,6 +943,7 @@ mod test {
         let leg = |source| ReceiverLeg {
             source,
             origin_ip: [127, 0, 0, 1].into(),
+            rtcp_port: None,
         };
         let config = ReceiverConfig {
             id: 1,
@@ -913,6 +960,7 @@ mod test {
             channel_labels: vec![],
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
+            rtcp: false,
         };
 
         let mut clock = Clock::System(UnixMediaClock::system_clock(48_000));
@@ -1014,6 +1062,7 @@ mod test {
         let leg = ReceiverLeg {
             source: ([127, 0, 0, 1], 0).into(),
             origin_ip: [127, 0, 0, 1].into(),
+            rtcp_port: None,
         };
         let config = ReceiverConfig {
             id: 1,
@@ -1030,6 +1079,7 @@ mod test {
             channel_labels: vec![],
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
+            rtcp: false,
         };
         assert!(matches!(
             open_legs(&config, Legs::single(iface)),
