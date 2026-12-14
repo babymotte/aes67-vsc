@@ -418,3 +418,36 @@ select.invalid {
   padding: 1.5em 2em;
   max-width: 60em;
 }
+
+/* status panel above the stream editors */
+
+.stream-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 1em 3em;
+}
+
+/* stream pages: status card above the editor, or to its right in landscape (wrapping back below
+   each other if the window is too narrow for both) */
+
+.stream-page {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.5em;
+}
+
+@media (orientation: landscape) {
+  .stream-page {
+    flex-direction: row-reverse;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+    gap: 1.5em 3em;
+  }
+
+  .stream-page .stream-status {
+    flex-direction: column;
+  }
+}

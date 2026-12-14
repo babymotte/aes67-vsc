@@ -17,6 +17,7 @@ import {
   transceiverLabel,
 } from "../../utils";
 import Editor from "./Editor";
+import { SenderStatus } from "../StreamStatus";
 import { StatusDot } from "../Status";
 import { monitoring, now } from "../../monitoring";
 import { senderStatus } from "../../status";
@@ -96,7 +97,10 @@ export default function Senders(props: {
             <For each={sortedSenders()}>
               {(sender, index) => (
                 <Match when={tab() === index()}>
-                  <Editor sender={sender} />
+                  <div class="stream-page">
+                    <SenderStatus id={transceiverID(sender)} />
+                    <Editor sender={sender} />
+                  </div>
                 </Match>
               )}
             </For>

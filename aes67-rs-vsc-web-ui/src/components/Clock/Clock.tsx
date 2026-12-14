@@ -1,51 +1,26 @@
-import { For, Match, Show, Switch, type JSX } from "solid-js";
+import { Match, Show, Switch, type JSX } from "solid-js";
 import { monitoring, type Leg, type PhcLegStatus } from "../../monitoring";
-import { clockStatus, legsOf, type Level } from "../../status";
-import { Counter, StatusDot } from "../Status";
+import { clockStatus, legsOf } from "../../status";
+import {
+  fixed,
+  integer,
+  Labeled,
+  LegHeader,
+  LegRow,
+  LegUp,
+  Row,
+  StatusRow,
+} from "../DetailsTable";
+import { Counter } from "../Status";
 
-const fixed = (value: number | null | undefined, digits: number, unit: string) =>
-  value == null ? "–" : `${value.toFixed(digits)} ${unit}`;
-
-const integer = (value: number | null | undefined, unit: string) =>
-  value == null ? "–" : `${value} ${unit}`;
-
-function Row(props: { label: string; children: JSX.Element }) {
-  return (
-    <tr>
-      <th>{props.label}</th>
-      {props.children}
-    </tr>
-  );
-}
-
-/** One column per leg, `value` renders a leg's cell. */
-function LegRow(props: {
-  label: string;
-  legs: Leg[];
-  value: (status: PhcLegStatus | undefined) => JSX.Element;
-}) {
-  return (
-    <Row label={props.label}>
-      <For each={props.legs}>
-        {(leg) => <td>{props.value(monitoring.clock.legs?.[leg])}</td>}
-      </For>
-    </Row>
-  );
-}
+const leg = (l: Leg): PhcLegStatus | undefined => monitoring.clock.legs?.[l];
 
 function usability(status: PhcLegStatus | undefined): JSX.Element {
-  const level: Level = status?.usable ? "ok" : "error";
   return (
-    <span class="icon-label" style={{ "justify-content": "start" }}>
-      <StatusDot level={level} />
+    <Labeled level={status?.usable ? "ok" : "error"}>
       {status?.usable ? "usable" : (status?.unusableReason ?? "unusable")}
-    </span>
+    </Labeled>
   );
-}
-
-function link(status: PhcLegStatus | undefined): JSX.Element {
-  const up = status?.linkUp;
-  return up == null ? "unknown" : up ? "up" : "down";
 }
 
 function PhcDetails() {
@@ -56,18 +31,7 @@ function PhcDetails() {
       <div class="card">
         <table class="details-table">
           <tbody>
-            <Row label="Status">
-              <td>
-                <span class="icon-label" style={{ "justify-content": "start" }}>
-                  <StatusDot level={status().level} />
-                  <Show when={status().reasons.length > 0} fallback="ok">
-                    {status()
-                      .reasons.map((it) => it.text)
-                      .join(", ")}
-                  </Show>
-                </span>
-              </td>
-            </Row>
+            <StatusRow status={status()} />
             <Row label="Following">
               <td>{monitoring.clock.followedLeg ?? "no PHC (holdover)"}</td>
             </Row>
@@ -96,21 +60,32 @@ function PhcDetails() {
       </div>
       <div class="card">
         <table class="details-table">
-          <thead>
-            <tr>
-              <th />
-              <For each={legs()}>{(leg) => <th>{leg}</th>}</For>
-            </tr>
-          </thead>
+          <LegHeader legs={legs()} />
           <tbody>
-            <LegRow label="Interface" legs={legs()} value={(s) => s?.interface ?? "–"} />
-            <LegRow label="PHC" legs={legs()} value={(s) => s?.device ?? "–"} />
-            <LegRow label="Link" legs={legs()} value={link} />
-            <LegRow label="Usable" legs={legs()} value={usability} />
+            <LegRow
+              label="Interface"
+              legs={legs()}
+              cell={(l) => leg(l)?.interface ?? "–"}
+            />
+            <LegRow
+              label="PHC"
+              legs={legs()}
+              cell={(l) => leg(l)?.device ?? "–"}
+            />
+            <LegRow
+              label="Link"
+              legs={legs()}
+              cell={(l) => <LegUp up={leg(l)?.linkUp} />}
+            />
+            <LegRow
+              label="Usable"
+              legs={legs()}
+              cell={(l) => usability(leg(l))}
+            />
             <LegRow
               label="Frequency offset"
               legs={legs()}
-              value={(s) => fixed(s?.frequencyOffsetPpm, 3, "ppm")}
+              cell={(l) => fixed(leg(l)?.frequencyOffsetPpm, 3, "ppm")}
             />
             <tr>
               <th colSpan={legs().length + 1}>
@@ -120,31 +95,31 @@ function PhcDetails() {
             <LegRow
               label="Status"
               legs={legs()}
-              value={(s) =>
-                s?.ptp?.available
-                  ? (s.ptp.portState ?? "unknown")
-                  : `unavailable: ${s?.ptp?.unavailableReason ?? "unknown"}`
+              cell={(l) =>
+                leg(l)?.ptp?.available
+                  ? (leg(l)?.ptp?.portState ?? "unknown")
+                  : `unavailable: ${leg(l)?.ptp?.unavailableReason ?? "unknown"}`
               }
             />
             <LegRow
               label="Grandmaster"
               legs={legs()}
-              value={(s) => s?.ptp?.grandmaster ?? "none"}
+              cell={(l) => leg(l)?.ptp?.grandmaster ?? "none"}
             />
             <LegRow
               label="Offset from master"
               legs={legs()}
-              value={(s) => integer(s?.ptp?.offsetFromMasterNs, "ns")}
+              cell={(l) => integer(leg(l)?.ptp?.offsetFromMasterNs, "ns")}
             />
             <LegRow
               label="Mean path delay"
               legs={legs()}
-              value={(s) => fixed(s?.ptp?.meanPathDelayNs, 0, "ns")}
+              cell={(l) => fixed(leg(l)?.ptp?.meanPathDelayNs, 0, "ns")}
             />
             <LegRow
               label="Steps removed"
               legs={legs()}
-              value={(s) => s?.ptp?.stepsRemoved ?? "–"}
+              cell={(l) => leg(l)?.ptp?.stepsRemoved ?? "–"}
             />
           </tbody>
         </table>
@@ -164,7 +139,9 @@ export default function Clock() {
           <div class="card">The media clock follows the system clock.</div>
         </Match>
         <Match when={monitoring.clock.mode === "statime"}>
-          <div class="card">The media clock follows the internal PTP client.</div>
+          <div class="card">
+            The media clock follows the internal PTP client.
+          </div>
         </Match>
         <Match when={monitoring.clock.mode === "phc"}>
           <PhcDetails />
