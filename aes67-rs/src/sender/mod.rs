@@ -30,13 +30,14 @@ use crate::{
         api::{SenderApi, SenderApiMessage},
         config::{SenderConfig, SenderLeg},
     },
-    socket::{create_tx_socket, send_with_backpressure},
+    socket::{create_tx_socket, wait_writable},
     time::{Clock, MediaClock},
     utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority, sleep_precise},
 };
 use pnet::datalink::NetworkInterface;
 use rtp_rs::{RtpPacketBuilder, Seq};
 use std::{
+    io,
     net::{SocketAddr, UdpSocket},
     ops::Range,
     sync::{
@@ -44,6 +45,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Instant,
 };
 use tokio::{
     select,
@@ -140,8 +142,18 @@ struct SenderLegState {
     socket: UdpSocket,
     target: SocketAddr,
     send_errors: RepeatedErrorLog,
-    /// Whether the last packet could be sent on this leg.
+    /// Whether the leg is reported as up, i.e. it has not failed to send packets for [`LEG_TIMEOUT`].
     up: bool,
+    /// When the current series of failed sends started, `None` if the last send succeeded.
+    failing_since: Option<Instant>,
+}
+
+/// The result of trying to send a packet on one leg.
+enum LegSend {
+    Sent,
+    /// The send buffer is full.
+    WouldBlock,
+    Failed,
 }
 
 impl SenderLegState {
@@ -152,38 +164,116 @@ impl SenderLegState {
             target: config.target,
             send_errors: RepeatedErrorLog::default(),
             up: true,
+            failing_since: None,
         })
     }
 
-    /// Send a packet. A leg whose last packet could not be sent (e.g. because its link is down and the
-    /// send buffer stays full) doesn't wait for space in the send buffer, so that it doesn't hold up
-    /// the other leg. Returns whether the leg changed its state.
-    fn send(&mut self, packet: &[u8]) -> Option<bool> {
-        let timeout = if self.up {
-            SEND_BUFFER_FULL_TIMEOUT
-        } else {
-            std::time::Duration::ZERO
-        };
-        let res = send_with_backpressure(&self.socket, timeout, || {
-            self.socket.send_to(packet, self.target)
-        });
-        let up = match res {
+    /// Try to send a packet without waiting. Successes and errors other than a full send buffer are
+    /// recorded right away.
+    fn try_send(&mut self, packet: &[u8], now: Instant) -> LegSend {
+        match self.socket.send_to(packet, self.target) {
             Ok(_) => {
-                self.send_errors.ok("Sending RTP packets");
-                true
+                self.sent();
+                LegSend::Sent
             }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => LegSend::WouldBlock,
             Err(e) => {
-                self.send_errors.error(
-                    &format!("Could not send RTP packet on {} leg", self.leg),
-                    &e,
-                );
-                false
+                self.failed(&e, now);
+                LegSend::Failed
             }
+        }
+    }
+
+    fn sent(&mut self) {
+        self.send_errors.ok("Sending RTP packets");
+        self.failing_since = None;
+    }
+
+    fn failed(&mut self, e: &io::Error, now: Instant) {
+        self.send_errors
+            .error(&format!("Could not send RTP packet on {} leg", self.leg), e);
+        self.failing_since.get_or_insert(now);
+    }
+
+    /// Update whether the leg is up. Returns the new state if it changed.
+    fn update_status(&mut self, now: Instant) -> Option<bool> {
+        let up = match self.failing_since {
+            None => true,
+            // a full send buffer during a burst must not take the leg down right away
+            Some(since) => now.duration_since(since) < LEG_TIMEOUT,
         };
         let changed = up != self.up;
         self.up = up;
         changed.then_some(up)
     }
+}
+
+/// Send a packet on all legs. A full send buffer is waited for only until at least one leg has taken the
+/// packet, so a stuck leg never holds up the others; it drops the packet instead. Legs that are down are
+/// never waited for. Returns the legs whose state changed.
+fn send_on_legs(legs: &mut Legs<SenderLegState>, packet: &[u8]) -> [Option<(Leg, bool)>; 2] {
+    let mut legs = [Some(&mut legs.primary), legs.secondary.as_mut()];
+    let now = Instant::now();
+
+    let mut delivered = false;
+    let mut blocked = [false; 2];
+    for (leg, blocked) in legs.iter_mut().zip(&mut blocked) {
+        if let Some(leg) = leg {
+            match leg.try_send(packet, now) {
+                LegSend::Sent => delivered = true,
+                LegSend::WouldBlock => *blocked = true,
+                LegSend::Failed => {}
+            }
+        }
+    }
+
+    let deadline = now + SEND_BUFFER_FULL_TIMEOUT;
+    loop {
+        let waiting_for_up_leg = legs
+            .iter()
+            .zip(&blocked)
+            .any(|(leg, blocked)| *blocked && leg.as_ref().is_some_and(|it| it.up));
+        let now = Instant::now();
+        if delivered || !waiting_for_up_leg || now >= deadline {
+            break;
+        }
+
+        let sockets = legs
+            .iter()
+            .zip(&blocked)
+            .filter(|(_, blocked)| **blocked)
+            .filter_map(|(leg, _)| leg.as_ref().map(|it| &it.socket));
+        if let Err(e) = wait_writable(sockets, deadline - now) {
+            warn!("Could not wait for send buffer space: {e}");
+            break;
+        }
+
+        let now = Instant::now();
+        for (leg, blocked) in legs.iter_mut().zip(&mut blocked) {
+            if let (Some(leg), true) = (leg, *blocked) {
+                match leg.try_send(packet, now) {
+                    LegSend::Sent => {
+                        delivered = true;
+                        *blocked = false;
+                    }
+                    LegSend::WouldBlock => {}
+                    LegSend::Failed => *blocked = false,
+                }
+            }
+        }
+    }
+
+    let now = Instant::now();
+    let mut changes = [None; 2];
+    for ((leg, blocked), change) in legs.iter_mut().zip(blocked).zip(&mut changes) {
+        if let Some(leg) = leg {
+            if blocked {
+                leg.failed(&io::Error::from(io::ErrorKind::WouldBlock), now);
+            }
+            *change = leg.update_status(now).map(|up| (leg.leg, up));
+        }
+    }
+    changes
 }
 
 struct Sender {
@@ -334,15 +424,8 @@ impl Sender {
 
         let pre_send = self.clock.current_time();
 
-        let packet = &self.rtp_buffer[..len];
-        let mut changes = [None; 2];
-        for leg in [Some(&mut self.legs.primary), self.legs.secondary.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            // errors are logged per leg, a failing leg never stops the other one
-            changes[leg.leg.index()] = leg.send(packet).map(|up| (leg.leg, up));
-        }
+        // errors are logged per leg, a failing leg never stops the other one
+        let changes = send_on_legs(&mut self.legs, &self.rtp_buffer[..len]);
 
         let post_send = self.clock.current_time();
 
@@ -365,6 +448,9 @@ impl Sender {
         Ok(())
     }
 }
+
+/// How long a leg may fail to send packets before it is reported as down.
+const LEG_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// How long to wait for space in the socket's send buffer before a packet is dropped. The buffer fills up
 /// when a large burst of packets is due at once, e.g. after the audio source fell behind; the network

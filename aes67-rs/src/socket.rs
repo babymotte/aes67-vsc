@@ -29,7 +29,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket},
     num::NonZeroU32,
     os::fd::AsRawFd,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracing::{info, instrument};
 
@@ -127,41 +127,30 @@ pub fn create_tx_socket(
     Ok(socket.into())
 }
 
-/// Call `send` on the non-blocking `socket`. While it fails because the socket's send buffer is full,
-/// wait until there is space again and retry, for at most `timeout` in total. After that, the
-/// `WouldBlock` error is returned.
-pub(crate) fn send_with_backpressure<T>(
-    socket: &impl AsRawFd,
-    timeout: Duration,
-    mut send: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    let mut deadline = None;
-    loop {
-        match send() {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                let now = Instant::now();
-                let deadline = *deadline.get_or_insert(now + timeout);
-                if now >= deadline {
-                    return Err(e);
-                }
-                wait_writable(socket, deadline - now)?;
-            }
-            res => return res,
-        }
-    }
-}
+/// The most sockets [`wait_writable`] can wait for, one per leg.
+const MAX_WRITABLE_SOCKETS: usize = 2;
 
-/// Wait until `socket` is writable or `timeout` has passed.
-fn wait_writable(socket: &impl AsRawFd, timeout: Duration) -> io::Result<()> {
-    let mut fd = libc::pollfd {
-        fd: socket.as_raw_fd(),
+/// Wait until at least one of the sockets has space in its send buffer or `timeout` has passed. At most
+/// two sockets are supported, so that no allocation is needed.
+pub(crate) fn wait_writable<'a, S: AsRawFd + 'a>(
+    sockets: impl IntoIterator<Item = &'a S>,
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut fds = [libc::pollfd {
+        fd: -1,
         events: libc::POLLOUT,
         revents: 0,
-    };
+    }; MAX_WRITABLE_SOCKETS];
+    let mut count = 0;
+    for socket in sockets {
+        assert!(count < MAX_WRITABLE_SOCKETS, "too many sockets to wait for");
+        fds[count].fd = socket.as_raw_fd();
+        count += 1;
+    }
     // round up, so short timeouts don't turn into busy polling
     let timeout_ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
-    // SAFETY: `fd` is a single valid pollfd that lives for the duration of the call
-    if unsafe { libc::poll(&mut fd, 1, timeout_ms) } < 0 {
+    // SAFETY: the first `count` entries of `fds` are valid pollfds, `fds` lives for the duration of the call
+    if unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout_ms) } < 0 {
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e);
@@ -264,6 +253,7 @@ pub fn create_ipv6_rx_socket(
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::time::Instant;
 
     /// A connected, non-blocking socket pair whose sending end is full.
     fn full_socket_pair() -> (
@@ -283,8 +273,9 @@ mod test {
     }
 
     #[test]
-    fn send_waits_for_space_in_send_buffer() {
-        let (tx, rx) = full_socket_pair();
+    fn waits_until_a_socket_has_space_in_its_send_buffer() {
+        let (full, rx) = full_socket_pair();
+        let (also_full, _also_rx) = full_socket_pair();
         let reader = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             // drain everything, like a network interface sending out the queued packets
@@ -295,30 +286,31 @@ mod test {
         });
 
         let start = Instant::now();
-        let sent = send_with_backpressure(&tx, Duration::from_secs(5), || tx.send(&[1; 1024]));
+        wait_writable([&also_full, &full], Duration::from_secs(5)).expect("waited");
         let elapsed = start.elapsed();
         let _rx = reader.join().expect("reader");
 
-        assert_eq!(sent.expect("sent once there was space"), 1024);
+        assert!(full.send(&[1; 1024]).is_ok());
         assert!(elapsed >= Duration::from_millis(15), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
 
     #[test]
-    fn send_gives_up_when_send_buffer_stays_full() {
-        let (tx, _rx) = full_socket_pair();
+    fn waiting_gives_up_when_send_buffers_stay_full() {
+        let (full, _rx) = full_socket_pair();
 
         let start = Instant::now();
-        let sent = send_with_backpressure(&tx, Duration::from_millis(20), || tx.send(&[1; 1024]));
+        wait_writable([&full], Duration::from_millis(20)).expect("waited");
         let elapsed = start.elapsed();
 
         assert_eq!(
-            sent.expect_err("buffer is full").kind(),
+            full.send(&[1; 1024]).expect_err("buffer is full").kind(),
             io::ErrorKind::WouldBlock
         );
         assert!(elapsed >= Duration::from_millis(20), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
     }
+
     use pnet::datalink;
 
     fn loopback() -> NetworkInterface {
