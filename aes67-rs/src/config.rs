@@ -15,6 +15,8 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#[cfg(feature = "worterbuch")]
+use crate::legs::Leg;
 use crate::{formats::FramesPerSecond, legs::Legs};
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, path::PathBuf, time::Duration};
@@ -122,11 +124,11 @@ impl Config {
         let ptp = wb.get::<PtpMode>(topic!(app_id, "config", "ptp")).await?;
 
         let audio_nic = wb
-            .get::<String>(topic!(app_id, "config", "audio", "nic"))
+            .get::<String>(topic!(app_id, "config", "audio", "nic", Leg::Primary))
             .await?
             .unwrap_or_else(|| "eth0".to_string());
         let secondary_audio_nic = wb
-            .get::<String>(topic!(app_id, "config", "audio", "secondaryNic"))
+            .get::<String>(topic!(app_id, "config", "audio", "nic", Leg::Secondary))
             .await?
             .filter(|it| !it.trim().is_empty());
 

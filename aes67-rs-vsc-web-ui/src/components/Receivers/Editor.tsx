@@ -5,8 +5,6 @@ import {
   transceiverID,
   invalidLinkOffset,
   invalidRtpOffset,
-  invalidIP,
-  invalidPort,
 } from "../../utils";
 import { pDelete, set } from "../../worterbuch";
 import { appName } from "../../vscState";
@@ -15,6 +13,7 @@ import { IoPlay } from "solid-icons/io";
 import { IoStop } from "solid-icons/io";
 import { IoTrash } from "solid-icons/io";
 import { createReceiver, deleteReceiver } from "../../api";
+import { LegEditor, legInvalid, receiverLegFields } from "../Legs";
 
 export default function Editor(props: { receiver: [string, string] }) {
   const [name, setName] = createWbSignal<string, string>(
@@ -33,20 +32,10 @@ export default function Editor(props: { receiver: [string, string] }) {
     "L24",
   );
 
-  const [sourceIP, setSourceIP] = createWbSignal<string, string>(
-    `/config/rx/${transceiverID(props.receiver)}/sourceIP`,
-    "",
-  );
-
-  const [originIP, setOriginIP] = createWbSignal<string, string>(
-    `/config/rx/${transceiverID(props.receiver)}/originIP`,
-    "",
-  );
-
-  const [sourcePort, setSourcePort] = createWbSignal<string, number>(
-    `/config/rx/${transceiverID(props.receiver)}/sourcePort`,
-    "0",
-    [(s) => parseInt(s, 10) || 0, (n) => n.toString()],
+  const primary = receiverLegFields(transceiverID(props.receiver), "primary");
+  const secondary = receiverLegFields(
+    transceiverID(props.receiver),
+    "secondary",
   );
 
   const [linkOffset, setLinkOffset] = createWbSignal<string, number>(
@@ -74,9 +63,8 @@ export default function Editor(props: { receiver: [string, string] }) {
     const invalid =
       invalidChannels(channels()) ||
       invalidSampleFormat(sampleFormat()) ||
-      invalidIP(sourceIP()) ||
-      invalidPort(sourcePort()) ||
-      invalidIP(originIP()) ||
+      legInvalid(primary) ||
+      legInvalid(secondary) ||
       invalidLinkOffset(linkOffset()) ||
       invalidRtpOffset(rtpOffset());
     setConfigInvalid(invalid);
@@ -98,24 +86,6 @@ export default function Editor(props: { receiver: [string, string] }) {
     const input = e.target as HTMLInputElement;
     const newSampleFormat = input.value;
     setSampleFormat(newSampleFormat || "L24");
-  };
-
-  const updateSourceIP = (e: Event) => {
-    const input = e.target as HTMLInputElement;
-    const newSource = input.value;
-    setSourceIP(newSource);
-  };
-
-  const updateSourcePort = (e: Event) => {
-    const input = e.target as HTMLInputElement;
-    const newSource = input.value;
-    setSourcePort(newSource);
-  };
-
-  const updateOriginIP = (e: Event) => {
-    const input = e.target as HTMLInputElement;
-    const newSource = input.value;
-    setOriginIP(newSource);
   };
 
   const updateLinkOffset = (e: Event) => {
@@ -236,45 +206,6 @@ export default function Editor(props: { receiver: [string, string] }) {
         <option value="L24">24 Bit</option>
       </select>
 
-      <label class="key" for="sourceIP">
-        Source IP:
-      </label>
-      <input
-        classList={{ invalid: invalidIP(sourceIP()) }}
-        id="sourceIP"
-        type="text"
-        inputmode="numeric"
-        value={sourceIP()}
-        onChange={updateSourceIP}
-        disabled={running()}
-      />
-
-      <label class="key" for="sourcePort">
-        Source Port:
-      </label>
-      <input
-        classList={{ invalid: invalidPort(sourcePort()) }}
-        id="sourcePort"
-        type="text"
-        inputmode="numeric"
-        value={sourcePort()}
-        onChange={updateSourcePort}
-        disabled={running()}
-      />
-
-      <label class="key" for="originIP">
-        Origin IP:
-      </label>
-      <input
-        classList={{ invalid: invalidIP(originIP()) }}
-        id="originIP"
-        type="text"
-        inputmode="numeric"
-        value={originIP()}
-        onChange={updateOriginIP}
-        disabled={running()}
-      />
-
       <label class="key" for="linkOffset">
         Link Offset:
       </label>
@@ -300,6 +231,9 @@ export default function Editor(props: { receiver: [string, string] }) {
         onChange={updateRtpOffset}
         disabled={running()}
       />
+
+      <LegEditor fields={primary} prefix="Source" disabled={running()} />
+      <LegEditor fields={secondary} prefix="Source" disabled={running()} />
 
       <div class="separator" />
       <button

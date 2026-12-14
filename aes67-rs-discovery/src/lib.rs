@@ -20,7 +20,11 @@ pub mod sap;
 pub mod state_transformers;
 
 use crate::error::{DiscoveryError, DiscoveryResult};
-use aes67_rs::{formats::SessionVersion, receiver::config::SessionInfo};
+use aes67_rs::{
+    formats::SessionVersion,
+    legs::{Leg, Legs},
+    receiver::config::SessionInfo,
+};
 use aes67_rs_sdp::SdpWrapper;
 use sap_rs::Sap;
 use sdp::SessionDescription;
@@ -77,7 +81,7 @@ enum DiscoveryApiMessage {
     },
 
     AnnounceSession {
-        session_info: SessionInfo,
+        session_info: Box<SessionInfo>,
         tx: oneshot::Sender<DiscoveryResult<()>>,
     },
 
@@ -86,7 +90,7 @@ enum DiscoveryApiMessage {
         tx: oneshot::Sender<DiscoveryResult<()>>,
     },
     StartSapDiscovery {
-        iface_name: String,
+        nics: Legs<String>,
         tx: oneshot::Sender<Result<(), DiscoveryError>>,
     },
 }
@@ -112,7 +116,10 @@ impl DiscoveryApi {
     pub async fn announce_session(&self, session_info: SessionInfo) -> DiscoveryResult<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(DiscoveryApiMessage::AnnounceSession { session_info, tx })
+            .send(DiscoveryApiMessage::AnnounceSession {
+                session_info: Box::new(session_info),
+                tx,
+            })
             .await
             .ok();
         rx.await?
@@ -127,10 +134,12 @@ impl DiscoveryApi {
         rx.await?
     }
 
-    pub async fn start_sap_discovery(&self, iface_name: String) -> DiscoveryResult<()> {
+    /// Start SAP on the audio network interfaces. Sessions are discovered on all of them and announced on
+    /// the ones they have a leg on.
+    pub async fn start_sap_discovery(&self, nics: Legs<String>) -> DiscoveryResult<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(DiscoveryApiMessage::StartSapDiscovery { iface_name, tx })
+            .send(DiscoveryApiMessage::StartSapDiscovery { nics, tx })
             .await
             .ok();
         rx.await?
@@ -142,7 +151,7 @@ struct ApiActor {
     api_rx: mpsc::Receiver<DiscoveryApiMessage>,
     app_id: String,
     wb: Worterbuch,
-    sap: Option<Sap>,
+    sap: Option<Legs<Sap>>,
     pending_sessions: HashMap<SessionVersion, SessionInfo>,
 }
 
@@ -183,15 +192,6 @@ fn start_state_transformers(subsys: &Subsystem, app_idc: String, wbc: Worterbuch
     });
 }
 
-async fn start_sap_discovery(
-    subsys: &Subsystem,
-    app_id: String,
-    wb: Worterbuch,
-    iface_name: &str,
-) -> DiscoveryResult<Sap> {
-    sap::start_discovery(subsys, app_id, wb, iface_name).await
-}
-
 impl ApiActor {
     async fn run(mut self) -> DiscoveryResult<()> {
         loop {
@@ -210,13 +210,13 @@ impl ApiActor {
                 tx.send(self.fetch_session_info(session_id).await).ok();
             }
             DiscoveryApiMessage::AnnounceSession { session_info, tx } => {
-                tx.send(self.announce_session(session_info).await).ok();
+                tx.send(self.announce_session(*session_info).await).ok();
             }
             DiscoveryApiMessage::RevokeSession { session_id, tx } => {
                 tx.send(self.revoke_session(session_id).await).ok();
             }
-            DiscoveryApiMessage::StartSapDiscovery { iface_name, tx } => {
-                tx.send(self.start_sap_discovery(&iface_name).await).ok();
+            DiscoveryApiMessage::StartSapDiscovery { nics, tx } => {
+                tx.send(self.start_sap_discovery(nics).await).ok();
             }
         }
         Ok(())
@@ -234,10 +234,8 @@ impl ApiActor {
             session_info.id.id, session_info.id.version
         );
 
-        let sd = SessionDescription::from(&session_info);
-
         if let Some(sap) = &self.sap {
-            sap.announce_session(sd).await?;
+            announce(sap, &session_info).await?;
         } else {
             info!("SAP discovery not running, storing session for later announcement");
             self.pending_sessions
@@ -250,8 +248,10 @@ impl ApiActor {
     async fn revoke_session(&mut self, session_id: u64) -> Result<(), DiscoveryError> {
         info!("Revoking session {}", session_id);
 
-        if let Some(sap) = &mut self.sap {
-            sap.delete_session(session_id).await?;
+        if let Some(sap) = &self.sap {
+            for (_, sap) in sap.iter() {
+                sap.delete_session(session_id).await?;
+            }
         } else {
             info!("SAP discovery not running, cannot revoke session");
             self.pending_sessions.remove(&session_id);
@@ -260,26 +260,51 @@ impl ApiActor {
         Ok(())
     }
 
-    async fn start_sap_discovery(&mut self, iface_name: &str) -> Result<(), DiscoveryError> {
+    async fn start_sap_discovery(&mut self, nics: Legs<String>) -> Result<(), DiscoveryError> {
         if self.sap.is_some() {
             return Err(DiscoveryError::SapAlreadyRunning);
         }
 
-        let sap = start_sap_discovery(
+        let primary = sap::start_discovery(
             &self.subsys,
             self.app_id.clone(),
             self.wb.clone(),
-            iface_name,
+            Leg::Primary,
+            &nics.primary,
         )
         .await?;
+        let secondary = match &nics.secondary {
+            Some(nic) => Some(
+                sap::start_discovery(
+                    &self.subsys,
+                    self.app_id.clone(),
+                    self.wb.clone(),
+                    Leg::Secondary,
+                    nic,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let sap = Legs { primary, secondary };
 
         for (_, session_info) in self.pending_sessions.drain() {
-            let sd = SessionDescription::from(&session_info);
-            sap.announce_session(sd).await?;
+            announce(&sap, &session_info).await?;
         }
 
         self.sap = Some(sap);
 
         Ok(())
     }
+}
+
+/// Announce a session on the networks it has a leg on.
+async fn announce(sap: &Legs<Sap>, session_info: &SessionInfo) -> DiscoveryResult<()> {
+    let sd = SessionDescription::from(session_info);
+    for (leg, sap) in sap.iter() {
+        if session_info.legs.get(leg).is_some() {
+            sap.announce_session(sd.clone()).await?;
+        }
+    }
+    Ok(())
 }

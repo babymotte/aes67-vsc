@@ -74,11 +74,12 @@ export default function VSC() {
   const [pnics, setPNics] = createSignal<string[]>([]);
   createEffect(() => {
     const ifaces = availableNics();
-    const anic = audioNic();
     const newNics = [...ifaces];
-    if (anic && !newNics.includes(anic)) {
-      console.log("adding known anic", anic);
-      newNics.push(anic);
+    for (const anic of [audioNic(), secondaryAudioNic()]) {
+      if (anic && !newNics.includes(anic)) {
+        console.log("adding known anic", anic);
+        newNics.push(anic);
+      }
     }
     console.log("anics:", ifaces, "=>", newNics);
     setANics(newNics.sort((a, b) => collator.compare(a, b)));
@@ -100,7 +101,12 @@ export default function VSC() {
   const [audioNic, setAudioNic] = createWbSignal<
     string | undefined,
     string | null
-  >(`/config/audio/nic`, undefined);
+  >(`/config/audio/nic/primary`, undefined);
+  // empty if there is no secondary network for redundant (ST 2022-7) streams
+  const [secondaryAudioNic, setSecondaryAudioNic] = createWbSignal<
+    string,
+    string
+  >(`/config/audio/nic/secondary`, "");
   createEffect(() => {
     console.log("audioNic", audioNic());
   });
@@ -133,6 +139,11 @@ export default function VSC() {
     const select = e.target as HTMLSelectElement;
     const nic = select.value;
     setAudioNic(nic);
+  };
+
+  const updateSecondaryAudioNic = (e: Event) => {
+    const select = e.target as HTMLSelectElement;
+    setSecondaryAudioNic(select.value);
   };
 
   const updatePtpMode = (e: Event) => {
@@ -233,6 +244,21 @@ export default function VSC() {
         value={audioNic()}
       >
         <For each={anics()}>
+          {(nic) => <NetworkInterfaceOption nic={nic} />}
+        </For>
+      </select>
+
+      <label class="key" for="secondary-audio-nic">
+        Secondary Multicast Interface (ST 2022-7):
+      </label>
+      <select
+        disabled={running()}
+        id="secondary-audio-nic"
+        on:change={updateSecondaryAudioNic}
+        value={secondaryAudioNic()}
+      >
+        <option value="">None</option>
+        <For each={anics().filter((nic) => nic !== audioNic())}>
           {(nic) => <NetworkInterfaceOption nic={nic} />}
         </For>
       </select>

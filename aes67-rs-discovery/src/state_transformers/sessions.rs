@@ -18,7 +18,7 @@
 use crate::{Session, error::DiscoveryResult};
 use aes67_rs::receiver::config::SessionInfo;
 use std::{
-    collections::{BTreeSet, HashMap, hash_map::Entry},
+    collections::{HashMap, hash_map::Entry},
     time::Duration,
 };
 use tokio::{select, sync::mpsc};
@@ -35,7 +35,7 @@ pub async fn start(
 
     let (all_sessions, _) = worterbuch_client
         .psubscribe::<Session>(
-            topic![instance_name, "discovery", "sap", "?", "?"],
+            topic![instance_name, "discovery", "sap", "?", "?", "?"],
             true,
             false,
             false,
@@ -56,9 +56,13 @@ pub async fn start(
     Ok(())
 }
 
+/// The announcements of each session, by the key they were stored under. The same session may be announced
+/// under several keys, e.g. by a redundant sender on both networks.
+type Announcements = HashMap<String, Session>;
+
 struct ProcessLoop {
     worterbuch_client: Worterbuch,
-    sessions_by_id: HashMap<u64, BTreeSet<Session>>,
+    sessions_by_id: HashMap<u64, Announcements>,
     instance_name: String,
 }
 
@@ -88,7 +92,7 @@ impl ProcessLoop {
         match event {
             TypedPStateEvent::KeyValuePairs(kvps) => {
                 for kvp in kvps {
-                    self.session_added(kvp.value).await?;
+                    self.session_added(kvp.key, kvp.value).await?;
                 }
             }
             TypedPStateEvent::Deleted(kvps) => {
@@ -101,22 +105,52 @@ impl ProcessLoop {
         Ok(())
     }
 
-    async fn session_added(&mut self, session: Session) -> DiscoveryResult<()> {
+    async fn session_added(&mut self, key: String, session: Session) -> DiscoveryResult<()> {
         debug!("Session added: {:?}", session);
 
         let id = session.description.origin.session_id;
+        let announcements = self.sessions_by_id.entry(id).or_default();
+        announcements.insert(key, session);
+        let latest = latest(announcements)
+            .expect("cannot be empty, we just added something")
+            .clone();
+        self.publish(id, &latest).await
+    }
 
-        let sessions = self.sessions_by_id.entry(id).or_default();
-        sessions.retain(|e| {
-            e.description.origin.session_version != session.description.origin.session_version
-        });
-        sessions.insert(session);
+    async fn session_removed(&mut self, key: String, session: Session) -> DiscoveryResult<()> {
+        debug!("Session removed: {:?}", session);
 
-        let latest = sessions
-            .iter()
-            .next()
-            .expect("cannot be empty, we just added something");
+        let id = session.description.origin.session_id;
 
+        let Entry::Occupied(mut e) = self.sessions_by_id.entry(id) else {
+            return Ok(());
+        };
+        let announcements = e.get_mut();
+        announcements.remove(&key);
+
+        match latest(announcements).cloned() {
+            Some(latest) => self.publish(id, &latest).await?,
+            None => {
+                e.remove();
+                self.worterbuch_client
+                    .delete_async(topic!(self.instance_name, "discovery", "sessions", id))
+                    .await?;
+                self.worterbuch_client
+                    .delete_async(topic!(
+                        self.instance_name,
+                        "discovery",
+                        "sessions",
+                        id,
+                        "name"
+                    ))
+                    .await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn publish(&self, id: u64, latest: &Session) -> DiscoveryResult<()> {
         self.worterbuch_client
             .set_async(
                 topic!(self.instance_name, "discovery", "sessions", id),
@@ -147,73 +181,71 @@ impl ProcessLoop {
 
         Ok(())
     }
+}
 
-    async fn session_removed(&mut self, _key: String, session: Session) -> DiscoveryResult<()> {
-        debug!("Session removed: {:?}", session);
+/// The announcement with the highest session version; the most recent one if several have the same version.
+fn latest(announcements: &Announcements) -> Option<&Session> {
+    announcements.values().max_by_key(|it| {
+        (
+            it.description.origin.session_version,
+            std::cmp::Reverse(*it),
+        )
+    })
+}
 
-        let id = session.description.origin.session_id;
+#[cfg(test)]
+mod test {
+    use super::*;
+    use aes67_rs_sdp::SdpWrapper;
+    use sdp::SessionDescription;
+    use std::{
+        io::Cursor,
+        time::{Duration, SystemTime},
+    };
 
-        if let Entry::Occupied(mut e) = self.sessions_by_id.entry(id) {
-            let sessions = e.get_mut();
-            sessions.retain(|e| {
-                e.description.origin.session_version != session.description.origin.session_version
-            });
-
-            match sessions.iter().next() {
-                Some(latest) => {
-                    self.worterbuch_client
-                        .set_async(
-                            topic!(self.instance_name, "discovery", "sessions", id),
-                            &latest.description,
-                        )
-                        .await?;
-
-                    self.worterbuch_client
-                        .set_async(
-                            topic!(self.instance_name, "discovery", "sessions", id, "name"),
-                            &latest.description.session_name,
-                        )
-                        .await?;
-
-                    match SessionInfo::try_from(&latest.description.0) {
-                        Ok(session) => {
-                            self.worterbuch_client
-                                .set_async(
-                                    topic!(
-                                        self.instance_name,
-                                        "discovery",
-                                        "sessions",
-                                        id,
-                                        "config"
-                                    ),
-                                    session,
-                                )
-                                .await?;
-                        }
-                        Err(err) => warn!(
-                            "Failed to convert SessionDescription to SessionInfo: {}",
-                            err
-                        ),
-                    }
-                }
-                None => {
-                    self.worterbuch_client
-                        .delete_async(topic!(self.instance_name, "discovery", "sessions", id))
-                        .await?;
-                    self.worterbuch_client
-                        .delete_async(topic!(
-                            self.instance_name,
-                            "discovery",
-                            "sessions",
-                            id,
-                            "name"
-                        ))
-                        .await?;
-                    e.remove();
-                }
-            }
+    fn session(version: u64, age_secs: u64) -> Session {
+        let sdp = format!(
+            "v=0\r\no=- 1 {version} IN IP4 10.0.0.1\r\ns=test\r\nt=0 0\r\nm=audio 5004 RTP/AVP 98\r\n"
+        );
+        Session {
+            description: SdpWrapper(
+                SessionDescription::unmarshal(&mut Cursor::new(sdp)).expect("valid SDP"),
+            ),
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 - age_secs),
         }
+    }
 
-        Ok(())
+    fn version(session: Option<&Session>) -> Option<u64> {
+        session.map(|it| it.description.origin.session_version)
+    }
+
+    #[test]
+    fn highest_version_wins_regardless_of_age() {
+        let mut announcements = Announcements::new();
+        announcements.insert("primary".to_owned(), session(2, 10));
+        announcements.insert("secondary".to_owned(), session(1, 0));
+        assert_eq!(version(latest(&announcements)), Some(2));
+    }
+
+    #[test]
+    fn newest_announcement_wins_within_a_version() {
+        let mut announcements = Announcements::new();
+        announcements.insert("primary".to_owned(), session(1, 10));
+        announcements.insert("secondary".to_owned(), session(1, 0));
+        assert_eq!(
+            latest(&announcements).map(|it| it.timestamp),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
+        );
+    }
+
+    #[test]
+    fn session_survives_losing_one_of_two_announcements() {
+        let mut announcements = Announcements::new();
+        announcements.insert("primary".to_owned(), session(1, 0));
+        announcements.insert("secondary".to_owned(), session(1, 0));
+        announcements.remove("secondary");
+        assert_eq!(version(latest(&announcements)), Some(1));
+        announcements.remove("primary");
+        assert_eq!(version(latest(&announcements)), None);
     }
 }

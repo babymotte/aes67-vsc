@@ -389,9 +389,8 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         let audio_nics = config.audio.nic.clone().try_map(find_nic_with_name)?;
 
-        // TODO also discover sessions announced on the secondary network
         self.discovery
-            .start_sap_discovery(config.audio.nic.primary.clone())
+            .start_sap_discovery(config.audio.nic.clone())
             .await?;
 
         let vsc_api = VirtualSoundCardApi::new(
@@ -561,7 +560,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             let mut legs = Legs::single(SenderLeg {
                 target: SocketAddr::new(primary, port),
             });
-            if self.secondary_audio_nic_name().await?.is_some()
+            if self.audio_nic_name(Leg::Secondary).await?.is_some()
                 && let Some(secondary) = self
                     .get_free_multicast_address(id, Leg::Secondary, &[primary])
                     .await?
@@ -898,40 +897,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             sample_rate,
             frame_format,
         };
-        let target_ip = self
-            .config_param::<String>(
-                topic!(
-                    self.app_id,
-                    "config",
-                    "tx",
-                    id,
-                    "destination",
-                    "primary",
-                    "ip"
-                ),
-                "sender destination IP not configured",
-            )
-            .await?
-            .parse()?;
-        let target_port = self
-            .config_param(
-                topic!(
-                    self.app_id,
-                    "config",
-                    "tx",
-                    id,
-                    "destination",
-                    "primary",
-                    "port"
-                ),
-                "sender destination port not configured",
-            )
-            .await?;
         let legs = Legs {
-            primary: SenderLeg {
-                target: SocketAddr::new(target_ip, target_port),
-            },
-            secondary: self.fetch_secondary_sender_leg(id).await?,
+            primary: self.fetch_sender_leg(id, Leg::Primary).await?.ok_or(
+                VscApiError::SenderConfigIncomplete("sender destination not configured"),
+            )?,
+            secondary: self.fetch_sender_leg(id, Leg::Secondary).await?,
         };
         let payload_type = self
             .config_param(
@@ -986,53 +956,27 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 )
                 .await?;
         }
-        if let Some(Legs {
-            primary: ReceiverLeg { source, origin_ip },
-            ..
-        }) = &config.legs
-        {
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "sourceIP"),
-                    source.ip().to_string(),
-                )
-                .await?;
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "sourcePort"),
-                    source.port(),
-                )
-                .await?;
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "originIP"),
-                    origin_ip.to_string(),
-                )
-                .await?;
-        }
-        if let Some(Legs {
-            secondary: Some(ReceiverLeg { source, origin_ip }),
-            ..
-        }) = &config.legs
-        {
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "secondarySourceIP"),
-                    source.ip().to_string(),
-                )
-                .await?;
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "secondarySourcePort"),
-                    source.port(),
-                )
-                .await?;
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "secondaryOriginIP"),
-                    origin_ip.to_string(),
-                )
-                .await?;
+        if let Some(legs) = &config.legs {
+            for (leg, ReceiverLeg { source, origin_ip }) in legs.iter() {
+                self.wb
+                    .set_async(
+                        topic!(self.app_id, "config", "rx", id, "source", leg, "ip"),
+                        source.ip().to_string(),
+                    )
+                    .await?;
+                self.wb
+                    .set_async(
+                        topic!(self.app_id, "config", "rx", id, "source", leg, "port"),
+                        source.port(),
+                    )
+                    .await?;
+                self.wb
+                    .set_async(
+                        topic!(self.app_id, "config", "rx", id, "source", leg, "origin"),
+                        origin_ip.to_string(),
+                    )
+                    .await?;
+            }
         }
         if let Some(link_offset) = &config.link_offset {
             self.wb
@@ -1095,20 +1039,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             sample_rate,
             frame_format,
         };
-        let source_ip = self
-            .config_param::<String>(
-                topic!(self.app_id, "config", "rx", id, "sourceIP"),
-                "receiver source IP not configured",
-            )
-            .await?
-            .parse()?;
-        let source_port = self
-            .config_param(
-                topic!(self.app_id, "config", "rx", id, "sourcePort"),
-                "receiver source port not configured",
-            )
-            .await?;
-        let source = SocketAddr::new(source_ip, source_port);
         let channel_labels = self
             .config_param(
                 topic!(self.app_id, "config", "rx", id, "channelLabels"),
@@ -1135,14 +1065,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             )
             .await?;
 
-        let origin_ip = self
-            .config_param::<String>(
-                topic!(self.app_id, "config", "rx", id, "originIP"),
-                "receiver origin IP not configured",
-            )
-            .await?
-            .parse()?;
-
         let config = ReceiverConfig {
             id,
             audio_format,
@@ -1152,16 +1074,18 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             link_offset,
             rtp_offset,
             legs: Legs {
-                primary: ReceiverLeg { source, origin_ip },
-                secondary: self.fetch_secondary_receiver_leg(id).await?,
+                primary: self.fetch_receiver_leg(id, Leg::Primary).await?.ok_or(
+                    VscApiError::ReceiverConfigIncomplete("receiver source not configured"),
+                )?,
+                secondary: self.fetch_receiver_leg(id, Leg::Secondary).await?,
             },
         };
         Ok(config)
     }
 
-    /// The secondary leg of a redundant sender, if all of its parameters are configured.
-    async fn fetch_secondary_sender_leg(&self, id: SessionId) -> VscApiResult<Option<SenderLeg>> {
-        let ip = self
+    /// One leg of a sender, `None` if no destination IP is configured for it.
+    async fn fetch_sender_leg(&self, id: SessionId, leg: Leg) -> VscApiResult<Option<SenderLeg>> {
+        let Some(ip) = self
             .wb
             .get::<String>(topic!(
                 self.app_id,
@@ -1169,65 +1093,55 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 "tx",
                 id,
                 "destination",
-                Leg::Secondary,
+                leg,
                 "ip"
             ))
-            .await?;
-        let port = self
-            .wb
-            .get::<u16>(topic!(
-                self.app_id,
-                "config",
-                "tx",
-                id,
-                "destination",
-                Leg::Secondary,
-                "port"
-            ))
-            .await?;
-        let (Some(ip), Some(port)) = (ip, port) else {
+            .await?
+            .filter(|it| !it.trim().is_empty())
+        else {
             return Ok(None);
         };
-        if ip.trim().is_empty() {
-            return Ok(None);
-        }
+        let port = self
+            .config_param(
+                topic!(self.app_id, "config", "tx", id, "destination", leg, "port"),
+                "sender destination port not configured",
+            )
+            .await?;
         Ok(Some(SenderLeg {
             target: SocketAddr::new(ip.parse()?, port),
         }))
     }
 
-    /// The secondary leg of a redundant receiver, if all of its parameters are configured.
-    async fn fetch_secondary_receiver_leg(
+    /// One leg of a receiver, `None` if no source IP is configured for it.
+    async fn fetch_receiver_leg(
         &self,
         id: SessionId,
+        leg: Leg,
     ) -> VscApiResult<Option<ReceiverLeg>> {
-        let ip = self
+        let Some(ip) = self
             .wb
-            .get::<String>(topic!(self.app_id, "config", "rx", id, "secondarySourceIP"))
-            .await?;
-        let port = self
-            .wb
-            .get::<u16>(topic!(
-                self.app_id,
-                "config",
-                "rx",
-                id,
-                "secondarySourcePort"
-            ))
-            .await?;
-        let origin_ip = self
-            .wb
-            .get::<String>(topic!(self.app_id, "config", "rx", id, "secondaryOriginIP"))
-            .await?;
-        let (Some(ip), Some(port), Some(origin_ip)) = (ip, port, origin_ip) else {
+            .get::<String>(topic!(self.app_id, "config", "rx", id, "source", leg, "ip"))
+            .await?
+            .filter(|it| !it.trim().is_empty())
+        else {
             return Ok(None);
         };
-        if ip.trim().is_empty() || origin_ip.trim().is_empty() {
-            return Ok(None);
-        }
+        let port = self
+            .config_param(
+                topic!(self.app_id, "config", "rx", id, "source", leg, "port"),
+                "receiver source port not configured",
+            )
+            .await?;
+        let origin_ip = self
+            .config_param::<String>(
+                topic!(self.app_id, "config", "rx", id, "source", leg, "origin"),
+                "receiver origin IP not configured",
+            )
+            .await?
+            .parse()?;
         Ok(Some(ReceiverLeg {
             source: SocketAddr::new(ip.parse()?, port),
-            origin_ip: origin_ip.parse()?,
+            origin_ip,
         }))
     }
 
@@ -1251,13 +1165,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         let id = config.id;
         let version = self.session_version(config.id).await?.unwrap_or(1);
 
-        let iface_name = self
-            .wb
-            .get::<String>(topic!(self.app_id, "config", "audio", "nic"))
-            .await?
-            .ok_or_else(|| {
-                ConfigError::NoSuchNIC("no multicast audio network interface configured".to_owned())
-            })?;
+        let iface_name = self.audio_nic_name(Leg::Primary).await?.ok_or_else(|| {
+            ConfigError::NoSuchNIC("no multicast audio network interface configured".to_owned())
+        })?;
         let iface = find_nic_with_name(iface_name)?;
         let refclk = self.refclock().await?;
 
@@ -1269,7 +1179,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         };
         let secondary = match &config.legs.secondary {
             Some(SenderLeg { target }) => {
-                let iface_name = self.secondary_audio_nic_name().await?.ok_or_else(|| {
+                let iface_name = self.audio_nic_name(Leg::Secondary).await?.ok_or_else(|| {
                     ConfigError::NoSuchNIC(
                         "redundant sender, but no secondary audio network interface configured"
                             .to_owned(),
@@ -1322,11 +1232,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         Ok(())
     }
 
-    /// The name of the secondary audio network interface, if one is configured.
-    async fn secondary_audio_nic_name(&self) -> ManagementAgentResult<Option<String>> {
+    /// The name of the audio network interface of the given leg, if one is configured.
+    async fn audio_nic_name(&self, leg: Leg) -> ManagementAgentResult<Option<String>> {
         Ok(self
             .wb
-            .get::<String>(topic!(self.app_id, "config", "audio", "secondaryNic"))
+            .get::<String>(topic!(self.app_id, "config", "audio", "nic", leg))
             .await?
             .filter(|it| !it.trim().is_empty()))
     }

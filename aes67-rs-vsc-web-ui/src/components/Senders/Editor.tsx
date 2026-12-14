@@ -1,9 +1,7 @@
 import {
   createWbSignal,
   invalidChannels,
-  invalidIP,
   invalidPacketTime,
-  invalidPort,
   invalidSampleFormat,
   transceiverID,
 } from "../../utils";
@@ -14,6 +12,7 @@ import { IoPlay } from "solid-icons/io";
 import { IoStop } from "solid-icons/io";
 import { IoTrash } from "solid-icons/io";
 import { createSender, deleteSender } from "../../api";
+import { LegEditor, legInvalid, senderLegFields } from "../Legs";
 
 export default function Editor(props: { sender: [string, string] }) {
   const [name, setName] = createWbSignal<string, string>(
@@ -38,16 +37,8 @@ export default function Editor(props: { sender: [string, string] }) {
     [(s) => parseFloat(s) || 1, (n) => n.toString()],
   );
 
-  const [destinationIP, setDestinationIP] = createWbSignal<string, string>(
-    `/config/tx/${transceiverID(props.sender)}/destination/primary/ip`,
-    "",
-  );
-
-  const [destinationPort, setDestinationPort] = createWbSignal<string, number>(
-    `/config/tx/${transceiverID(props.sender)}/destination/primary/port`,
-    "0",
-    [(s) => parseInt(s, 10) || 0, (n) => n.toString()],
-  );
+  const primary = senderLegFields(transceiverID(props.sender), "primary");
+  const secondary = senderLegFields(transceiverID(props.sender), "secondary");
 
   const [channelLabels, setChannelLabels] = createWbSignal<string, string[]>(
     `/config/tx/${transceiverID(props.sender)}/channelLabels`,
@@ -62,8 +53,8 @@ export default function Editor(props: { sender: [string, string] }) {
     const invalid =
       invalidChannels(channels()) ||
       invalidSampleFormat(sampleFormat()) ||
-      invalidIP(destinationIP()) ||
-      invalidPort(destinationPort()) ||
+      legInvalid(primary) ||
+      legInvalid(secondary) ||
       invalidPacketTime(packetTime());
     setConfigInvalid(invalid);
   });
@@ -90,18 +81,6 @@ export default function Editor(props: { sender: [string, string] }) {
     const input = e.target as HTMLSelectElement;
     const newPacketTime = input.value;
     setPacketTime(newPacketTime || "1");
-  };
-
-  const updateDestinationIP = (e: Event) => {
-    const input = e.target as HTMLInputElement;
-    const newDestination = input.value;
-    setDestinationIP(newDestination);
-  };
-
-  const updateDestinationPort = (e: Event) => {
-    const input = e.target as HTMLInputElement;
-    const newDestination = input.value;
-    setDestinationPort(newDestination);
   };
 
   const updateChannelLabels = (e: Event) => {
@@ -227,29 +206,10 @@ export default function Editor(props: { sender: [string, string] }) {
         <option value="0.125">0.125</option>
       </select>
 
-      <label class="key" for="destinationIP">
-        Destination IP:
-      </label>
-      <input
-        classList={{ invalid: invalidIP(destinationIP()) }}
-        id="destinationIP"
-        type="text"
-        inputmode="numeric"
-        value={destinationIP()}
-        onChange={updateDestinationIP}
-        disabled={running()}
-      />
-
-      <label class="key" for="destinationPort">
-        Destination Port:
-      </label>
-      <input
-        classList={{ invalid: invalidPort(destinationPort()) }}
-        id="destinationPort"
-        type="text"
-        inputmode="numeric"
-        value={destinationPort()}
-        onChange={updateDestinationPort}
+      <LegEditor fields={primary} prefix="Destination" disabled={running()} />
+      <LegEditor
+        fields={secondary}
+        prefix="Destination"
         disabled={running()}
       />
 
