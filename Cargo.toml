@@ -13,11 +13,11 @@ resolver = "3"
 
 [workspace.dependencies]
 # Workspace-internal crates
-aes67-rs = { version = "1.0.0", path = "aes67-rs" }
-aes67-rs-discovery = { version = "1.0.0", path = "aes67-rs-discovery" }
-aes67-rs-sdp = { version = "1.0.0", path = "aes67-rs-sdp" }
-aes67-rs-vsc-management-agent = { version = "1.0.0", path = "aes67-rs-vsc-management-agent" }
-ptp-management = { version = "1.0.0", path = "ptp-management" }
+aes67-rs = { version = "2.0.0", path = "aes67-rs" }
+aes67-rs-discovery = { version = "2.0.0", path = "aes67-rs-discovery" }
+aes67-rs-sdp = { version = "2.0.0", path = "aes67-rs-sdp" }
+aes67-rs-vsc-management-agent = { version = "2.0.0", path = "aes67-rs-vsc-management-agent" }
+ptp-management = { version = "2.0.0", path = "ptp-management" }
 
 # External dependencies
 axum = { version = "0.8", features = ["http2", "ws", "macros"] }

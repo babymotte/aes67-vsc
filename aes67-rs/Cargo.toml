@@ -1,6 +1,6 @@
 [package]
 name = "aes67-rs"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 description = "AES67 compatible RTP stream senders and receivers"
 license = "AGPL-3.0-or-later"
@@ -34,14 +34,26 @@ thiserror = { workspace = true }
 ptp-management = { workspace = true }
 thread-priority = { workspace = true }
 timestamped-socket = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["sync", "rt", "macros", "fs", "net", "time"] }
+tokio = { workspace = true, features = [
+    "sync",
+    "rt",
+    "macros",
+    "fs",
+    "net",
+    "time",
+] }
 tokio-metrics = { workspace = true, optional = true }
 tosub = { workspace = true }
 tracing = { workspace = true }
 worterbuch-client = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
+tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "macros",
+    "time",
+    "test-util",
+] }
 supports-color = { workspace = true }
 tracing-subscriber = { workspace = true }
 timerfd = { workspace = true }
