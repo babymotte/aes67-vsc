@@ -11,7 +11,16 @@ const collator = new Intl.Collator(undefined, {
 });
 
 type PtpConfig = { nic: string | null };
-type PtpMode = "system" | { phc: PtpConfig } | { internal: PtpConfig };
+// the secondary NIC's PHC is used when the primary one fails (ST 2022-7)
+type PhcConfig = PtpConfig & { secondaryNic?: string | null };
+type PtpMode = "system" | { phc: PhcConfig } | { internal: PtpConfig };
+
+function secondaryNicForPtpMode(pm: PtpMode): string {
+  if (typeof pm === "object" && "phc" in pm) {
+    return pm.phc.secondaryNic || "";
+  }
+  return "";
+}
 
 function nicForPtptMode(pm: PtpMode): string | null {
   if (typeof pm === "object" && "phc" in pm) {
@@ -157,7 +166,12 @@ export default function VSC() {
         break;
       }
       case "phc": {
-        const pm = { phc: { nic: ptpNic() || null } };
+        const pm = {
+          phc: {
+            nic: ptpNic() || null,
+            secondaryNic: secondaryNicForPtpMode(ptpMode()) || null,
+          },
+        };
         setPtpMode(pm);
         break;
       }
@@ -174,11 +188,19 @@ export default function VSC() {
     const nic = select.value;
     const pm = ptpMode();
     if (typeof pm === "object" && "phc" in pm) {
-      setPtpMode({ phc: { nic } });
+      setPtpMode({ phc: { ...pm.phc, nic } });
     } else if (typeof pm === "object" && "internal" in pm) {
       setPtpMode({ internal: { nic } });
     }
     setPtpNic(nic);
+  };
+
+  const updatePtpSecondaryNic = (e: Event) => {
+    const select = e.target as HTMLSelectElement;
+    const pm = ptpMode();
+    if (typeof pm === "object" && "phc" in pm) {
+      setPtpMode({ phc: { ...pm.phc, secondaryNic: select.value || null } });
+    }
   };
 
   const [sampleRate, setSampleRate] = createWbSignal<string, number>(
@@ -288,6 +310,21 @@ export default function VSC() {
         value={ptpNic() || undefined}
       >
         <For each={pnics()}>
+          {(nic) => <NetworkInterfaceOption nic={nic} />}
+        </For>
+      </select>
+
+      <label class="key" for="ptp-secondary-nic">
+        Secondary Network Interface (ST 2022-7):
+      </label>
+      <select
+        disabled={running() || valueForPtptMode(ptpMode()) !== "phc"}
+        id="ptp-secondary-nic"
+        on:change={updatePtpSecondaryNic}
+        value={secondaryNicForPtpMode(ptpMode())}
+      >
+        <option value="">None</option>
+        <For each={pnics().filter((nic) => nic !== ptpNic())}>
           {(nic) => <NetworkInterfaceOption nic={nic} />}
         </For>
       </select>

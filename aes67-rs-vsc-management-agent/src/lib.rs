@@ -372,11 +372,25 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         let wb = self.wb.clone();
         let clock_mode = config.ptp.map(|ptp| match ptp {
             PtpMode::System => ClockMode::System,
-            PtpMode::Phc { nic, ptp4l_socket } => ClockMode::Phc {
-                nics: Legs::single(PhcNic {
-                    name: nic,
-                    ptp4l_socket,
-                }),
+            PtpMode::Phc {
+                nic,
+                ptp4l_socket,
+                secondary_nic,
+                secondary_ptp4l_socket,
+            } => ClockMode::Phc {
+                nics: Legs {
+                    primary: PhcNic {
+                        name: nic,
+                        ptp4l_socket,
+                    },
+                    // the web UI stores an empty name for "none"
+                    secondary: secondary_nic
+                        .filter(|it| !it.trim().is_empty())
+                        .map(|name| PhcNic {
+                            name,
+                            ptp4l_socket: secondary_ptp4l_socket,
+                        }),
+                },
                 subsys: &self.subsys,
             },
             PtpMode::Internal { nic } => ClockMode::Internal {

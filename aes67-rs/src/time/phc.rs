@@ -32,8 +32,10 @@
 use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockError, ClockResult},
     formats::FramesPerSecond,
+    legs::{Leg, Legs},
     time::{
         MediaClock, NANOS_PER_SEC, Time, Timestamp,
+        failover::{Health, LegView, STABLE_SAMPLES, Selector, health},
         ptp4l::{ExpectedInterface, PtpStatus, spawn_monitor},
         to_media_time,
     },
@@ -41,19 +43,19 @@ use crate::{
 use libc::clockid_t;
 use std::{
     collections::VecDeque,
-    fs::File,
+    fs::{self, File},
     io,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering, fence},
     },
     time::Duration,
 };
 use tokio::{select, sync::watch, time::MissedTickBehavior};
 use tosub::Subsystem;
-use tracing::{error, info, warn};
+use tracing::{debug, info, warn};
 
 /// How often the PHC is sampled.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
@@ -69,118 +71,114 @@ const STEP_THRESHOLD_NS: i64 = 100_000;
 /// Rates further than this from 1.0 are considered measurement errors and ignored.
 const MAX_RATE_DEVIATION: f64 = 0.001;
 
+/// A media clock following a PHC, or one PHC per network for SMPTE ST 2022-7, see
+/// [`failover`](super::failover).
 #[derive(Debug, Clone)]
 pub struct PhcClock {
     sample_rate: FramesPerSecond,
-    phc: Arc<Phc>,
+    source: Arc<PhcSource>,
     ptp_status: watch::Receiver<PtpStatus>,
 }
 
-/// The ptp4l instance synchronizing a PHC.
+/// A PHC to follow: its device, the network interface it belongs to and the management socket of the
+/// ptp4l instance synchronizing it (`None` to look it up by interface name).
 #[derive(Debug, Clone)]
-pub(crate) struct Ptp4lInstance {
-    /// Path of its management socket, if configured; otherwise it is looked up by interface name
-    pub socket: Option<PathBuf>,
-    /// The interface it is expected to run on
+pub(crate) struct PhcDevice {
+    pub path: PathBuf,
     pub interface: ExpectedInterface,
+    pub ptp4l_socket: Option<PathBuf>,
 }
 
 impl PhcClock {
-    /// Open the PHC at `path` (e.g. `/dev/ptp0`) and start tracking it. If `ptp4l` is given, the
-    /// status of the PTP daemon is monitored through its management socket.
+    /// Open the PHCs and start tracking them. The status of the ptp4l instances synchronizing them is
+    /// monitored through their management sockets.
     pub(crate) fn open(
         subsys: &Subsystem,
-        path: impl AsRef<Path>,
+        devices: Legs<PhcDevice>,
         sample_rate: FramesPerSecond,
-        ptp4l: Option<Ptp4lInstance>,
     ) -> ClockCreationResult<Self> {
-        let path = path.as_ref();
-        let phc = Arc::new(Phc::open(path)?);
+        let phcs = devices
+            .as_ref()
+            .try_map(|device| Phc::open(&device.path, device.interface.name.clone()))?;
+        let model = PublishedModel::new(phcs.primary.model());
+        let source = Arc::new(PhcSource {
+            phcs,
+            model,
+            tracking: AtomicBool::new(true),
+        });
 
-        info!("Starting PHC clock sync task for {} …", path.display());
-        // the task only holds a weak reference, so it ends once no clock uses this PHC anymore
-        let sync_phc = Arc::downgrade(&phc);
-        let phc_path = phc.path.clone();
-        subsys.spawn(
-            format!("phc-clock-sync-{}", path.display()),
-            move |s| async move {
-                let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
-                interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                let mut failing = false;
+        let trackers = devices.map(|device| LegTracker {
+            stable_samples: STABLE_SAMPLES,
+            health: Health::Usable,
+            ptp_status: spawn_monitor(
+                subsys,
+                device.ptp4l_socket,
+                device.interface,
+                Arc::downgrade(&source),
+            ),
+        });
+        let (status_tx, ptp_status) = watch::channel(PtpStatus::Unknown);
 
-                loop {
-                    select! {
-                        _ = s.shutdown_requested() => break,
-                        _ = interval.tick() => {},
-                    }
+        let name = source
+            .phcs
+            .iter()
+            .map(|(_, phc)| phc.path.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
+        info!("Starting PHC clock sync task for {name} …");
+        // the task only holds a weak reference, so it ends once no clock uses these PHCs anymore
+        let sync_source = Arc::downgrade(&source);
+        subsys.spawn(format!("phc-clock-sync-{name}"), move |s| async move {
+            let mut interval = tokio::time::interval(SAMPLE_INTERVAL);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut sync = SyncTask {
+                source: sync_source,
+                trackers,
+                selector: Selector::default(),
+                status_tx,
+                agreement: None,
+            };
 
-                    let Some(phc) = sync_phc.upgrade() else {
-                        info!("PHC {phc_path} is no longer in use, stopping sync task.");
-                        break;
-                    };
-
-                    match phc.sync() {
-                        Ok(Some(step)) => {
-                            warn!("PHC {phc_path} was stepped by {step} ns.")
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            if !failing {
-                                error!("Failed to sample PHC {phc_path}: {e}");
-                            }
-                            failing = true;
-                            continue;
-                        }
-                    }
-
-                    if failing {
-                        info!("Sampling PHC {phc_path} works again.");
-                        failing = false;
-                    }
+            loop {
+                select! {
+                    _ = s.shutdown_requested() => break,
+                    _ = interval.tick() => {},
                 }
-
-                if let Some(phc) = sync_phc.upgrade() {
-                    phc.tracking.store(false, Ordering::Release);
+                if !sync.tick() {
+                    info!("PHCs {name} are no longer in use, stopping sync task.");
+                    break;
                 }
-
-                Ok::<(), ClockError>(())
-            },
-        );
-
-        let ptp_status = match ptp4l {
-            Some(ptp4l) => {
-                spawn_monitor(subsys, ptp4l.socket, ptp4l.interface, Arc::downgrade(&phc))
             }
-            None => {
-                watch::channel(PtpStatus::Unavailable {
-                    reason: "PTP daemon is not monitored".to_owned(),
-                })
-                .1
+
+            if let Some(source) = sync.source.upgrade() {
+                source.tracking.store(false, Ordering::Release);
             }
-        };
+
+            Ok::<(), ClockError>(())
+        });
 
         Ok(Self {
             sample_rate,
-            phc,
+            source,
             ptp_status,
         })
     }
 
-    /// The status of the PTP daemon synchronizing the PHC.
+    /// The status of the PTP daemon synchronizing the PHC currently followed.
     pub fn ptp_status(&self) -> watch::Receiver<PtpStatus> {
         self.ptp_status.clone()
     }
 
-    /// Whether the PHC is still being tracked. Once the sync task has stopped (e.g. because its
+    /// Whether the PHCs are still being tracked. Once the sync task has stopped (e.g. because its
     /// subsystem was shut down), the clock keeps extrapolating from the last sample but no longer
     /// follows rate changes or steps of the PHC.
     pub fn is_tracking(&self) -> bool {
-        self.phc.tracking.load(Ordering::Acquire)
+        self.source.tracking.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     pub(super) fn shares_phc_with(&self, other: &PhcClock) -> bool {
-        Arc::ptr_eq(&self.phc, &other.phc)
+        Arc::ptr_eq(&self.source, &other.source)
     }
 }
 
@@ -188,7 +186,7 @@ impl MediaClock for PhcClock {
     fn current_time(&mut self) -> ClockResult<Time> {
         let raw = clock_ns(libc::CLOCK_MONOTONIC_RAW)?;
         let system = clock_ns(libc::CLOCK_MONOTONIC)?;
-        let ptp_time = to_timestamp(self.phc.model.load().extrapolate(raw));
+        let ptp_time = to_timestamp(self.source.model.load().extrapolate(raw));
         Ok(Time {
             media_time: to_media_time(ptp_time, self.sample_rate),
             ptp_time,
@@ -197,15 +195,191 @@ impl MediaClock for PhcClock {
     }
 }
 
+/// The PHCs of a clock and the model readers extrapolate from, which follows the selected PHC.
+struct PhcSource {
+    phcs: Legs<Phc>,
+    model: PublishedModel,
+    tracking: AtomicBool,
+}
+
+impl std::fmt::Debug for PhcSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PhcSource")
+            .field("phcs", &self.phcs)
+            .finish()
+    }
+}
+
+/// What the sync task keeps per PHC.
+struct LegTracker {
+    /// Consecutive samples without a step.
+    stable_samples: u32,
+    health: Health,
+    ptp_status: watch::Receiver<PtpStatus>,
+}
+
+struct SyncTask {
+    source: Weak<PhcSource>,
+    trackers: Legs<LegTracker>,
+    selector: Selector,
+    status_tx: watch::Sender<PtpStatus>,
+    /// Whether the PHCs agreed at the last comparison.
+    agreement: Option<bool>,
+}
+
+impl SyncTask {
+    /// Sample all PHCs, select the one to follow and publish its model. Returns `false` once the PHCs are
+    /// no longer in use.
+    fn tick(&mut self) -> bool {
+        let Some(source) = self.source.upgrade() else {
+            return false;
+        };
+        let now_raw = match clock_ns(libc::CLOCK_MONOTONIC_RAW) {
+            Ok(it) => it,
+            Err(e) => {
+                warn!("Could not read CLOCK_MONOTONIC_RAW: {e}");
+                return true;
+            }
+        };
+
+        let primary = self.assess(Leg::Primary, &source.phcs.primary);
+        let secondary = match (&source.phcs.secondary, self.trackers.secondary.is_some()) {
+            (Some(phc), true) => Some(self.assess(Leg::Secondary, phc)),
+            _ => None,
+        };
+        let views = Legs { primary, secondary };
+
+        let decision = self.selector.select(now_raw, views);
+
+        if decision.agreement() != self.agreement {
+            match (decision.agreement(), decision.difference_ns) {
+                (Some(false), Some(difference)) => warn!(
+                    "The primary and secondary PHCs differ by {difference} ns. There is no failover to a PHC                      that does not agree with the one in use."
+                ),
+                (Some(true), _) if self.agreement == Some(false) => {
+                    info!("The primary and secondary PHCs agree again.")
+                }
+                _ => {}
+            }
+            // only changes between agreement and disagreement are of interest
+            if decision.agreement().is_some() {
+                self.agreement = decision.agreement();
+            }
+        }
+
+        match decision.selected.and_then(|leg| views.get(leg)) {
+            Some(view) => {
+                if decision.changed {
+                    let jump = view.model.extrapolate(now_raw) as i64
+                        - source.model.load().extrapolate(now_raw) as i64;
+                    let leg = decision.selected.unwrap_or(Leg::Primary);
+                    let phc = source.phcs.get(leg).map(|it| it.path.as_str());
+                    warn!(
+                        "Media clock now follows the PHC {} of the {leg} network interface (time changed by {jump} ns).",
+                        phc.unwrap_or_default()
+                    );
+                }
+                source.model.store(view.model);
+            }
+            None => {
+                if decision.changed {
+                    warn!(
+                        "No PHC can be used, the media clock keeps running on its last rate estimate."
+                    );
+                }
+            }
+        }
+
+        let followed = decision.selected.unwrap_or(Leg::Primary);
+        if let Some(tracker) = self.trackers.get(followed) {
+            let status = tracker.ptp_status.borrow().clone();
+            self.status_tx.send_if_modified(|current| {
+                let changed = *current != status;
+                *current = status;
+                changed
+            });
+        }
+
+        true
+    }
+
+    /// Sample a PHC and assess whether it can be used.
+    fn assess(&mut self, leg: Leg, phc: &Phc) -> LegView {
+        let Some(tracker) = (match leg {
+            Leg::Primary => Some(&mut self.trackers.primary),
+            Leg::Secondary => self.trackers.secondary.as_mut(),
+        }) else {
+            return LegView {
+                model: phc.model(),
+                usable: false,
+            };
+        };
+
+        let sampling = match phc.sync() {
+            Ok(Some(step)) => {
+                if tracker.health == Health::Usable {
+                    warn!("PHC {} was stepped by {step} ns.", phc.path);
+                } else {
+                    debug!("PHC {} was stepped by {step} ns.", phc.path);
+                }
+                tracker.stable_samples = 0;
+                Ok(())
+            }
+            Ok(None) => {
+                tracker.stable_samples = tracker.stable_samples.saturating_add(1);
+                Ok(())
+            }
+            Err(e) => {
+                tracker.stable_samples = 0;
+                Err(e.to_string())
+            }
+        };
+        let health = health(
+            sampling,
+            tracker.stable_samples,
+            link_up(&phc.interface),
+            &tracker.ptp_status.borrow(),
+        );
+        if health != tracker.health {
+            match &health {
+                Health::Usable => info!(
+                    "PHC {} of the {leg} network interface {} can be used again.",
+                    phc.path, phc.interface
+                ),
+                reason => warn!(
+                    "PHC {} of the {leg} network interface {} cannot be used, {reason}.",
+                    phc.path, phc.interface
+                ),
+            }
+            tracker.health = health.clone();
+        }
+
+        LegView {
+            model: phc.model(),
+            usable: health == Health::Usable,
+        }
+    }
+}
+
+/// Whether the network interface has a link, `None` if that is unknown.
+fn link_up(interface: &str) -> Option<bool> {
+    match fs::read_to_string(format!("/sys/class/net/{interface}/carrier")) {
+        Ok(carrier) => Some(carrier.trim() == "1"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        // reading the carrier of an interface that is down fails with EINVAL
+        Err(_) => Some(false),
+    }
+}
+
 /// An open PHC device and the model used to extrapolate its time.
 struct Phc {
     path: String,
+    /// The network interface the PHC belongs to.
+    interface: String,
     /// Kept open for as long as the clock is in use, `clock_id` refers to it.
     _file: File,
     clock_id: clockid_t,
-    model: PublishedModel,
     estimator: std::sync::Mutex<Estimator>,
-    tracking: AtomicBool,
 }
 
 impl std::fmt::Debug for Phc {
@@ -215,7 +389,7 @@ impl std::fmt::Debug for Phc {
 }
 
 impl Phc {
-    fn open(path: &Path) -> ClockCreationResult<Self> {
+    fn open(path: &Path, interface: String) -> ClockCreationResult<Self> {
         let display = path.display().to_string();
         let file = File::open(path)
             .map_err(|e| ClockCreationError::Open(display.clone(), e.to_string()))?;
@@ -228,45 +402,47 @@ impl Phc {
 
         Ok(Self {
             path: display,
+            interface,
             _file: file,
             clock_id,
-            model: PublishedModel::new(estimator.model()),
             estimator: std::sync::Mutex::new(estimator),
-            tracking: AtomicBool::new(true),
         })
     }
 
-    /// Take a new sample and publish the updated model. Returns the size of the step in ns if the PHC
-    /// was stepped since the last sample.
+    /// Take a new sample. Returns the size of the step in ns if the PHC was stepped since the last sample.
     fn sync(&self) -> io::Result<Option<i64>> {
         let sample = sample(self.clock_id)?;
-        let mut estimator = match self.estimator.lock() {
-            Ok(it) => it,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let step = estimator.add(sample);
-        self.model.store(estimator.model());
-        Ok(step)
+        Ok(self.estimator().add(sample))
+    }
+
+    fn model(&self) -> Model {
+        self.estimator().model()
+    }
+
+    fn estimator(&self) -> std::sync::MutexGuard<'_, Estimator> {
+        self.estimator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 /// A PHC time and the `CLOCK_MONOTONIC_RAW` time at which it was read.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Sample {
-    raw_ns: u64,
-    phc_ns: u64,
+pub(super) struct Sample {
+    pub raw_ns: u64,
+    pub phc_ns: u64,
 }
 
 /// Linear model of PHC time as a function of `CLOCK_MONOTONIC_RAW` time.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Model {
-    reference: Sample,
+pub(super) struct Model {
+    pub reference: Sample,
     /// PHC nanoseconds per `CLOCK_MONOTONIC_RAW` nanosecond.
-    rate: f64,
+    pub rate: f64,
 }
 
 impl Model {
-    fn extrapolate(&self, raw_ns: u64) -> u64 {
+    pub fn extrapolate(&self, raw_ns: u64) -> u64 {
         let elapsed = raw_ns as i64 - self.reference.raw_ns as i64;
         let phc = self.reference.phc_ns as i64 + (elapsed as f64 * self.rate).round() as i64;
         phc.max(0) as u64
@@ -538,7 +714,7 @@ mod test {
     #[ignore = "needs a PHC device, set AES67_TEST_PHC"]
     fn phc_tracking_is_accurate() {
         let path = std::env::var("AES67_TEST_PHC").expect("AES67_TEST_PHC is set");
-        let phc = Phc::open(Path::new(&path)).expect("PHC opened");
+        let phc = Phc::open(Path::new(&path), String::new()).expect("PHC opened");
 
         let mut max_error = 0i64;
         for i in 0..50 {
@@ -547,7 +723,7 @@ mod test {
             // check half way between two samples, where the extrapolation error is largest
             std::thread::sleep(SAMPLE_INTERVAL / 2);
             let direct = sample(phc.clock_id).expect("direct read");
-            let error = phc.model.load().extrapolate(direct.raw_ns) as i64 - direct.phc_ns as i64;
+            let error = phc.model().extrapolate(direct.raw_ns) as i64 - direct.phc_ns as i64;
             if i >= 30 {
                 max_error = max_error.max(error.abs());
             }

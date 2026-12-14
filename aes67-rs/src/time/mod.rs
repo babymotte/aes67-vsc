@@ -21,6 +21,7 @@
 //! - phc: used with PTP compatible network interfaces in combination with a ptp daemon like ptp4l
 //! - statime: used when PTP is required but there is no external synchronization. Only possible if PTP port is not already used
 
+mod failover;
 mod phc;
 mod ptp4l;
 #[cfg(feature = "statime")]
@@ -34,7 +35,7 @@ use crate::{
     legs::Legs,
     nic::{find_clock_nic_with_name, phc_device_for_interface},
     time::{
-        phc::{PhcClock, Ptp4lInstance},
+        phc::{PhcClock, PhcDevice},
         ptp4l::ExpectedInterface,
     },
 };
@@ -371,17 +372,6 @@ pub fn get_primary_clock(
     Ok(get_clocks(app_name, ptp_mode, sample_rate)?.primary)
 }
 
-/// Get the secondary clock for the given configuration, see [`get_primary_clock`]. Without a redundant
-/// configuration this is the primary clock.
-pub fn get_secondary_clock(
-    app_name: String,
-    ptp_mode: Option<ClockMode>,
-    sample_rate: FramesPerSecond,
-) -> ClockCreationResult<Clock> {
-    let clocks = get_clocks(app_name, ptp_mode, sample_rate)?;
-    Ok(clocks.secondary.unwrap_or(clocks.primary))
-}
-
 fn get_clocks(
     app_name: String,
     ptp_mode: Option<ClockMode>,
@@ -420,9 +410,10 @@ fn create_clocks(
         None | Some(ClockMode::System) => create_system_clock(sample_rate)
             .map(Clock::System)
             .map(Legs::single),
-        Some(ClockMode::Phc { nics, subsys }) => nics.try_map(|nic| {
-            create_phc_clock(subsys, sample_rate, nic.name, nic.ptp4l_socket).map(Clock::Phc)
-        }),
+        // a single clock that fails over between the PHCs
+        Some(ClockMode::Phc { nics, subsys }) => create_phc_clock(subsys, sample_rate, nics)
+            .map(Clock::Phc)
+            .map(Legs::single),
         #[cfg(feature = "statime")]
         Some(ClockMode::Internal { nics, wb }) => {
             let redundant = nics.is_redundant();
@@ -463,23 +454,24 @@ fn create_system_clock(sample_rate: FramesPerSecond) -> ClockCreationResult<Unix
 fn create_phc_clock(
     subsys: &Subsystem,
     sample_rate: FramesPerSecond,
-    nic: String,
-    ptp4l_socket: Option<PathBuf>,
+    nics: Legs<PhcNic>,
 ) -> ClockCreationResult<PhcClock> {
-    info!("Creating new PHC clock on NIC {nic} …");
-    let iface = find_clock_nic_with_name(&nic)?;
-    let Some(path) = phc_device_for_interface(&iface)? else {
-        return Err(ClockCreationError::PtpNotSupported(iface.name.clone()));
-    };
-    let ptp4l = Ptp4lInstance {
-        socket: ptp4l_socket,
-        interface: ExpectedInterface {
-            name: iface.name.clone(),
-            mac: iface.mac.map(|mac| mac.octets()),
-        },
-    };
-    let clock = PhcClock::open(subsys, path, sample_rate, Some(ptp4l))?;
-    Ok(clock)
+    let devices = nics.try_map(|nic| {
+        info!("Creating new PHC clock on NIC {} …", nic.name);
+        let iface = find_clock_nic_with_name(&nic.name)?;
+        let Some(path) = phc_device_for_interface(&iface)? else {
+            return Err(ClockCreationError::PtpNotSupported(iface.name.clone()));
+        };
+        Ok(PhcDevice {
+            path,
+            interface: ExpectedInterface {
+                name: iface.name.clone(),
+                mac: iface.mac.map(|mac| mac.octets()),
+            },
+            ptp4l_socket: nic.ptp4l_socket,
+        })
+    })?;
+    PhcClock::open(subsys, devices, sample_rate)
 }
 
 #[cfg(feature = "statime")]

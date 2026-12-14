@@ -83,6 +83,18 @@ pub enum PtpMode {
         /// ptp4l's default read-only socket.
         #[serde(default, rename = "ptp4lSocket")]
         ptp4l_socket: Option<PathBuf>,
+        /// The network interface of the secondary network for SMPTE ST 2022-7. Its PHC must be
+        /// synchronized to the same grandmaster; the media clock fails over to it when the primary PHC
+        /// cannot be used, e.g. because its link is down.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secondary_nic: Option<String>,
+        /// Management socket of the ptp4l instance synchronizing the secondary PHC, see `ptp4l_socket`.
+        #[serde(
+            default,
+            rename = "secondaryPtp4lSocket",
+            skip_serializing_if = "Option::is_none"
+        )]
+        secondary_ptp4l_socket: Option<PathBuf>,
     },
     #[cfg(feature = "statime")]
     /// Internal mode is used when there is no external PTP daemon running. The application will start its own
