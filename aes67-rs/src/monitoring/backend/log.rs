@@ -187,6 +187,19 @@ fn receiver_state(receivers: &mut HashMap<String, ReceiverLog>, state: ReceiverS
 
 fn receiver_stats(receivers: &mut HashMap<String, ReceiverLog>, stats: ReceiverStatsReport) {
     match stats {
+        ReceiverStatsReport::PacketTimeChanged {
+            receiver,
+            ptime_frames,
+            packet_size,
+        } => {
+            let Some(r) = receivers.get(&receiver) else {
+                return;
+            };
+            info!(
+                "Receiver '{}' ({receiver}) receives {ptime_frames} frame(s) per packet, packet size {packet_size} bytes",
+                r.label
+            );
+        }
         ReceiverStatsReport::LostPackets {
             receiver,
             leg,

@@ -44,6 +44,8 @@ export type ReceiverLegStats = {
 };
 
 export type ReceiverStats = {
+  ptimeFrames?: number;
+  packetSize?: number;
   delay?: Duration;
   networkDelay?: Duration;
   measuredLinkOffsetFrames?: number;
@@ -60,7 +62,11 @@ export type Stream<S> = {
   label?: string;
   running?: boolean;
   stats?: S;
-  config?: { linkOffset?: number; [key: string]: unknown };
+  config?: {
+    linkOffset?: number;
+    audioFormat?: { sampleRate?: number };
+    [key: string]: unknown;
+  };
 };
 
 export type PtpStatus = {

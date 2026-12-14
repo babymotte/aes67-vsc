@@ -632,6 +632,9 @@ mod monitoring {
                 leg,
                 seq,
                 payload_len: rtp.payload().len(),
+                packet_size: rtp.payload_offset()
+                    + rtp.payload().len()
+                    + usize::from(rtp.padding().unwrap_or(0)),
                 ingress_time,
                 playout_time,
                 media_time_at_reception,

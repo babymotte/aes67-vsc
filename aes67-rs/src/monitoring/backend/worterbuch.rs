@@ -74,6 +74,8 @@ struct SenderLegStats {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReceiverStats {
+    ptime_frames: Frames,
+    packet_size: usize,
     clock_offset: u64,
     delay: Delay,
     delays: Vec<Delay>,
@@ -537,8 +539,33 @@ impl ObservabilityActor {
         self.publish_sender_stats(&qualified_id, stats).await;
     }
 
+    /// Change the stats of a receiver and publish what changed.
+    async fn update_receiver_stats(
+        &mut self,
+        qualified_id: String,
+        update: impl FnOnce(&mut ReceiverStats),
+    ) {
+        let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
+            return;
+        };
+        update(&mut receiver.stats);
+        let stats = receiver.stats.clone();
+        self.publish_receiver_stats(&qualified_id, stats).await;
+    }
+
     async fn process_receiver_stats_report(&mut self, report: ReceiverStatsReport) {
         match report {
+            ReceiverStatsReport::PacketTimeChanged {
+                receiver,
+                ptime_frames,
+                packet_size,
+            } => {
+                self.update_receiver_stats(receiver, |stats| {
+                    stats.ptime_frames = ptime_frames;
+                    stats.packet_size = packet_size;
+                })
+                .await;
+            }
             ReceiverStatsReport::MediaClockOffsetChanged { receiver, offset } => {
                 self.receiver_clock_offset_changed(receiver, offset).await;
             }

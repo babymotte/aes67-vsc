@@ -26,6 +26,30 @@ const duration = (value: Duration | undefined) =>
     ? "–"
     : `${value.millis.toFixed(2)} ms (${formatCount(value.frames)} ${value.frames === 1 ? "frame" : "frames"})`;
 
+/** The size of the packets of a stream, as sent or received. */
+function PacketTimeRow(props: {
+  stream: Stream<SenderStats | ReceiverStats> | undefined;
+}) {
+  const stats = () => props.stream?.stats;
+  const text = () => {
+    const frames = stats()?.ptimeFrames;
+    if (!frames) {
+      return "–";
+    }
+    const rate = props.stream?.config?.audioFormat?.sampleRate;
+    const plural = frames === 1 ? "frame" : "frames";
+    const time = rate
+      ? `${Number(((frames * 1000) / rate).toFixed(3))} ms (${formatCount(frames)} ${plural})`
+      : `${formatCount(frames)} ${plural}`;
+    return `${time}, ${formatCount(stats()?.packetSize)} bytes`;
+  };
+  return (
+    <Row label="Packet time">
+      <td>{text()}</td>
+    </Row>
+  );
+}
+
 /** The stream as a whole on the left, its legs on the right. */
 function Panel(props: {
   running: boolean | undefined;
@@ -55,12 +79,7 @@ export function SenderStatus(props: { id: string }) {
       stream={
         <>
           <StatusRow status={senderStatus(sender(), now())} />
-          <Row label="Packet time">
-            <td>
-              {formatCount(stats()?.ptimeFrames)} frames,{" "}
-              {formatCount(stats()?.packetSize)} bytes
-            </td>
-          </Row>
+          <PacketTimeRow stream={sender()} />
           <Row label="Transmit delay">
             <td>
               {fixed(stats()?.transmitDelay?.averageMs, 2, "ms")} (max{" "}
@@ -153,6 +172,7 @@ export function ReceiverStatus(props: { id: string }) {
           <Row label="Playout">
             <td>{stats()?.muted ? "muted" : "playing"}</td>
           </Row>
+          <PacketTimeRow stream={receiver()} />
           <Row label="Link offset">
             <td>
               {fixed(stats()?.measuredLinkOffsetMillis, 2, "ms")} needed,{" "}

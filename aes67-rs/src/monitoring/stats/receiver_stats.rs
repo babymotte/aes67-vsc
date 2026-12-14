@@ -98,6 +98,8 @@ pub struct ReceiverStats {
     buffer_address: Option<crate::buffer::AudioBufferPointer>,
     delays: VecDeque<Delay>,
     packet_counter: u64,
+    ptime_frames: Frames,
+    packet_size: usize,
     /// Per-leg statistics, indexed by [`Leg::index`].
     legs: [LegStats; 2],
     /// The stream as a whole, i.e. the first copy of each packet, whichever leg it arrived on. Stores
@@ -123,6 +125,8 @@ impl ReceiverStats {
             muted: false,
             delays: VecDeque::new(),
             packet_counter: 0,
+            ptime_frames: 0,
+            packet_size: 0,
             legs: [LegStats::new(), LegStats::new()],
             stream: SeqWindow::new(),
             stream_lost: Counter::default(),
@@ -147,10 +151,12 @@ impl ReceiverStats {
                 leg,
                 seq,
                 payload_len,
+                packet_size,
                 ingress_time,
                 playout_time,
                 media_time_at_reception,
             } => {
+                self.process_packet_size(payload_len, packet_size).await;
                 self.process_packet_reception(
                     leg,
                     seq,
@@ -208,6 +214,32 @@ impl ReceiverStats {
         self.config
             .as_ref()
             .is_some_and(|config| config.legs.is_redundant())
+    }
+
+    async fn process_packet_size(&mut self, payload_len: usize, packet_size: usize) {
+        if packet_size == self.packet_size {
+            return;
+        }
+        let Some(config) = &self.config else {
+            return;
+        };
+        let ptime_frames = config.frames_in_buffer(payload_len);
+        debug!(
+            "{}: Packet time changed from {} to {ptime_frames} frames, packet size from {} to {packet_size} bytes",
+            self.id, self.ptime_frames, self.packet_size
+        );
+        self.ptime_frames = ptime_frames;
+        self.packet_size = packet_size;
+        self.tx
+            .send(Report::Stats(StatsReport::Receiver(
+                ReceiverStatsReport::PacketTimeChanged {
+                    receiver: self.id.clone(),
+                    ptime_frames,
+                    packet_size,
+                },
+            )))
+            .await
+            .ok();
     }
 
     async fn process_time_travelling_packet(
@@ -603,5 +635,78 @@ impl ReceiverStats {
             delay,
             delay_usec
         );
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::{
+        buffer::AudioBufferPointer,
+        formats::{AudioFormat, FrameFormat, SampleFormat},
+        legs::Legs,
+        receiver::config::ReceiverLeg,
+    };
+
+    fn config() -> ReceiverConfig {
+        ReceiverConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 2,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            legs: Legs::single(ReceiverLeg {
+                source: ([239, 69, 67, 1], 5004).into(),
+                origin_ip: [192, 168, 1, 1].into(),
+            }),
+            rtp_offset: 0,
+            channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
+            link_offset: "4".parse().expect("valid link offset"),
+            delay_calculation_interval: None,
+        }
+    }
+
+    /// A stereo L24 packet of `frames` frames with a 12 byte RTP header.
+    fn packet(seq: u16, ingress_time: Frames, frames: usize) -> RxStats {
+        RxStats::PacketReceived {
+            leg: Leg::Primary,
+            seq: seq.into(),
+            payload_len: frames * 6,
+            packet_size: 12 + frames * 6,
+            ingress_time,
+            playout_time: ingress_time + 192,
+            media_time_at_reception: ingress_time + 48,
+        }
+    }
+
+    #[tokio::test]
+    async fn packet_time_is_reported_when_it_changes() {
+        let (tx, mut rx) = mpsc::channel(1024);
+        let mut stats = ReceiverStats::new("rx".to_owned(), None, tx);
+        stats
+            .process(RxStats::Started(config(), AudioBufferPointer::new(0, 0)))
+            .await;
+
+        stats.process(packet(0, 48_000, 48)).await;
+        stats.process(packet(1, 48_048, 48)).await;
+        stats.process(packet(2, 48_096, 6)).await;
+        drop(stats);
+
+        let mut changes = Vec::new();
+        while let Some(report) = rx.recv().await {
+            if let Report::Stats(StatsReport::Receiver(ReceiverStatsReport::PacketTimeChanged {
+                ptime_frames,
+                packet_size,
+                ..
+            })) = report
+            {
+                changes.push((ptime_frames, packet_size));
+            }
+        }
+        assert_eq!(changes, [(48, 300), (6, 48)]);
     }
 }

@@ -228,6 +228,12 @@ pub struct TransmitDelay {
 
 #[derive(Debug, Clone)]
 pub enum ReceiverStatsReport {
+    /// The packets received are of a different size than before, e.g. those of the first packet.
+    PacketTimeChanged {
+        receiver: String,
+        ptime_frames: Frames,
+        packet_size: usize,
+    },
     MediaClockOffsetChanged {
         receiver: String,
         offset: u64,
@@ -347,6 +353,8 @@ pub enum RxStats {
         leg: Leg,
         seq: Seq,
         payload_len: usize,
+        /// The size of the whole RTP packet.
+        packet_size: usize,
         ingress_time: Frames,
         playout_time: Frames,
         media_time_at_reception: Frames,
