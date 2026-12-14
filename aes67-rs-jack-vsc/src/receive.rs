@@ -21,7 +21,7 @@ use crate::{
 };
 use aes67_rs::{
     buffer::receiver::ReadResult,
-    formats::{Frames, frames_to_duration},
+    formats::Frames,
     monitoring::Monitoring,
     receiver::{api::ReceiverApi, config::ReceiverConfig},
     time::Clock,
@@ -30,7 +30,6 @@ use jack::{
     AudioOut, Client, ClientOptions, Control, Port, ProcessScope, contrib::ClosureProcessHandler,
 };
 use miette::IntoDiagnostic;
-use std::{thread, time::Instant};
 use tokio::sync::mpsc;
 use tosub::Subsystem;
 #[cfg(debug_assertions)]
@@ -130,8 +129,6 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
         return Control::Quit;
     }
 
-    let start = Instant::now();
-
     let max_drift = ps.n_frames() as Frames;
 
     let cycle_start = match state.clock.update_clock(client, ps, max_drift, true) {
@@ -153,66 +150,26 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
     let link_offset_frames = state.config.frames_in_link_offset();
     let ingress_time = playout_time - link_offset_frames;
 
-    let pre_req = Instant::now();
-
-    // ingress_time is fixed for this cycle, so waiting only helps while data is still arriving: once the
-    // stream stops (e.g. all network links are down) the missing frames never arrive. Wait for them at
-    // most half a period, so the rest of the cycle remains for everything else.
-    let sample_rate = state.config.audio_format.sample_rate;
-    let max_wait = frames_to_duration(ps.n_frames() as Frames / 2, sample_rate);
-
-    loop {
-        let buffers = state.ports.iter_mut().map(|p| Some(p.as_mut_slice(ps)));
-
-        match state
-            .receiver
-            .receive(buffers, ingress_time, ps.n_frames() as usize)
-        {
-            Ok(ReadResult::Ok(_)) => {
-                unmuted(state);
-                break;
+    // ingress_time is fixed for this cycle and with a sufficient link offset all its frames have arrived
+    // by now. Waiting for missing ones would block the realtime thread, so the cycle is muted instead;
+    // the receiver stats report the link offset that would have been needed.
+    let buffers = state.ports.iter_mut().map(|p| Some(p.as_mut_slice(ps)));
+    match state
+        .receiver
+        .receive(buffers, ingress_time, ps.n_frames() as usize)
+    {
+        Ok(ReadResult::Ok(_)) => unmuted(state),
+        Ok(ReadResult::NotReady(_))
+        | Ok(ReadResult::TooLate)
+        | Ok(ReadResult::InvalidChannel(_)) => muted(state, ps),
+        Err(_e) => {
+            if !state.muted {
+                #[cfg(debug_assertions)]
+                error!("Could not read audio data: {_e}");
             }
-            Ok(ReadResult::NotReady(missing)) => {
-                // more than a period missing: the clock is likely not synced yet
-                if missing > ps.n_frames() as usize || pre_req.elapsed() >= max_wait {
-                    muted(state, ps);
-                    break;
-                }
-
-                // yield thread and re-try
-
-                thread::sleep(frames_to_duration(
-                    (missing as Frames / 10).max(1),
-                    sample_rate,
-                ));
-                continue;
-            }
-            Ok(ReadResult::TooLate) | Ok(ReadResult::InvalidChannel(_)) => {
-                muted(state, ps);
-                break;
-            }
-            Err(_) => {
-                if !state.muted {
-                    #[cfg(debug_assertions)]
-                    error!("Receiving audio data timed out.");
-                }
-                muted(state, ps);
-                break;
-            }
+            muted(state, ps);
         }
     }
-
-    let post_req = Instant::now();
-
-    // TODO send timing to monitoring
-
-    let _total = post_req.duration_since(start).as_micros();
-    let _req = post_req.duration_since(pre_req).as_micros();
-
-    // if total > 100 {
-    //     eprintln!("latency playout req: {req} µs");
-    //     eprintln!("latency playout total: {total} µs");
-    // }
 
     Control::Continue
 }
