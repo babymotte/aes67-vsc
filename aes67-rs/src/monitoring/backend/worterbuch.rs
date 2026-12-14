@@ -26,6 +26,7 @@ use crate::{
     },
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
+    time::{PhcLegStatus, PhcStatus, PtpStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::SystemTime};
@@ -84,6 +85,111 @@ struct LegStats {
     late_packets: LostPackets,
 }
 
+/// How the status of PHCs is published, see `docs/design/monitoring.md`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PhcData {
+    followed_leg: Option<Leg>,
+    leg_difference_ns: Option<i64>,
+    failovers: LostPackets,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_failover: Option<FailoverData>,
+    legs: Legs<PhcLegData>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FailoverData {
+    from: Leg,
+    to: Leg,
+    time_change_ns: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PhcLegData {
+    interface: String,
+    device: String,
+    link_up: Option<bool>,
+    usable: bool,
+    unusable_reason: Option<String>,
+    frequency_offset_ppm: f64,
+    ptp: PtpData,
+}
+
+/// All fields are always present, so that values of an earlier status don't linger in worterbuch.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PtpData {
+    available: bool,
+    unavailable_reason: Option<String>,
+    port_state: Option<String>,
+    gm_present: Option<bool>,
+    grandmaster: Option<String>,
+    offset_from_master_ns: Option<i64>,
+    mean_path_delay_ns: Option<f64>,
+    steps_removed: Option<u16>,
+}
+
+impl From<&PhcStatus> for PhcData {
+    fn from(status: &PhcStatus) -> Self {
+        PhcData {
+            followed_leg: status.followed_leg,
+            leg_difference_ns: status.leg_difference_ns,
+            failovers: LostPackets {
+                count: status.failovers as usize,
+                last: status.last_failover.as_ref().map(|it| it.time),
+            },
+            last_failover: status.last_failover.as_ref().map(|it| FailoverData {
+                from: it.from,
+                to: it.to,
+                time_change_ns: it.time_change_ns,
+            }),
+            legs: status.legs.as_ref().map(PhcLegData::from),
+        }
+    }
+}
+
+impl From<&PhcLegStatus> for PhcLegData {
+    fn from(status: &PhcLegStatus) -> Self {
+        PhcLegData {
+            interface: status.interface.clone(),
+            device: status.device.clone(),
+            link_up: status.link_up,
+            usable: status.usable(),
+            unusable_reason: status.unusable_reason.clone(),
+            frequency_offset_ppm: status.frequency_offset_ppm,
+            ptp: PtpData::from(&status.ptp),
+        }
+    }
+}
+
+impl From<&PtpStatus> for PtpData {
+    fn from(status: &PtpStatus) -> Self {
+        match status {
+            PtpStatus::Unknown => PtpData {
+                unavailable_reason: Some("not queried yet".to_owned()),
+                ..Default::default()
+            },
+            PtpStatus::Unavailable { reason } => PtpData {
+                unavailable_reason: Some(reason.clone()),
+                ..Default::default()
+            },
+            PtpStatus::Available(info) => PtpData {
+                available: true,
+                unavailable_reason: None,
+                port_state: info.port_state.map(|it| format!("{it:?}")),
+                gm_present: Some(info.gm_present),
+                grandmaster: info.grandmaster().map(|it| it.to_string()),
+                // without a master these are left over from the last synchronization
+                offset_from_master_ns: info.gm_present.then_some(info.offset_from_master_ns),
+                mean_path_delay_ns: info.gm_present.then_some(info.mean_path_delay_ns),
+                steps_removed: Some(info.steps_removed),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SenderData {
@@ -126,6 +232,8 @@ struct ObservabilityActor {
     senders: HashMap<String, SenderData>,
     receivers: HashMap<String, ReceiverData>,
     running: bool,
+    /// The values published by [`publish_changed`](Self::publish_changed).
+    published: HashMap<String, Value>,
 }
 
 impl ObservabilityActor {
@@ -143,6 +251,7 @@ impl ObservabilityActor {
             senders: HashMap::new(),
             receivers: HashMap::new(),
             running: false,
+            published: HashMap::new(),
         }
     }
 
@@ -321,7 +430,16 @@ impl ObservabilityActor {
     }
 
     async fn process_vsc_stats_report(&mut self, report: VscStatsReport) {
-        match report {}
+        match report {
+            VscStatsReport::ClockSource(source) => {
+                let key = topic!(self.client_name, "clock", "mode");
+                self.publish_changed(key, source).await;
+            }
+            VscStatsReport::PhcStatus(status) => {
+                let key = topic!(self.client_name, "clock");
+                self.publish_changed(key, PhcData::from(&*status)).await;
+            }
+        }
     }
 
     async fn process_sender_stats_report(&mut self, report: SenderStatsReport) {
@@ -576,11 +694,34 @@ impl ObservabilityActor {
             .ok();
     }
 
-    async fn unpublish_vsc(&self) {
+    async fn unpublish_vsc(&mut self) {
         self.wb
             .set(topic!(self.client_name, "running"), false)
             .await
             .ok();
+        let clock = topic!(self.client_name, "clock");
+        self.wb
+            .pdelete::<Value>(topic!(clock, "#"), true)
+            .await
+            .ok();
+        self.published.retain(|key, _| !key.starts_with(&clock));
+    }
+
+    /// Publish an object as individual values, like [`publish_individual`], but only set the values
+    /// that changed since they were last published this way.
+    async fn publish_changed(&mut self, key: String, object: impl Serialize) {
+        let Ok(json) = serde_json::to_value(object) else {
+            return;
+        };
+        let mut values = vec![];
+        individual_values(key, json, &mut values);
+        for (key, value) in values {
+            if self.published.get(&key) == Some(&value) {
+                continue;
+            }
+            self.wb.set_async(key.clone(), value.clone()).await.ok();
+            self.published.insert(key, value);
+        }
     }
 
     async fn publish_sender(&self, qualified_id: &str, data: SenderData) {
@@ -648,9 +789,149 @@ async fn publish_individual_values(wb: &Worterbuch, key: String, object: Value) 
     }
 }
 
+/// Split an object into its individual values, keyed by their path below `key`.
+fn individual_values(key: String, object: Value, values: &mut Vec<(String, Value)>) {
+    if let Value::Object(map) = object {
+        for (k, v) in map {
+            individual_values(topic!(key, k), v, values);
+        }
+    } else {
+        values.push((key, object));
+    }
+}
+
 fn leg_stats(stats: &mut ReceiverStats, leg: Leg) -> Option<&mut LegStats> {
     match leg {
         Leg::Primary => Some(&mut stats.legs.primary),
         Leg::Secondary => stats.legs.secondary.as_mut(),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::time::{Failover, PhcStatus};
+
+    fn keys(status: &PhcStatus) -> HashMap<String, Value> {
+        let json = serde_json::to_value(PhcData::from(status)).expect("serializable");
+        let mut values = vec![];
+        individual_values("app/clock".to_owned(), json, &mut values);
+        values.into_iter().collect()
+    }
+
+    fn leg(interface: &str) -> PhcLegStatus {
+        PhcLegStatus {
+            interface: interface.to_owned(),
+            device: "/dev/ptp1".to_owned(),
+            link_up: Some(false),
+            unusable_reason: Some("its network link is down".to_owned()),
+            frequency_offset_ppm: 12.5,
+            ptp: PtpStatus::Unavailable {
+                reason: "no answer".to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn phc_status_is_published_as_individual_keys() {
+        let status = PhcStatus {
+            followed_leg: Some(Leg::Secondary),
+            leg_difference_ns: Some(-41),
+            failovers: 1,
+            last_failover: Some(Failover {
+                from: Leg::Primary,
+                to: Leg::Secondary,
+                time_change_ns: 22,
+                time: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
+            }),
+            legs: Legs::redundant(leg("eth0"), leg("eth1")),
+        };
+        let keys = keys(&status);
+
+        let expect = |key: &str, value: Value| {
+            assert_eq!(keys.get(&format!("app/clock/{key}")), Some(&value), "{key}");
+        };
+        expect("followedLeg", "secondary".into());
+        expect("legDifferenceNs", (-41).into());
+        expect("failovers/count", 1.into());
+        expect("failovers/last", 1000.into());
+        expect("lastFailover/from", "primary".into());
+        expect("lastFailover/to", "secondary".into());
+        expect("lastFailover/timeChangeNs", 22.into());
+        expect("legs/secondary/interface", "eth1".into());
+        expect("legs/primary/device", "/dev/ptp1".into());
+        expect("legs/primary/linkUp", false.into());
+        expect("legs/primary/usable", false.into());
+        expect(
+            "legs/primary/unusableReason",
+            "its network link is down".into(),
+        );
+        expect("legs/primary/frequencyOffsetPpm", 12.5.into());
+        expect("legs/primary/ptp/available", false.into());
+        expect("legs/primary/ptp/unavailableReason", "no answer".into());
+        // values of an earlier, available status are cleared
+        expect("legs/primary/ptp/portState", Value::Null);
+        expect("legs/primary/ptp/offsetFromMasterNs", Value::Null);
+    }
+
+    #[test]
+    fn ptp_measurements_are_only_published_with_a_grandmaster() {
+        use crate::time::{ClockIdentity, PortIdentity, PortState, PtpInfo};
+        let info = |gm_present| {
+            PtpStatus::Available(PtpInfo {
+                domain: 0,
+                clock_identity: ClockIdentity([1; 8]),
+                port_state: Some(if gm_present {
+                    PortState::Slave
+                } else {
+                    PortState::Faulty
+                }),
+                gm_present,
+                grandmaster_identity: ClockIdentity([2; 8]),
+                parent_port_identity: PortIdentity {
+                    clock_identity: ClockIdentity([2; 8]),
+                    port_number: 1,
+                },
+                steps_removed: 1,
+                offset_from_master_ns: 87,
+                mean_path_delay_ns: 4785.0,
+            })
+        };
+
+        let synchronized = PtpData::from(&info(true));
+        assert_eq!(synchronized.offset_from_master_ns, Some(87));
+        assert_eq!(synchronized.mean_path_delay_ns, Some(4785.0));
+
+        let faulty = PtpData::from(&info(false));
+        assert!(faulty.available);
+        assert_eq!(faulty.port_state.as_deref(), Some("Faulty"));
+        assert_eq!(faulty.offset_from_master_ns, None);
+        assert_eq!(faulty.mean_path_delay_ns, None);
+        assert_eq!(faulty.grandmaster, None);
+    }
+
+    #[test]
+    fn no_failover_publishes_no_failover_details() {
+        let status = PhcStatus {
+            followed_leg: Some(Leg::Primary),
+            leg_difference_ns: None,
+            failovers: 0,
+            last_failover: None,
+            legs: Legs::single(leg("eth0")),
+        };
+        let keys = keys(&status);
+
+        assert_eq!(keys.get("app/clock/failovers/count"), Some(&0.into()));
+        assert!(!keys.contains_key("app/clock/failovers/last"));
+        assert!(
+            !keys
+                .keys()
+                .any(|key| key.starts_with("app/clock/lastFailover"))
+        );
+        assert!(
+            !keys
+                .keys()
+                .any(|key| key.starts_with("app/clock/legs/secondary"))
+        );
     }
 }

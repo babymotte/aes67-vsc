@@ -18,10 +18,12 @@
 use crate::error::{SenderInternalError, SenderInternalResult};
 use crate::formats::{FramesPerSecond, SessionId};
 use crate::legs::Legs;
-use crate::monitoring::{Monitoring, MonitoringBackend, VscState, start_monitoring_service};
+use crate::monitoring::{
+    Monitoring, MonitoringBackend, VscState, VscStatsReport, start_monitoring_service,
+};
 use crate::sender::config::SenderConfig;
 use crate::sender::start_sender;
-use crate::time::Clock;
+use crate::time::{Clock, PhcStatus};
 use crate::{
     error::{
         ConfigError, ReceiverInternalError, ReceiverInternalResult, ToBoxedResult, VscApiError,
@@ -31,9 +33,9 @@ use crate::{
     sender::api::SenderApi,
 };
 use pnet::datalink::NetworkInterface;
-use std::collections::HashMap;
-use tokio::select;
+use std::{collections::HashMap, time::Duration};
 use tokio::sync::{mpsc, oneshot};
+use tokio::{select, time::MissedTickBehavior};
 use tosub::Subsystem;
 use tracing::info;
 
@@ -197,6 +199,7 @@ impl VirtualSoundCard {
     ) -> VscInternalResult<Self> {
         info!("Creating virtual sound card '{}' …", name);
         let monitoring = start_monitoring_service(name.clone(), &subsys, monitoring_backend)?;
+        monitor_clock(&subsys, &clock, monitoring.clone());
         Ok(VirtualSoundCard {
             name,
             api_rx,
@@ -343,6 +346,48 @@ impl VirtualSoundCard {
 
         Ok(())
     }
+}
+
+/// Measurements of the clock (offsets, rates) are reported at most this often. Events (a PHC becoming
+/// unusable, a failover, …) are reported right away.
+const CLOCK_STATUS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Report what the clock follows and, for a clock following PHCs, their status.
+fn monitor_clock(subsys: &Subsystem, clock: &Clock, monitoring: Monitoring) {
+    monitoring.vsc_stats(VscStatsReport::ClockSource(clock.source()));
+    let Some(mut status) = clock.phc_status() else {
+        return;
+    };
+
+    subsys.spawn("clock-monitoring", async move |s: Subsystem| {
+        let mut interval = tokio::time::interval(CLOCK_STATUS_INTERVAL);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut reported: Option<PhcStatus> = None;
+        loop {
+            let urgent = select! {
+                _ = s.shutdown_requested() => break,
+                changed = status.changed() => {
+                    if changed.is_err() {
+                        // the clock is gone
+                        break;
+                    }
+                    true
+                }
+                _ = interval.tick() => false,
+            };
+            let current = status.borrow_and_update().clone();
+            let report = match &reported {
+                None => true,
+                Some(reported) if urgent => reported.state_differs(&current),
+                Some(reported) => *reported != current,
+            };
+            if report {
+                monitoring.vsc_stats(VscStatsReport::PhcStatus(Box::new(current.clone())));
+                reported = Some(current);
+            }
+        }
+        Ok::<(), VscInternalError>(())
+    });
 }
 
 fn check_sample_rate(stream: FramesPerSecond, vsc: FramesPerSecond) -> Result<(), ConfigError> {

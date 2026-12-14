@@ -29,7 +29,7 @@ use crate::{
     monitoring::{health::health, stats::stats},
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
-    time::Time,
+    time::{ClockSource, PhcStatus, Time},
 };
 use rtp_rs::Seq;
 use serde::Serialize;
@@ -171,7 +171,12 @@ impl Div<usize> for Delay {
 }
 
 #[derive(Debug, Clone)]
-pub enum VscStatsReport {}
+pub enum VscStatsReport {
+    /// What the media clock follows; reported once when the virtual sound card starts.
+    ClockSource(ClockSource),
+    /// The status of the PHCs the media clock follows, if it follows PHCs.
+    PhcStatus(Box<PhcStatus>),
+}
 
 #[derive(Debug, Clone)]
 pub enum SenderStatsReport {
@@ -256,6 +261,8 @@ pub enum ReceiverHealthReport {}
 
 #[derive(Debug, Clone)]
 pub enum Stats {
+    /// Virtual sound card stats need no aggregation and are reported as they are.
+    Vsc(VscStatsReport),
     Tx(TxStats),
     Rx(RxStats),
     Playout(PoStats),
@@ -382,6 +389,14 @@ impl Monitoring {
         self.tx
             .try_send(MonitoringEvent::State(StateEvent::Receiver(state)))
             .ok();
+    }
+
+    pub fn vsc_stats(&self, stats: VscStatsReport) {
+        if let Err(TrySendError::Full(_)) =
+            self.tx.try_send(MonitoringEvent::Stats(Stats::Vsc(stats)))
+        {
+            warn!("Dropping virtual sound card stats, buffer is full!");
+        }
     }
 
     pub fn sender_stats(&self, stats: TxStats) {

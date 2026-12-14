@@ -26,6 +26,7 @@ mod phc;
 mod ptp4l;
 #[cfg(feature = "statime")]
 mod statime;
+mod status;
 
 #[cfg(feature = "statime")]
 use crate::time::statime::StatimePtpMediaClock;
@@ -45,6 +46,7 @@ use libc::{clock_gettime, clockid_t, timespec};
 pub use ptp_management::{ClockIdentity, PortIdentity, PortState};
 pub use ptp4l::{PtpInfo, PtpStatus};
 use serde::{Deserialize, Serialize};
+pub use status::{ClockSource, Failover, PhcLegStatus, PhcStatus};
 use std::{
     io,
     ops::Sub,
@@ -254,6 +256,24 @@ impl Clock {
             Clock::Phc(clock) => clock.is_tracking(),
             #[cfg(feature = "statime")]
             Clock::Statime(_) => true,
+        }
+    }
+
+    /// What the clock follows.
+    pub fn source(&self) -> ClockSource {
+        match self {
+            Clock::System(_) => ClockSource::System,
+            Clock::Phc(_) => ClockSource::Phc,
+            #[cfg(feature = "statime")]
+            Clock::Statime(_) => ClockSource::Statime,
+        }
+    }
+
+    /// The status of the PHCs the clock follows, for a clock following PHCs.
+    pub fn phc_status(&self) -> Option<watch::Receiver<PhcStatus>> {
+        match self {
+            Clock::Phc(clock) => Some(clock.status()),
+            _ => None,
         }
     }
 
@@ -520,6 +540,7 @@ pub fn to_nanos(tp: timespec) -> i128 {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::legs::Leg;
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -690,6 +711,22 @@ mod test {
             println!("{status:#?}");
             println!("{}", serde_json::to_string(&status).expect("serializable"));
             assert!(matches!(status, PtpStatus::Available(_)), "{status:?}");
+
+            // the PHC status carries the same PTP status once the next sample has been taken
+            let mut phc_status = clock.phc_status().expect("PHC status");
+            let phc_status = tokio::time::timeout(
+                Duration::from_secs(1),
+                phc_status.wait_for(|it| it.legs.primary.ptp == status),
+            )
+            .await
+            .expect("PHC status within 1 s")
+            .expect("sync task running")
+            .clone();
+            println!("{phc_status:#?}");
+            assert_eq!(phc_status.followed_leg, Some(Leg::Primary));
+            assert!(phc_status.legs.primary.usable(), "{phc_status:?}");
+            assert!(phc_status.legs.secondary.is_none());
+            assert_eq!(phc_status.failovers, 0);
         });
     }
 }

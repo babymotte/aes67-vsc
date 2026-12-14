@@ -38,6 +38,7 @@ use crate::{
         MediaClock, NANOS_PER_SEC, Time, Timestamp,
         failover::{Health, LegView, STABLE_SAMPLES, Selector, health},
         ptp4l::{ExpectedInterface, PtpStatus, spawn_monitor},
+        status::{Failover, PhcLegStatus, PhcStatus},
         to_media_time,
     },
 };
@@ -52,7 +53,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering, fence},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{select, sync::watch, time::MissedTickBehavior};
 use tosub::Subsystem;
@@ -79,6 +80,7 @@ pub struct PhcClock {
     sample_rate: FramesPerSecond,
     source: Arc<PhcSource>,
     ptp_status: watch::Receiver<PtpStatus>,
+    status: watch::Receiver<PhcStatus>,
 }
 
 /// A PHC to follow: its device, the network interface it belongs to and the management socket of the
@@ -115,6 +117,7 @@ impl PhcClock {
         let trackers = devices.map(|device| LegTracker {
             stable_samples: STABLE_SAMPLES,
             health: Health::Usable,
+            link_up: None,
             ptp_status: spawn_monitor(
                 subsys,
                 device.ptp4l_socket,
@@ -123,6 +126,13 @@ impl PhcClock {
             ),
         });
         let (status_tx, ptp_status) = watch::channel(PtpStatus::Unknown);
+        let (phc_status_tx, status) = watch::channel(PhcStatus {
+            followed_leg: None,
+            leg_difference_ns: None,
+            failovers: 0,
+            last_failover: None,
+            legs: leg_statuses(&source.phcs, &trackers),
+        });
 
         let name = source
             .phcs
@@ -141,7 +151,12 @@ impl PhcClock {
                 trackers,
                 selector: Selector::default(),
                 status_tx,
+                phc_status_tx,
                 agreement: None,
+                last_followed: None,
+                leg_difference_ns: None,
+                failovers: 0,
+                last_failover: None,
             };
 
             loop {
@@ -166,7 +181,13 @@ impl PhcClock {
             sample_rate,
             source,
             ptp_status,
+            status,
         })
+    }
+
+    /// The status of the PHCs and of the failover between them.
+    pub fn status(&self) -> watch::Receiver<PhcStatus> {
+        self.status.clone()
     }
 
     /// The status of the PTP daemon synchronizing the PHC currently followed.
@@ -220,6 +241,8 @@ struct LegTracker {
     /// Consecutive samples without a step.
     stable_samples: u32,
     health: Health,
+    /// The link state of the PHC's network interface at the last sample.
+    link_up: Option<bool>,
     ptp_status: watch::Receiver<PtpStatus>,
 }
 
@@ -228,8 +251,15 @@ struct SyncTask {
     trackers: Legs<LegTracker>,
     selector: Selector,
     status_tx: watch::Sender<PtpStatus>,
+    phc_status_tx: watch::Sender<PhcStatus>,
     /// Whether the PHCs agreed at the last comparison.
     agreement: Option<bool>,
+    /// The PHC followed last, kept while no PHC is followed, to recognize failovers.
+    last_followed: Option<Leg>,
+    /// The difference between the PHCs when both were last usable.
+    leg_difference_ns: Option<i64>,
+    failovers: u64,
+    last_failover: Option<Failover>,
 }
 
 impl SyncTask {
@@ -255,6 +285,9 @@ impl SyncTask {
         let views = Legs { primary, secondary };
 
         let decision = self.selector.select(now_raw, views);
+        if decision.difference_ns.is_some() {
+            self.leg_difference_ns = decision.difference_ns;
+        }
 
         if decision.agreement() != self.agreement {
             match (decision.agreement(), decision.difference_ns) {
@@ -283,6 +316,18 @@ impl SyncTask {
                         "Media clock now follows the PHC {} of the {leg} network interface (time changed by {jump} ns).",
                         phc.unwrap_or_default()
                     );
+                    if let Some(from) = self.last_followed
+                        && from != leg
+                    {
+                        self.failovers += 1;
+                        self.last_failover = Some(Failover {
+                            from,
+                            to: leg,
+                            time_change_ns: jump,
+                            time: SystemTime::now(),
+                        });
+                    }
+                    self.last_followed = Some(leg);
                 }
                 source.model.store(view.model);
             }
@@ -305,6 +350,19 @@ impl SyncTask {
             });
         }
 
+        let status = PhcStatus {
+            followed_leg: decision.selected,
+            leg_difference_ns: self.leg_difference_ns,
+            failovers: self.failovers,
+            last_failover: self.last_failover.clone(),
+            legs: leg_statuses(&source.phcs, &self.trackers),
+        };
+        self.phc_status_tx.send_if_modified(|current| {
+            let changed = *current != status;
+            *current = status;
+            changed
+        });
+
         true
     }
 
@@ -321,6 +379,7 @@ impl SyncTask {
         };
 
         let link_up = link_up(&phc.interface);
+        tracker.link_up = link_up;
         let sampling = match phc.sync() {
             Ok(Some(step)) => {
                 // without a link, some PHCs run at a wrong rate, which shows as a step; that is not news
@@ -365,6 +424,29 @@ impl SyncTask {
             model: phc.model(),
             usable: health == Health::Usable,
         }
+    }
+}
+
+/// The status of each PHC that is tracked.
+fn leg_statuses(phcs: &Legs<Phc>, trackers: &Legs<LegTracker>) -> Legs<PhcLegStatus> {
+    let status = |phc: &Phc, tracker: &LegTracker| PhcLegStatus {
+        interface: phc.interface.clone(),
+        device: phc.path.clone(),
+        link_up: tracker.link_up,
+        unusable_reason: match &tracker.health {
+            Health::Usable => None,
+            reason => Some(reason.to_string()),
+        },
+        frequency_offset_ppm: (phc.model().rate - 1.0) * 1e6,
+        ptp: tracker.ptp_status.borrow().clone(),
+    };
+    Legs {
+        primary: status(&phcs.primary, &trackers.primary),
+        secondary: phcs
+            .secondary
+            .as_ref()
+            .zip(trackers.secondary.as_ref())
+            .map(|(phc, tracker)| status(phc, tracker)),
     }
 }
 

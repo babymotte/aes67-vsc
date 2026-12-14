@@ -20,7 +20,8 @@ mod receiver_stats;
 mod sender_stats;
 
 use crate::monitoring::{
-    MonitoringEvent, ReceiverState, Report, RxStats, SenderState, StateEvent, Stats, VscState,
+    MonitoringEvent, ReceiverState, Report, RxStats, SenderState, StateEvent, Stats, StatsReport,
+    VscState,
     stats::{
         playout_stats::PlayoutStats, receiver_stats::ReceiverStats, sender_stats::SenderStats,
     },
@@ -101,6 +102,12 @@ impl StatsActor {
 
     async fn process_stats(&mut self, evt: Stats, src: String) {
         match evt {
+            Stats::Vsc(stats) => {
+                self.tx
+                    .send(Report::Stats(StatsReport::Vsc(stats)))
+                    .await
+                    .ok();
+            }
             Stats::Tx(stats) => self.tx_stats(src).process(stats).await,
             Stats::Rx(stats) => self.rx_stats(src).process(stats).await,
             Stats::Playout(stats) => self.playout_stats(src).process(stats).await,
