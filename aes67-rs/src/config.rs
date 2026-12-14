@@ -59,7 +59,7 @@ pub struct SocketConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum PtpMode {
     /// System mode is used when there is an external PTP daemon running on this machine that synchronizes the
     /// system TAI clock to a PTP master or the PTP master or that acts as a PTP master itself and uses the
@@ -81,7 +81,7 @@ pub enum PtpMode {
         /// Management socket of the ptp4l instance synchronizing the PHC, used to monitor the PTP status
         /// (e.g. the current grandmaster). Defaults to `/run/ptp4lro-<nic>` if it exists, otherwise to
         /// ptp4l's default read-only socket.
-        #[serde(default, rename = "ptp4lSocket")]
+        #[serde(default)]
         ptp4l_socket: Option<PathBuf>,
         /// The network interface of the secondary network for SMPTE ST 2022-7. Its PHC must be
         /// synchronized to the same grandmaster; the media clock fails over to it when the primary PHC
@@ -89,11 +89,7 @@ pub enum PtpMode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         secondary_nic: Option<String>,
         /// Management socket of the ptp4l instance synchronizing the secondary PHC, see `ptp4l_socket`.
-        #[serde(
-            default,
-            rename = "secondaryPtp4lSocket",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         secondary_ptp4l_socket: Option<PathBuf>,
     },
     #[cfg(feature = "statime")]
@@ -177,5 +173,44 @@ pub fn adjust_labels_for_channel_count(channels: usize, channel_labels: &mut Vec
 
     if len > channels {
         channel_labels.truncate(channels);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn phc_mode_with_secondary_nic_is_parsed() {
+        let mode: PtpMode = serde_json::from_str(
+            r#"{"phc":{"nic":"enp6s0f0np0","ptp4lSocket":"/run/p","secondaryNic":"enp6s0f1np1","secondaryPtp4lSocket":"/run/s"}}"#,
+        )
+        .expect("valid PTP mode");
+        let PtpMode::Phc {
+            nic,
+            ptp4l_socket,
+            secondary_nic,
+            secondary_ptp4l_socket,
+        } = mode
+        else {
+            panic!("not PHC mode: {mode:?}");
+        };
+        assert_eq!(nic, "enp6s0f0np0");
+        assert_eq!(ptp4l_socket, Some(PathBuf::from("/run/p")));
+        assert_eq!(secondary_nic.as_deref(), Some("enp6s0f1np1"));
+        assert_eq!(secondary_ptp4l_socket, Some(PathBuf::from("/run/s")));
+    }
+
+    #[test]
+    fn phc_mode_without_secondary_nic_is_parsed() {
+        let mode: PtpMode =
+            serde_json::from_str(r#"{"phc":{"nic":"eth0"}}"#).expect("valid PTP mode");
+        assert!(matches!(
+            mode,
+            PtpMode::Phc {
+                secondary_nic: None,
+                ..
+            }
+        ));
     }
 }
