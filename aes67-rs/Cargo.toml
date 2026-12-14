@@ -27,7 +27,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_millis = { workspace = true }
 serde_yaml = { workspace = true }
-socket2 = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
 statime = { workspace = true, optional = true }
 statime-linux = { workspace = true, optional = true }
 thiserror = { workspace = true }

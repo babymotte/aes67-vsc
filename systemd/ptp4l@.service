@@ -7,7 +7,7 @@ After=network.target
 Type=simple
 Restart=always
 RestartSec=1
-ExecStart=/usr/bin/ptp4l -f /etc/linuxptp/ptp4l.conf -i %i --uds_address /run/ptp4l-%i --uds_ro_address /run/ptp4lro-%i --step_threshold 0.001
+ExecStart=/usr/bin/ptp4l -f /etc/linuxptp/ptp4l-aes67-vsc.conf -i %i --uds_address /run/ptp4l-%i --uds_ro_address /run/ptp4lro-%i
 
 [Install]
 WantedBy=default.target

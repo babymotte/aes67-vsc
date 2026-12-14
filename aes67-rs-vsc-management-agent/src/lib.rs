@@ -481,6 +481,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             MonitoringBackend::Worterbuch(wb),
             clock,
             audio_nics,
+            config.audio.dscp,
         )
         .await?;
 

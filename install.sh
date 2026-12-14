@@ -32,7 +32,7 @@ cp ./config.yaml "$CONFIG_DIR" || exit $?
 cp ./systemd/aes67-jack-vsc.service "$SYSTEMD_USER_DIR" || exit $?
 sudo cp ./systemd/ptp4l@.service "$SYSTEMD_DIR" || exit $?
 sudo mkdir -p /etc/linuxptp || exit $?
-sudo cp ./linuxptp/ptp4l.conf /etc/linuxptp/ptp4l.conf || exit $?
+sudo cp ./linuxptp/ptp4l-aes67-vsc.conf /etc/linuxptp/ptp4l-aes67-vsc.conf || exit $?
 
 # set permissions
 sudo setcap 'cap_net_bind_service+ep cap_sys_nice+ep cap_sys_time+ep cap_net_admin+ep' "$BIN_DIR/aes67-rs-jack-vsc" || exit $?

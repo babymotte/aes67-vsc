@@ -15,6 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+use crate::config::Dscp;
 use crate::error::{SenderInternalError, SenderInternalResult};
 use crate::formats::{FramesPerSecond, SessionId};
 use crate::legs::Legs;
@@ -67,9 +68,10 @@ impl VirtualSoundCardApi {
         monitoring_backend: MonitoringBackend,
         clock: Clock,
         audio_nics: Legs<NetworkInterface>,
+        dscp: Dscp,
     ) -> VscApiResult<Self> {
         Ok(
-            VirtualSoundCardApi::try_new(name, subsys, monitoring_backend, clock, audio_nics)
+            VirtualSoundCardApi::try_new(name, subsys, monitoring_backend, clock, audio_nics, dscp)
                 .await
                 .boxed()?,
         )
@@ -81,10 +83,17 @@ impl VirtualSoundCardApi {
         monitoring_backend: MonitoringBackend,
         clock: Clock,
         audio_nics: Legs<NetworkInterface>,
+        dscp: Dscp,
     ) -> VscInternalResult<Self> {
-        let api_tx =
-            VirtualSoundCardApi::create_vsc(name, subsys, monitoring_backend, clock, audio_nics)
-                .await?;
+        let api_tx = VirtualSoundCardApi::create_vsc(
+            name,
+            subsys,
+            monitoring_backend,
+            clock,
+            audio_nics,
+            dscp,
+        )
+        .await?;
         Ok(VirtualSoundCardApi { api_tx })
     }
 
@@ -94,6 +103,7 @@ impl VirtualSoundCardApi {
         monitoring_backend: MonitoringBackend,
         clock: Clock,
         audio_nics: Legs<NetworkInterface>,
+        dscp: Dscp,
     ) -> VscInternalResult<ApiMessageSender> {
         if let Some(secondary) = &audio_nics.secondary
             && secondary.name == audio_nics.primary.name
@@ -104,8 +114,8 @@ impl VirtualSoundCardApi {
         let subsystem_name = name.clone();
         let (api_tx, api_rx) = mpsc::channel(1024);
 
-        subsys.spawn(subsystem_name.clone(), |s| async move {
-            VirtualSoundCard::new(name, api_rx, s, monitoring_backend, clock, audio_nics)?
+        subsys.spawn(subsystem_name.clone(), move |s| async move {
+            VirtualSoundCard::new(name, api_rx, s, monitoring_backend, clock, audio_nics, dscp)?
                 .run()
                 .await;
             Ok::<(), VscInternalError>(())
@@ -179,6 +189,8 @@ struct VirtualSoundCard {
     name: String,
     clock: Clock,
     audio_nics: Legs<NetworkInterface>,
+    /// The class sent RTP packets are marked with.
+    dscp: Dscp,
     api_rx: mpsc::Receiver<VscApiMessage>,
     txs: HashMap<SessionId, SenderApi>,
     rxs: HashMap<SessionId, ReceiverApi>,
@@ -196,6 +208,7 @@ impl VirtualSoundCard {
         monitoring_backend: MonitoringBackend,
         clock: Clock,
         audio_nics: Legs<NetworkInterface>,
+        dscp: Dscp,
     ) -> VscInternalResult<Self> {
         info!("Creating virtual sound card '{}' …", name);
         let monitoring = start_monitoring_service(name.clone(), &subsys, monitoring_backend)?;
@@ -211,6 +224,7 @@ impl VirtualSoundCard {
             subsys,
             clock,
             audio_nics,
+            dscp,
         })
     }
 
@@ -274,6 +288,7 @@ impl VirtualSoundCard {
             qualified_id.clone(),
             label,
             self.audio_nics.clone(),
+            self.dscp,
             config,
             monitoring.clone(),
             &self.subsys,

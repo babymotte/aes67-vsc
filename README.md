@@ -18,6 +18,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 - **Robust against network changes**: the sound card starts with network cables unplugged, and streams start working as soon as a link comes up.
 - **Monitoring**: per-stream status in the web UI: link state per network, lost and late packets, packet and network delay, the link offset a receiver actually needs, transmit timing of senders and the state of the PTP clocks.
 - **RTCP** (optional, per stream): senders send sender reports and list the receivers that report back, with their packet loss, jitter and round trip time; receivers report their reception and show when a sender ended its stream (RTCP BYE).
+- **QoS:** sent RTP packets are marked with a configurable DSCP, AF41 (34) by default as AES67 recommends.
 - **C API**: `aes67-rs` can be used from C as a shared library.
 
 ## Repository layout
@@ -77,7 +78,7 @@ The link offset of a receiver is the time from when audio was sampled at the sen
 
 ### Clock source: PHC
 
-In PHC mode the media clock follows the PHC of the audio network interface. `ptp4l` must run on that interface and offer its read-only management socket at `/run/ptp4lro-<interface>`, as the installed `ptp4l@<interface>` service does (see [`systemd/ptp4l@.service`](systemd/ptp4l@.service) and [`linuxptp/ptp4l.conf`](linuxptp/ptp4l.conf); set `domainNumber` to the PTP domain of the network). With a secondary interface configured, its PHC takes over when the primary one becomes unusable.
+In PHC mode the media clock follows the PHC of the audio network interface. `ptp4l` must run on that interface and offer its read-only management socket at `/run/ptp4lro-<interface>`, as the installed `ptp4l@<interface>` service does (see [`systemd/ptp4l@.service`](systemd/ptp4l@.service) and [`linuxptp/ptp4l-aes67-vsc.conf`](linuxptp/ptp4l-aes67-vsc.conf); set `domainNumber` to the PTP domain of the network). With a secondary interface configured, its PHC takes over when the primary one becomes unusable.
 
 ## Configuration file
 

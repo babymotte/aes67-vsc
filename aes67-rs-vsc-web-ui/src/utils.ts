@@ -14,7 +14,8 @@ export function createWbSignal<T, V extends Value>(
     subscribe<V>(
       `${appName()}${path}`,
       (n) => {
-        if (n.value) {
+        // 0 and false are values, an empty string is not
+        if (n.value != null && n.value !== "") {
           const v = n.value;
           setValue((_) => (conversion ? conversion[1](v) : (v as T)));
         } else {

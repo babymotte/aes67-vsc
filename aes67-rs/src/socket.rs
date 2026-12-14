@@ -16,7 +16,7 @@
  */
 
 use crate::{
-    config::SocketConfig,
+    config::{Dscp, SocketConfig},
     error::{ConfigResult, ReceiverInternalResult, SenderInternalResult},
 };
 use miette::{IntoDiagnostic, Result};
@@ -92,6 +92,7 @@ fn try_create_rx_socket(source: SocketAddr, iface: NetworkInterface) -> ConfigRe
 pub fn create_tx_socket(
     target: SocketAddr,
     iface: NetworkInterface,
+    dscp: Dscp,
 ) -> SenderInternalResult<UdpSocket> {
     // the socket must match the target's address family, whatever addresses the interface has
     let socket = match target {
@@ -99,12 +100,14 @@ pub fn create_tx_socket(
             let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(SockProto::UDP))?;
             socket.bind_device_by_index_v4(NonZeroU32::new(iface.index))?;
             set_multicast_if_by_index_v4(&socket, iface.index)?;
+            socket.set_tos_v4(dscp.traffic_class())?;
             socket
         }
         SocketAddr::V6(_) => {
             let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(SockProto::UDP))?;
             socket.bind_device_by_index_v6(NonZeroU32::new(iface.index))?;
             socket.set_multicast_if_v6(iface.index)?;
+            socket.set_tclass_v6(dscp.traffic_class())?;
             socket
         }
     };
@@ -356,7 +359,12 @@ mod test {
             .expect("left");
         rejoin_multicast(&rx, IpAddr::V4(group), lo.index).expect("joined again");
 
-        let tx = create_tx_socket(SocketAddr::new(IpAddr::V4(group), port), lo).expect("tx");
+        let tx = create_tx_socket(
+            SocketAddr::new(IpAddr::V4(group), port),
+            lo,
+            Dscp::default(),
+        )
+        .expect("tx");
         SockRef::from(&tx)
             .set_multicast_loop_v4(true)
             .expect("loop");
@@ -435,8 +443,12 @@ mod test {
             .into_iter()
             .find(|it| it.name == name)
             .expect("interface exists");
-        let socket = create_tx_socket("239.255.67.67:5004".parse().expect("address"), iface)
-            .expect("socket created");
+        let socket = create_tx_socket(
+            "239.255.67.67:5004".parse().expect("address"),
+            iface,
+            Dscp::default(),
+        )
+        .expect("socket created");
         let sock_ref = socket2::SockRef::from(&socket);
         // no source address is fixed, the kernel picks the interface's current one
         assert_eq!(
@@ -468,7 +480,8 @@ mod test {
             let target = receiver.local_addr().expect("receiver address");
 
             // loopback has both IPv4 and IPv6 addresses
-            let socket = create_tx_socket(target, loopback()).expect("socket created");
+            let socket =
+                create_tx_socket(target, loopback(), Dscp::default()).expect("socket created");
             let mut sent = false;
             for _ in 0..100 {
                 // the socket is non-blocking
@@ -489,6 +502,25 @@ mod test {
             let (len, _) = receiver.recv_from(&mut buf).expect("packet received");
             assert_eq!(&buf[..len], b"rtp");
         }
+    }
+
+    #[test]
+    fn tx_socket_marks_packets_with_the_dscp() {
+        let dscp = Dscp::new(46).expect("valid DSCP");
+        let v4 = create_tx_socket(
+            "239.255.67.67:5004".parse().expect("address"),
+            loopback(),
+            dscp,
+        )
+        .expect("socket created");
+        assert_eq!(SockRef::from(&v4).tos_v4().expect("TOS"), 0xb8);
+        let v6 = create_tx_socket(
+            "[ff15::67]:5004".parse().expect("address"),
+            loopback(),
+            dscp,
+        )
+        .expect("socket created");
+        assert_eq!(SockRef::from(&v6).tclass_v6().expect("traffic class"), 0xb8);
     }
 
     #[test]

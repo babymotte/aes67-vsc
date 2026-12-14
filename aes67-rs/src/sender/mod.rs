@@ -22,6 +22,7 @@ use crate::{
     buffer::sender::{
         OutgoingPacketPointer, OutgoingPackets, SenderBufferConsumer, sender_buffer_channel,
     },
+    config::Dscp,
     error::{ConfigError, SenderInternalError, SenderInternalResult, WrappedRtpPacketBuildError},
     formats::{Frames, frames_to_duration, rtp_header_len},
     legs::{Leg, Legs},
@@ -62,6 +63,7 @@ pub(crate) async fn start_sender(
     id: String,
     label: String,
     nics: Legs<NetworkInterface>,
+    dscp: Dscp,
     config: SenderConfig,
     monitoring: Monitoring,
     subsys: &Subsystem,
@@ -77,7 +79,7 @@ pub(crate) async fn start_sender(
     } else {
         None
     };
-    let legs = open_legs(&config, nics)?;
+    let legs = open_legs(&config, nics, dscp)?;
     let ssrc = rand::random();
     let counters = Arc::new(SenderCounters::default());
 
@@ -150,11 +152,12 @@ pub(crate) async fn start_sender(
 fn open_legs(
     config: &SenderConfig,
     nics: Legs<NetworkInterface>,
+    dscp: Dscp,
 ) -> SenderInternalResult<Legs<SenderLegState>> {
-    let primary = SenderLegState::open(Leg::Primary, config.legs.primary, nics.primary)?;
+    let primary = SenderLegState::open(Leg::Primary, config.legs.primary, nics.primary, dscp)?;
     let secondary = match (config.legs.secondary, nics.secondary) {
         (None, _) => None,
-        (Some(leg), Some(nic)) => Some(SenderLegState::open(Leg::Secondary, leg, nic)?),
+        (Some(leg), Some(nic)) => Some(SenderLegState::open(Leg::Secondary, leg, nic, dscp)?),
         (Some(_), None) => return Err(ConfigError::NoSecondaryNic.into()),
     };
     Ok(Legs { primary, secondary })
@@ -201,11 +204,16 @@ enum LegSend {
 }
 
 impl SenderLegState {
-    fn open(leg: Leg, config: SenderLeg, nic: NetworkInterface) -> SenderInternalResult<Self> {
+    fn open(
+        leg: Leg,
+        config: SenderLeg,
+        nic: NetworkInterface,
+        dscp: Dscp,
+    ) -> SenderInternalResult<Self> {
         Ok(SenderLegState {
             leg,
             nic: nic.name.clone(),
-            socket: create_tx_socket(config.target, nic)?,
+            socket: create_tx_socket(config.target, nic, dscp)?,
             target: config.target,
             send_errors: RepeatedErrorLog::default(),
             up: true,
@@ -626,7 +634,8 @@ mod leg_test {
             .expect("bound")
             .local_addr()
             .expect("address");
-        SenderLegState::open(Leg::Secondary, SenderLeg { target }, iface).expect("leg opened")
+        SenderLegState::open(Leg::Secondary, SenderLeg { target }, iface, Dscp::default())
+            .expect("leg opened")
     }
 
     #[test]
@@ -926,6 +935,7 @@ mod realtime_test {
                     "tx".to_owned(),
                     "test".to_owned(),
                     Legs::redundant(iface.clone(), iface),
+                    Dscp::default(),
                     config,
                     Monitoring::disconnected(),
                     &s,
@@ -1069,6 +1079,7 @@ mod realtime_test {
                     "tx".to_owned(),
                     "test".to_owned(),
                     Legs::single(iface),
+                    Dscp::default(),
                     config,
                     Monitoring::disconnected(),
                     &s,
@@ -1158,6 +1169,7 @@ mod realtime_test {
                     ID.to_owned(),
                     "test".to_owned(),
                     Legs::single(iface),
+                    Dscp::default(),
                     config,
                     Monitoring::disconnected(),
                     &s,
@@ -1249,6 +1261,7 @@ mod realtime_test {
                     "rtcp-bye".to_owned(),
                     "test".to_owned(),
                     Legs::single(iface),
+                    Dscp::default(),
                     config,
                     Monitoring::disconnected(),
                     &s,
@@ -1337,6 +1350,7 @@ mod realtime_test {
                     "tx".to_owned(),
                     "test".to_owned(),
                     Legs::single(iface),
+                    Dscp::default(),
                     config,
                     Monitoring::disconnected(),
                     &s,

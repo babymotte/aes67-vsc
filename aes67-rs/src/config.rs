@@ -110,6 +110,56 @@ pub struct AudioConfig {
     pub nic: Legs<String>,
     #[serde(default = "default_sample_rate")]
     pub sample_rate: FramesPerSecond,
+    /// The class sent RTP packets are marked with, so switches can prioritize them.
+    #[serde(default)]
+    pub dscp: Dscp,
+}
+
+/// A Differentiated Services Code Point (RFC 2474): the class of service an IP packet is marked with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct Dscp(u8);
+
+impl Dscp {
+    /// Assured forwarding class 4, low drop probability: the class AES67 recommends for media packets.
+    pub const AF41: Dscp = Dscp(34);
+    /// Expedited forwarding: the class AES67 recommends for PTP event messages.
+    pub const EF: Dscp = Dscp(46);
+
+    /// The code point with the given value, which must fit into six bits.
+    pub const fn new(value: u8) -> Option<Dscp> {
+        if value < 64 { Some(Dscp(value)) } else { None }
+    }
+
+    pub const fn value(self) -> u8 {
+        self.0
+    }
+
+    /// The value of the IPv4 type of service or IPv6 traffic class field: the code point followed by the
+    /// two ECN bits, which are left at zero.
+    pub const fn traffic_class(self) -> u32 {
+        (self.0 as u32) << 2
+    }
+}
+
+impl Default for Dscp {
+    fn default() -> Self {
+        Dscp::AF41
+    }
+}
+
+impl TryFrom<u8> for Dscp {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Dscp::new(value).ok_or_else(|| format!("DSCP {value} is out of range (0–63)"))
+    }
+}
+
+impl From<Dscp> for u8 {
+    fn from(dscp: Dscp) -> Self {
+        dscp.0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +195,11 @@ impl Config {
             .await?
             .unwrap_or(default_sample_rate());
 
+        let dscp = wb
+            .get::<Dscp>(topic!(app_id, "config", "audio", "dscp"))
+            .await?
+            .unwrap_or_default();
+
         Ok(Config {
             ptp,
             audio: AudioConfig {
@@ -153,6 +208,7 @@ impl Config {
                     secondary: secondary_audio_nic,
                 },
                 sample_rate: audio_sample_rate,
+                dscp,
             },
         })
     }
@@ -179,6 +235,29 @@ pub fn adjust_labels_for_channel_count(channels: usize, channel_labels: &mut Vec
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn dscp_is_shifted_past_the_ecn_bits() {
+        assert_eq!(Dscp::AF41.traffic_class(), 0x88);
+        assert_eq!(Dscp::EF.traffic_class(), 0xb8);
+    }
+
+    #[test]
+    fn dscp_must_fit_into_six_bits() {
+        assert_eq!(serde_json::from_str::<Dscp>("63").expect("valid"), Dscp(63));
+        assert!(serde_json::from_str::<Dscp>("64").is_err());
+        assert_eq!(
+            serde_json::to_string(&Dscp::AF41).expect("serialized"),
+            "34"
+        );
+    }
+
+    #[test]
+    fn audio_config_defaults_to_af41() {
+        let config: AudioConfig =
+            serde_json::from_str(r#"{"nic":{"primary":"eth0"}}"#).expect("valid config");
+        assert_eq!(config.dscp, Dscp::AF41);
+    }
 
     #[test]
     fn phc_mode_with_secondary_nic_is_parsed() {

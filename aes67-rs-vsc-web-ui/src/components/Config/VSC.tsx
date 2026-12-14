@@ -198,6 +198,32 @@ export default function VSC() {
     setSampleRate(select.value);
   };
 
+  // the class sent RTP packets are marked with; AES67 recommends AF41 (34)
+  const [dscp, setDscp] = createWbSignal<number, number>(
+    `/config/audio/dscp`,
+    34,
+  );
+  const [dscpInput, setDscpInput] = createSignal<string | undefined>();
+  const parseDscp = (s: string) => {
+    const value = Number(s.trim());
+    return s.trim() !== "" &&
+      Number.isInteger(value) &&
+      value >= 0 &&
+      value < 64
+      ? value
+      : undefined;
+  };
+  const updateDscp = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const value = parseDscp(input.value);
+    if (value === undefined) {
+      setDscpInput(input.value);
+    } else {
+      setDscpInput(undefined);
+      setDscp(value);
+    }
+  };
+
   return (
     <div class="config-page">
       <h2>VSC Configuration</h2>
@@ -273,6 +299,20 @@ export default function VSC() {
           {(nic) => <NetworkInterfaceOption nic={nic} />}
         </For>
       </Select>
+
+      <label class="key" for="dscp">
+        DSCP (RTP):
+      </label>
+      <input
+        classList={{ invalid: dscpInput() !== undefined }}
+        disabled={running()}
+        id="dscp"
+        type="text"
+        inputmode="numeric"
+        title="0–63; AES67 recommends 34 (AF41) for audio and 46 (EF) for PTP"
+        value={dscpInput() ?? dscp().toString()}
+        onChange={updateDscp}
+      />
 
       <h3>PTP</h3>
       <label class="key" for="ptp-mode">
