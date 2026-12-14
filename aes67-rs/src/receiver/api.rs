@@ -18,7 +18,7 @@
 use crate::{
     buffer::receiver::{ReadResult, ReceiverBufferConsumer},
     error::ReceiverInternalResult,
-    formats::Frames,
+    formats::{FrameFormat, Frames},
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::instrument;
@@ -56,6 +56,8 @@ impl ReceiverApi {
         rx.await.ok();
     }
 
+    /// Read `buffer_size` frames starting at `ingress_time`, decoded into one buffer per channel (`None`
+    /// skips a channel).
     pub fn receive<'a>(
         &mut self,
         buffers: impl Iterator<Item = Option<&'a mut [f32]>>,
@@ -63,5 +65,16 @@ impl ReceiverApi {
         buffer_size: usize,
     ) -> ReceiverInternalResult<ReadResult> {
         self.rx.read(buffers, ingress_time, buffer_size)
+    }
+
+    /// Read as many complete frames starting at `ingress_time` as fit into `buffer`, as they were
+    /// received: interleaved and in the stream's wire format, see [`frame_format`](Self::frame_format).
+    pub fn receive_raw(&mut self, buffer: &mut [u8], ingress_time: Frames) -> ReadResult {
+        self.rx.read_raw(buffer, ingress_time)
+    }
+
+    /// The format of the stream's frames, i.e. of the data [`receive_raw`](Self::receive_raw) returns.
+    pub fn frame_format(&self) -> FrameFormat {
+        self.rx.frame_format()
     }
 }

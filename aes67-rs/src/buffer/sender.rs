@@ -200,6 +200,28 @@ impl SenderBufferProducer {
         }
     }
 
+    /// Write interleaved frames in the stream's wire format for the current period, starting `offset_frames`
+    /// frames into the period.
+    ///
+    /// Bytes that don't make up a complete frame and frames that don't fit into the current phase are
+    /// ignored; callers are expected to check [`free_frames`](Self::free_frames) first.
+    pub fn write_raw(&mut self, offset_frames: usize, frames: &[u8]) {
+        let first_frame = self.unsent_frames + offset_frames;
+        let frame_count = (frames.len() / self.bytes_per_frame)
+            .min(self.phase_frames.saturating_sub(first_frame));
+        let start_index = self.phase * self.phase_len + first_frame * self.bytes_per_frame;
+        let len = frame_count * self.bytes_per_frame;
+
+        // SAFETY: see write_channel
+        let audio_buffer = unsafe { self.buffer.slice_mut() };
+        audio_buffer[start_index..start_index + len].copy_from_slice(&frames[..len]);
+    }
+
+    /// The size of one frame in the stream's wire format, in bytes.
+    pub fn bytes_per_frame(&self) -> usize {
+        self.bytes_per_frame
+    }
+
     /// Hand the current period over to the sender thread.
     ///
     /// `ingress_time` is the media time of the first newly written frame, `written_frames` the number of

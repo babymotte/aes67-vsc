@@ -160,6 +160,35 @@ impl SenderApi {
         }
     }
 
+    /// Write the whole period at once as interleaved frames that are already in the stream's wire format,
+    /// instead of one channel at a time with [`write_channel`](Self::write_channel). Bytes that don't make
+    /// up a complete frame are ignored. Compensation works like it does for `write_channel`, with whole
+    /// frames.
+    pub fn write_raw(&mut self, frames: &[u8]) {
+        if self.rejected.is_some() {
+            return;
+        }
+
+        let bytes_per_frame = self.tx.bytes_per_frame();
+
+        if self.compensation > 0 {
+            let offset_frames = self.compensation as usize;
+            // insert first frame as many times as is required for the compensation, then write the actual buffer
+            if let Some(first_frame) = frames.get(..bytes_per_frame) {
+                for i in 0..offset_frames {
+                    self.tx.write_raw(i, first_frame);
+                }
+            }
+            self.tx.write_raw(offset_frames, frames);
+        } else if self.compensation < 0 {
+            let skip = self.compensation.unsigned_abs() as usize * bytes_per_frame;
+            let frames = frames.get(skip..).unwrap_or_default();
+            self.tx.write_raw(0, frames);
+        } else {
+            self.tx.write_raw(0, frames);
+        }
+    }
+
     /// Hand the current period over to the sender thread.
     ///
     /// Returns an error if the period was rejected or the sender is not ready, in which case the period is
@@ -266,6 +295,63 @@ mod test {
                 .zip(&samples[2..])
                 .all(|(a, b)| (a - b).abs() < 1e-4)
         );
+    }
+
+    /// Interleaved L24 stereo frames whose left and right samples are their index.
+    fn raw_frames(len: usize) -> Vec<u8> {
+        (0..len as u8).flat_map(|i| [0, 0, i, 0, 0, i]).collect()
+    }
+
+    fn write_raw(api: &mut SenderApi, ingress_time: Frames, compensation: i64, frames: &[u8]) {
+        api.start_write(ingress_time, frames.len() / 6, compensation);
+        api.write_raw(frames);
+    }
+
+    #[test]
+    fn raw_frames_are_sent_unchanged() {
+        let (mut api, mut rx) = sender();
+        let frames = raw_frames(48);
+        write_raw(&mut api, 1000, 0, &frames);
+        api.end_write().expect("period sent");
+
+        let packet = rx
+            .recv()
+            .expect("packets")
+            .iter()
+            .next()
+            .expect("one packet");
+        assert_eq!(packet.ingress_time, 1000);
+        assert_eq!(rx.payload(packet.payload_range), &frames[..]);
+    }
+
+    #[test]
+    fn compensation_applies_to_raw_frames() {
+        let (mut api, mut rx) = sender();
+        let frames = raw_frames(47);
+        write_raw(&mut api, 1000, 1, &frames);
+        api.end_write().expect("period sent");
+        let packet = rx
+            .recv()
+            .expect("packets")
+            .iter()
+            .next()
+            .expect("one packet");
+        assert_eq!(packet.ingress_time, 999);
+        let payload = rx.payload(packet.payload_range);
+        assert_eq!(&payload[..6], &frames[..6]);
+        assert_eq!(&payload[6..], &frames[..]);
+
+        let frames = raw_frames(50);
+        write_raw(&mut api, 2000, -2, &frames);
+        api.end_write().expect("period sent");
+        let packet = rx
+            .recv()
+            .expect("packets")
+            .iter()
+            .next()
+            .expect("one packet");
+        assert_eq!(packet.ingress_time, 2002);
+        assert_eq!(rx.payload(packet.payload_range), &frames[12..]);
     }
 
     #[test]
