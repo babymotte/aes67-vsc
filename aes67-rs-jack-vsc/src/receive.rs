@@ -152,6 +152,12 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
 
     let pre_req = Instant::now();
 
+    // ingress_time is fixed for this cycle, so waiting only helps while data is still arriving: once the
+    // stream stops (e.g. all network links are down) the missing frames never arrive. Wait for them at
+    // most half a period, so the rest of the cycle remains for everything else.
+    let sample_rate = state.config.audio_format.sample_rate;
+    let max_wait = frames_to_duration(ps.n_frames() as Frames / 2, sample_rate);
+
     loop {
         let buffers = state.ports.iter_mut().map(|p| Some(p.as_mut_slice(ps)));
 
@@ -164,8 +170,8 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
                 break;
             }
             Ok(ReadResult::NotReady(missing)) => {
-                // clock is likely not synced yet
-                if missing > ps.n_frames() as usize {
+                // more than a period missing: the clock is likely not synced yet
+                if missing > ps.n_frames() as usize || pre_req.elapsed() >= max_wait {
                     muted(state, ps);
                     break;
                 }
@@ -173,8 +179,8 @@ fn process(state: &mut State, client: &Client, ps: &ProcessScope) -> Control {
                 // yield thread and re-try
 
                 thread::sleep(frames_to_duration(
-                    missing as Frames / 10,
-                    state.config.audio_format.sample_rate,
+                    (missing as Frames / 10).max(1),
+                    sample_rate,
                 ));
                 continue;
             }

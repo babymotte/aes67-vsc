@@ -163,11 +163,19 @@ where
         }
     }
 
-    if let Err(e) = client
-        .deactivate()
-        .into_diagnostic()
-        .wrap_err("Could not deactivate JACK client")
-    {
+    // deactivating waits for the current process cycle to finish, which must not block the runtime
+    let deactivated = tokio::task::spawn_blocking(move || {
+        client
+            .deactivate()
+            .map(drop)
+            .into_diagnostic()
+            .wrap_err("Could not deactivate JACK client")
+    })
+    .await
+    .into_diagnostic()
+    .wrap_err("Deactivating JACK client panicked")
+    .flatten();
+    if let Err(e) = deactivated {
         error!("{e:?}");
     }
 
