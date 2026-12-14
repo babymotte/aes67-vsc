@@ -1,5 +1,5 @@
 /*
- * The status panels above the sender and receiver editors, see docs/design/web-ui.md.
+ * The status panels below the sender and receiver editors, see docs/design/web-ui.md.
  */
 import { For, Show, type JSX } from "solid-js";
 import {
@@ -54,7 +54,7 @@ function PacketTimeRow(props: {
   );
 }
 
-/** The stream as a whole on the left, its legs on the right, anything else below. */
+/** The stream as a whole, its legs and anything else: a column in portrait, a row in landscape. */
 function Panel(props: {
   running: boolean | undefined;
   stream: JSX.Element;

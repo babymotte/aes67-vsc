@@ -153,99 +153,106 @@ export default function Editor(props: { id: string }) {
     <div class="config-page">
       <h2>Receiver Configuration</h2>
 
-      <h3>General</h3>
+      <div class="config-sections">
+        <div class="config-section">
+          <h3>General</h3>
 
-      <label class="key" for="name">
-        Name:
-      </label>
-      <input
-        id="name"
-        type="text"
-        value={name()}
-        onChange={updateName}
-        // disabled={running()}
-      />
+          <label class="key" for="name">
+            Name:
+          </label>
+          <input
+            id="name"
+            type="text"
+            value={name()}
+            onChange={updateName}
+            // disabled={running()}
+          />
 
-      <label class="key" for="channels">
-        Channels:
-      </label>
-      <input
-        classList={{ invalid: invalidChannels(channels()) }}
-        id="channels"
-        type="text"
-        inputmode="numeric"
-        value={channels() || "0"}
-        onChange={updateChannels}
-        disabled={running()}
-      />
+          <label class="key" for="channels">
+            Channels:
+          </label>
+          <input
+            classList={{ invalid: invalidChannels(channels()) }}
+            id="channels"
+            type="text"
+            inputmode="numeric"
+            value={channels() || "0"}
+            onChange={updateChannels}
+            disabled={running()}
+          />
 
-      <label class="key" for="channelLabels">
-        Channel Labels:
-      </label>
-      <input
-        classList={{ invalid: invalidChannels(channels()) }}
-        id="channelLabels"
-        type="text"
-        value={channelLabels() || ""}
-        onChange={updateChannelLabels}
-        disabled={running()}
-      />
+          <label class="key" for="channelLabels">
+            Channel Labels:
+          </label>
+          <input
+            classList={{ invalid: invalidChannels(channels()) }}
+            id="channelLabels"
+            type="text"
+            value={channelLabels() || ""}
+            onChange={updateChannelLabels}
+            disabled={running()}
+          />
 
-      <label class="key" for="sampleFormat">
-        Bit Depth:
-      </label>
-      <Select
-        classList={{ invalid: invalidSampleFormat(sampleFormat()) }}
-        id="sampleFormat"
-        value={sampleFormat() || "0"}
-        onChange={updateSampleFormat}
-        disabled={running()}
-      >
-        <option value="L16">16 Bit</option>
-        <option value="L24">24 Bit</option>
-      </Select>
+          <label class="key" for="sampleFormat">
+            Bit Depth:
+          </label>
+          <Select
+            classList={{ invalid: invalidSampleFormat(sampleFormat()) }}
+            id="sampleFormat"
+            value={sampleFormat() || "0"}
+            onChange={updateSampleFormat}
+            disabled={running()}
+          >
+            <option value="L16">16 Bit</option>
+            <option value="L24">24 Bit</option>
+          </Select>
 
-      <label class="key" for="linkOffset">
-        Link Offset:
-      </label>
-      <input
-        classList={{ invalid: invalidLinkOffset(linkOffset()) }}
-        id="linkOffset"
-        type="text"
-        inputmode="numeric"
-        value={linkOffset()}
-        onChange={updateLinkOffset}
-        disabled={running()}
-      />
+          <label class="key" for="linkOffset">
+            Link Offset:
+          </label>
+          <input
+            classList={{ invalid: invalidLinkOffset(linkOffset()) }}
+            id="linkOffset"
+            type="text"
+            inputmode="numeric"
+            value={linkOffset()}
+            onChange={updateLinkOffset}
+            disabled={running()}
+          />
 
-      <label class="key" for="rtpOffset">
-        RTP Offset:
-      </label>
-      <input
-        classList={{ invalid: invalidRtpOffset(rtpOffset()) }}
-        id="rtpOffset"
-        type="text"
-        inputmode="numeric"
-        value={rtpOffset()}
-        onChange={updateRtpOffset}
-        disabled={running()}
-      />
+          <label class="key" for="rtpOffset">
+            RTP Offset:
+          </label>
+          <input
+            classList={{ invalid: invalidRtpOffset(rtpOffset()) }}
+            id="rtpOffset"
+            type="text"
+            inputmode="numeric"
+            value={rtpOffset()}
+            onChange={updateRtpOffset}
+            disabled={running()}
+          />
 
-      <label class="key" for="rtcp">
-        RTCP:
-      </label>
-      <Select
-        id="rtcp"
-        value={rtcp()}
-        onChange={updateRtcp}
-        disabled={running()}
-      >
-        <option value="off">Off</option>
-        <option value="on">On</option>
-      </Select>
-
-      <LegEditor fields={primary} prefix="Source" disabled={running()} />
-      <LegEditor fields={secondary} prefix="Source" disabled={running()} />
+          <label class="key" for="rtcp">
+            RTCP:
+          </label>
+          <Select
+            id="rtcp"
+            value={rtcp()}
+            onChange={updateRtcp}
+            disabled={running()}
+          >
+            <option value="off">Off</option>
+            <option value="on">On</option>
+          </Select>
+        </div>
+        <div class="config-section">
+          <LegEditor fields={primary} prefix="Source" disabled={running()} />
+        </div>
+        <div class="config-section">
+          <LegEditor fields={secondary} prefix="Source" disabled={running()} />
+        </div>
+      </div>
 
       <div class="separator" />
       <button

@@ -168,6 +168,37 @@ ul.main-menu li.selected {
   grid-column: 2;
 }
 
+/* the sections of a stream editor, side by side in landscape */
+
+.config-sections {
+  grid-column: span 2;
+  display: flex;
+  flex-direction: column;
+  gap: 1em;
+}
+
+/* looks like a card, but keeps the editor's heading style */
+.config-section {
+  background-color: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.6em 1.2em 1em;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  column-gap: 2em;
+  row-gap: 0.5em;
+  align-items: center;
+  align-content: start;
+}
+
+@media (orientation: landscape) {
+  .config-sections {
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+}
+
 .config-page .separator {
   grid-column: span 2;
   border-top: 1px solid var(--border);
@@ -455,37 +486,29 @@ select.invalid {
   max-width: 60em;
 }
 
-/* status panel above the stream editors */
+/* status panel below the stream editors */
 
 .stream-status {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   align-items: flex-start;
   gap: 1em 3em;
 }
 
-/* stream pages: status card above the editor, or to its right in landscape (wrapping back below
-   each other if the window is too narrow for both) */
+@media (orientation: landscape) {
+  .stream-status {
+    flex-direction: row;
+    justify-content: center;
+  }
+}
+
+/* stream pages: the editor with the status card below it, both as wide as the wider of them */
 
 .stream-page {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
   gap: 1.5em;
-}
-
-@media (orientation: landscape) {
-  .stream-page {
-    flex-direction: row-reverse;
-    flex-wrap: wrap;
-    justify-content: center;
-    align-items: center;
-    gap: 1.5em 3em;
-  }
-
-  .stream-page .stream-status {
-    flex-direction: column;
-  }
 }
 
 /* dialogs */

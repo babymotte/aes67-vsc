@@ -8,8 +8,8 @@ export default function Senders(props: { select?: string }) {
     <StreamList kind="tx" select={props.select}>
       {(id) => (
         <>
-          <SenderStatus id={id} />
           <Editor id={id} />
+          <SenderStatus id={id} />
         </>
       )}
     </StreamList>

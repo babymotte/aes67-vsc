@@ -140,89 +140,104 @@ export default function Editor(props: { id: string }) {
     <div class="config-page">
       <h2>Sender Configuration</h2>
 
-      <h3>General</h3>
+      <div class="config-sections">
+        <div class="config-section">
+          <h3>General</h3>
 
-      <label class="key" for="name">
-        Name:
-      </label>
-      <input
-        id="name"
-        type="text"
-        value={name()}
-        onChange={updateName}
-        // disabled={running()}
-      />
+          <label class="key" for="name">
+            Name:
+          </label>
+          <input
+            id="name"
+            type="text"
+            value={name()}
+            onChange={updateName}
+            // disabled={running()}
+          />
 
-      <label class="key" for="channels">
-        Channels:
-      </label>
-      <input
-        classList={{ invalid: invalidChannels(channels()) }}
-        id="channels"
-        type="text"
-        inputmode="numeric"
-        value={channels() || "0"}
-        onChange={updateChannels}
-        disabled={running()}
-      />
+          <label class="key" for="channels">
+            Channels:
+          </label>
+          <input
+            classList={{ invalid: invalidChannels(channels()) }}
+            id="channels"
+            type="text"
+            inputmode="numeric"
+            value={channels() || "0"}
+            onChange={updateChannels}
+            disabled={running()}
+          />
 
-      <label class="key" for="channelLabels">
-        Channel Labels:
-      </label>
-      <input
-        classList={{ invalid: invalidChannels(channels()) }}
-        id="channelLabels"
-        type="text"
-        value={channelLabels() || ""}
-        onChange={updateChannelLabels}
-        disabled={running()}
-      />
+          <label class="key" for="channelLabels">
+            Channel Labels:
+          </label>
+          <input
+            classList={{ invalid: invalidChannels(channels()) }}
+            id="channelLabels"
+            type="text"
+            value={channelLabels() || ""}
+            onChange={updateChannelLabels}
+            disabled={running()}
+          />
 
-      <label class="key" for="sampleFormat">
-        Bit Depth:
-      </label>
-      <Select
-        classList={{ invalid: invalidSampleFormat(sampleFormat()) }}
-        id="sampleFormat"
-        value={sampleFormat() || "0"}
-        onChange={updateSampleFormat}
-        disabled={running()}
-      >
-        <option value="L16">16 Bit</option>
-        <option value="L24">24 Bit</option>
-      </Select>
+          <label class="key" for="sampleFormat">
+            Bit Depth:
+          </label>
+          <Select
+            classList={{ invalid: invalidSampleFormat(sampleFormat()) }}
+            id="sampleFormat"
+            value={sampleFormat() || "0"}
+            onChange={updateSampleFormat}
+            disabled={running()}
+          >
+            <option value="L16">16 Bit</option>
+            <option value="L24">24 Bit</option>
+          </Select>
 
-      <label class="key" for="ptime">
-        Packet Time (ms):
-      </label>
-      <Select
-        id="ptime"
-        value={packetTime() || "1"}
-        onChange={updatePacketTime}
-        // disabled={running()}
-      >
-        <option value="4">4.0</option>
-        <option value="2">2.0</option>
-        <option value="1">1.0</option>
-        <option value="0.25">0.25</option>
-        <option value="0.125">0.125</option>
-      </Select>
+          <label class="key" for="ptime">
+            Packet Time (ms):
+          </label>
+          <Select
+            id="ptime"
+            value={packetTime() || "1"}
+            onChange={updatePacketTime}
+            // disabled={running()}
+          >
+            <option value="4">4.0</option>
+            <option value="2">2.0</option>
+            <option value="1">1.0</option>
+            <option value="0.25">0.25</option>
+            <option value="0.125">0.125</option>
+          </Select>
 
-      <label class="key" for="rtcp">
-        RTCP:
-      </label>
-      <Select
-        id="rtcp"
-        value={rtcp()}
-        onChange={updateRtcp}
-        disabled={running()}
-      >
-        <option value="off">Off</option>
-        <option value="on">On</option>
-      </Select>
-
-      <LegEditor fields={primary} prefix="Destination" disabled={running()} />
-      <LegEditor fields={secondary} prefix="Destination" disabled={running()} />
+          <label class="key" for="rtcp">
+            RTCP:
+          </label>
+          <Select
+            id="rtcp"
+            value={rtcp()}
+            onChange={updateRtcp}
+            disabled={running()}
+          >
+            <option value="off">Off</option>
+            <option value="on">On</option>
+          </Select>
+        </div>
+        <div class="config-section">
+          <LegEditor
+            fields={primary}
+            prefix="Destination"
+            disabled={running()}
+          />
+        </div>
+        <div class="config-section">
+          <LegEditor
+            fields={secondary}
+            prefix="Destination"
+            disabled={running()}
+          />
+        </div>
+      </div>
 
       <div class="separator" />
       <button
