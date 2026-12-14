@@ -19,7 +19,8 @@ use crate::{
     formats::{Frames, MilliSeconds},
     legs::Leg,
     monitoring::{
-        ReceiverState, ReceiverStatsReport, Report, SenderStatsReport, StateEvent, StatsReport,
+        ReceiverState, ReceiverStatsReport, Report, SenderCounter, SenderState, SenderStatsReport,
+        StateEvent, StatsReport,
     },
 };
 use std::collections::HashMap;
@@ -35,11 +36,11 @@ pub(super) async fn run(
     subsys: Subsystem,
     mut rx: broadcast::Receiver<Report>,
 ) -> Result<(), &'static str> {
-    let mut receivers = HashMap::<String, ReceiverLog>::new();
+    let mut log = Log::default();
     loop {
         select! {
             recv = rx.recv() => match recv {
-                Ok(report) => process(&mut receivers, report),
+                Ok(report) => log.process(report),
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!("Monitoring log backend lagged behind; skipped {n} reports");
                 }
@@ -76,12 +77,85 @@ fn scope(leg: Option<Leg>) -> String {
         .unwrap_or_default()
 }
 
-fn process(receivers: &mut HashMap<String, ReceiverLog>, report: Report) {
-    match report {
-        Report::State(StateEvent::Receiver(state)) => receiver_state(receivers, state),
-        Report::Stats(StatsReport::Receiver(stats)) => receiver_stats(receivers, stats),
-        Report::Stats(StatsReport::Sender(stats)) => sender_stats(stats),
-        Report::State(_) | Report::Stats(StatsReport::Vsc(_)) | Report::Health(_) => {}
+#[derive(Default)]
+struct Log {
+    receivers: HashMap<String, ReceiverLog>,
+    /// The sender counter totals logged so far.
+    sender_counters: HashMap<(String, SenderCounter), usize>,
+}
+
+impl Log {
+    fn process(&mut self, report: Report) {
+        match report {
+            Report::State(StateEvent::Receiver(state)) => {
+                receiver_state(&mut self.receivers, state)
+            }
+            Report::State(StateEvent::Sender(SenderState::Destroyed { id })) => {
+                self.sender_counters.retain(|(sender, _), _| *sender != id);
+            }
+            Report::Stats(StatsReport::Receiver(stats)) => {
+                receiver_stats(&mut self.receivers, stats)
+            }
+            Report::Stats(StatsReport::Sender(stats)) => self.sender_stats(stats),
+            Report::State(_) | Report::Stats(StatsReport::Vsc(_)) | Report::Health(_) => {}
+        }
+    }
+
+    fn sender_stats(&mut self, stats: SenderStatsReport) {
+        match stats {
+            SenderStatsReport::PacketTimeChanged {
+                sender,
+                ptime_frames,
+                packet_size,
+            } => info!(
+                "Sender {sender} sends {ptime_frames} frame(s) per packet, packet size {packet_size} bytes"
+            ),
+            SenderStatsReport::LegStatus { sender, leg, up } => {
+                if up {
+                    info!("Sender {sender} is sending packets on its {leg} leg again");
+                } else {
+                    warn!("Sender {sender} cannot send packets on its {leg} leg");
+                }
+            }
+            SenderStatsReport::Counter {
+                sender,
+                counter,
+                count,
+                ..
+            } => {
+                let total = self
+                    .sender_counters
+                    .entry((sender.clone(), counter))
+                    .or_default();
+                let new = count.saturating_sub(*total);
+                *total = count;
+                sender_counter(&sender, counter, new, count);
+            }
+            SenderStatsReport::Timing { .. } => {}
+        }
+    }
+}
+
+fn sender_counter(sender: &str, counter: SenderCounter, new: usize, total: usize) {
+    match counter {
+        SenderCounter::SentPackets(_) => {}
+        // a leg that is down is reported as such, its losses are only of interest in detail
+        SenderCounter::DroppedPackets(leg) => debug!(
+            "Sender {sender} dropped {new} packet(s) on its {leg} leg (send buffer full or no link), {total} in total"
+        ),
+        SenderCounter::FailedPackets(leg) => debug!(
+            "Sender {sender} could not send {new} packet(s) on its {leg} leg, {total} in total"
+        ),
+        SenderCounter::Gaps => {
+            warn!("Audio of sender {sender} was interrupted {new} time(s), {total} in total")
+        }
+        // the sender logs these itself, with details
+        SenderCounter::DiscardedPackets => debug!(
+            "Sender {sender} discarded {new} packet(s) too far ahead of the media clock, {total} in total"
+        ),
+        SenderCounter::RejectedPeriods => warn!(
+            "Sender {sender} could not take {new} period(s) of audio because it was not ready, {total} in total"
+        ),
     }
 }
 
@@ -224,24 +298,5 @@ fn measured_link_offset(
             "Receiver '{}' ({receiver}) is back within its configured link offset of {:.1} ms (measured {link_offset_ms:.1} ms)",
             r.label, r.link_offset
         );
-    }
-}
-
-fn sender_stats(stats: SenderStatsReport) {
-    match stats {
-        SenderStatsReport::PacketTimeChanged {
-            sender,
-            ptime_frames,
-            packet_size,
-        } => info!(
-            "Sender {sender} sends {ptime_frames} frame(s) per packet, packet size {packet_size} bytes"
-        ),
-        SenderStatsReport::LegStatus { sender, leg, up } => {
-            if up {
-                info!("Sender {sender} is sending packets on its {leg} leg again");
-            } else {
-                warn!("Sender {sender} cannot send packets on its {leg} leg");
-            }
-        }
     }
 }

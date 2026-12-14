@@ -18,7 +18,10 @@
 use crate::{
     formats::{Frames, MilliSeconds},
     legs::Leg,
-    monitoring::{Delay, ReceiverStatsReport, Report, RxStats, Skew, StatsReport},
+    monitoring::{
+        Delay, ReceiverStatsReport, Report, RxStats, Skew, StatsReport,
+        stats::{Counter, REPORT_INTERVAL},
+    },
     receiver::config::ReceiverConfig,
     seq_window::{Reception, SeqWindow, packet_index},
     time::{MICROS_PER_MILLI_F, MICROS_PER_SEC, MILLIS_PER_SEC_F},
@@ -28,7 +31,7 @@ use rtp_rs::Seq;
 use std::{
     collections::VecDeque,
     net::IpAddr,
-    time::{Duration, Instant, SystemTime},
+    time::{Instant, SystemTime},
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -40,35 +43,6 @@ const LEG_WINDOW: usize = 64;
 /// counted as lost although they arrived in time: 1024 packets are 128 ms at the smallest packet time
 /// of 125 µs.
 const STREAM_WINDOW: usize = 1024;
-/// How often counters and averages are reported at most.
-const REPORT_INTERVAL: Duration = Duration::from_secs(1);
-
-/// A counter that is reported at most once per [`REPORT_INTERVAL`] after it has changed.
-#[derive(Default)]
-struct Counter {
-    total: usize,
-    changed_since: Option<Instant>,
-}
-
-impl Counter {
-    fn add(&mut self, n: usize) {
-        if n > 0 {
-            self.total += n;
-            self.changed_since.get_or_insert_with(Instant::now);
-        }
-    }
-
-    /// The total, if it has changed and is due to be reported.
-    fn due(&mut self) -> Option<usize> {
-        let since = self.changed_since?;
-        if since.elapsed() < REPORT_INTERVAL {
-            return None;
-        }
-        self.changed_since = None;
-        Some(self.total)
-    }
-}
-
 struct LegStats {
     window: SeqWindow<LEG_WINDOW>,
     lost: Counter,

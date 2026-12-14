@@ -26,6 +26,7 @@ use std::{
     ops::Range,
     sync::{
         Arc,
+        atomic::{AtomicUsize, Ordering},
         mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
     time::Duration,
@@ -57,6 +58,7 @@ pub fn sender_buffer_channel(
     let phase_frames = MAX_PERIOD_FRAMES + 2 * max_ptime_frames;
     let phase_len = phase_frames * bytes_per_frame;
     let buffer = SharedBuffer::new(phases * phase_len);
+    let rejected_periods = Arc::new(AtomicUsize::new(0));
 
     (
         SenderBufferProducer {
@@ -69,10 +71,12 @@ pub fn sender_buffer_channel(
             phases,
             phase_frames,
             phase_len,
+            rejected_periods: rejected_periods.clone(),
         },
         SenderBufferConsumer {
             buffer,
             rx,
+            rejected_periods,
             max_lead_frames: (phases * phase_frames) as Frames,
         },
     )
@@ -89,6 +93,8 @@ pub struct SenderBufferProducer {
     phases: usize,
     phase_frames: usize,
     phase_len: usize,
+    /// Periods dropped because the sender thread was not ready, shared with the consumer for monitoring.
+    rejected_periods: Arc<AtomicUsize>,
 }
 
 /// A single RTP packet's payload within the sender buffer.
@@ -136,6 +142,7 @@ impl OutgoingPackets {
 pub struct SenderBufferConsumer {
     buffer: Arc<SharedBuffer<u8>>,
     rx: Receiver<OutgoingPackets>,
+    rejected_periods: Arc<AtomicUsize>,
     max_lead_frames: Frames,
 }
 
@@ -245,6 +252,7 @@ impl SenderBufferProducer {
             Err(TrySendError::Full(_)) => {
                 // drop this period; the phase was not handed over, so it can be reused for the next one
                 self.unsent_frames = 0;
+                self.rejected_periods.fetch_add(1, Ordering::Relaxed);
                 return Err(SenderInternalError::SenderNotReady);
             }
             Err(TrySendError::Disconnected(_)) => return Err(SenderInternalError::SenderStopped),
@@ -282,6 +290,11 @@ impl SenderBufferConsumer {
     /// timestamp from a time base that is no longer valid, e.g. because the media clock was stepped.
     pub fn max_lead_frames(&self) -> Frames {
         self.max_lead_frames
+    }
+
+    /// The number of periods the producer dropped so far because the sender thread was not ready.
+    pub fn rejected_periods(&self) -> usize {
+        self.rejected_periods.load(Ordering::Relaxed)
     }
 
     /// Pointer to the shared audio buffer, for monitoring purposes.
@@ -488,6 +501,8 @@ mod test {
             assert!(matches!(res, Err(SenderInternalError::SenderNotReady)));
             ingress_time += 480;
         }
+        // the consumer can tell how many were dropped
+        assert_eq!(rx.rejected_periods(), 2 * PHASES);
 
         for i in 0..queue_len {
             let packets = rx.recv().expect("queued period");

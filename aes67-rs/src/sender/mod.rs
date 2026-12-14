@@ -25,7 +25,7 @@ use crate::{
     error::{ConfigError, SenderInternalError, SenderInternalResult, WrappedRtpPacketBuildError},
     formats::{Frames, frames_to_duration, rtp_header_len},
     legs::{Leg, Legs},
-    monitoring::Monitoring,
+    monitoring::{Monitoring, SendOutcome},
     nic::link_up,
     sender::{
         api::{SenderApi, SenderApiMessage},
@@ -230,31 +230,44 @@ impl SenderLegState {
     }
 }
 
+/// What happened when a packet was sent on one leg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LegResult {
+    leg: Leg,
+    outcome: SendOutcome,
+    /// The new state of the leg (`up`), if it changed.
+    status_change: Option<bool>,
+}
+
 /// Send a packet on all legs. A full send buffer is waited for only until at least one leg has taken the
 /// packet, so a stuck leg never holds up the others; it drops the packet instead. Legs that are down are
-/// never waited for. Returns the legs whose state changed.
-fn send_on_legs(legs: &mut Legs<SenderLegState>, packet: &[u8]) -> [Option<(Leg, bool)>; 2] {
+/// never waited for. Returns what happened on each leg.
+fn send_on_legs(legs: &mut Legs<SenderLegState>, packet: &[u8]) -> [Option<LegResult>; 2] {
     let mut legs = [Some(&mut legs.primary), legs.secondary.as_mut()];
     let now = Instant::now();
 
-    let mut delivered = false;
-    let mut blocked = [false; 2];
-    for (leg, blocked) in legs.iter_mut().zip(&mut blocked) {
+    // `None` while the leg's send buffer is full
+    let mut outcomes = [None; 2];
+    for (leg, outcome) in legs.iter_mut().zip(&mut outcomes) {
         if let Some(leg) = leg {
-            match leg.try_send(packet, now) {
-                LegSend::Sent => delivered = true,
-                LegSend::WouldBlock => *blocked = true,
-                LegSend::Failed => {}
-            }
+            *outcome = match leg.try_send(packet, now) {
+                LegSend::Sent => Some(SendOutcome::Sent),
+                LegSend::WouldBlock => None,
+                LegSend::Failed => Some(SendOutcome::Failed),
+            };
         }
     }
+    let blocked = |leg: &Option<&mut SenderLegState>, outcome: &Option<SendOutcome>| {
+        leg.is_some() && outcome.is_none()
+    };
 
     let deadline = now + SEND_BUFFER_FULL_TIMEOUT;
     loop {
+        let delivered = outcomes.contains(&Some(SendOutcome::Sent));
         let waiting_for_up_leg = legs
             .iter()
-            .zip(&blocked)
-            .any(|(leg, blocked)| *blocked && leg.as_ref().is_some_and(|it| it.up));
+            .zip(&outcomes)
+            .any(|(leg, outcome)| blocked(leg, outcome) && leg.as_ref().is_some_and(|it| it.up));
         let now = Instant::now();
         if delivered || !waiting_for_up_leg || now >= deadline {
             break;
@@ -262,8 +275,8 @@ fn send_on_legs(legs: &mut Legs<SenderLegState>, packet: &[u8]) -> [Option<(Leg,
 
         let sockets = legs
             .iter()
-            .zip(&blocked)
-            .filter(|(_, blocked)| **blocked)
+            .zip(&outcomes)
+            .filter(|(leg, outcome)| blocked(leg, outcome))
             .filter_map(|(leg, _)| leg.as_ref().map(|it| &it.socket));
         if let Err(e) = wait_writable(sockets, deadline - now) {
             warn!("Could not wait for send buffer space: {e}");
@@ -271,31 +284,41 @@ fn send_on_legs(legs: &mut Legs<SenderLegState>, packet: &[u8]) -> [Option<(Leg,
         }
 
         let now = Instant::now();
-        for (leg, blocked) in legs.iter_mut().zip(&mut blocked) {
-            if let (Some(leg), true) = (leg, *blocked) {
-                match leg.try_send(packet, now) {
-                    LegSend::Sent => {
-                        delivered = true;
-                        *blocked = false;
-                    }
-                    LegSend::WouldBlock => {}
-                    LegSend::Failed => *blocked = false,
-                }
+        for (leg, outcome) in legs.iter_mut().zip(&mut outcomes) {
+            if let Some(leg) = leg
+                && outcome.is_none()
+            {
+                *outcome = match leg.try_send(packet, now) {
+                    LegSend::Sent => Some(SendOutcome::Sent),
+                    LegSend::WouldBlock => None,
+                    LegSend::Failed => Some(SendOutcome::Failed),
+                };
             }
         }
     }
 
     let now = Instant::now();
-    let mut changes = [None; 2];
-    for ((leg, blocked), change) in legs.iter_mut().zip(blocked).zip(&mut changes) {
+    let mut results = [None; 2];
+    for ((leg, outcome), result) in legs.iter_mut().zip(outcomes).zip(&mut results) {
         if let Some(leg) = leg {
-            if blocked {
-                leg.failed(&io::Error::from(io::ErrorKind::WouldBlock), now);
-            }
-            *change = leg.update_status(now).map(|up| (leg.leg, up));
+            let outcome = match outcome {
+                // the network stack accepts packets for an interface without a link, which then
+                // discards them
+                Some(SendOutcome::Sent) if leg.link_up(now) == Some(false) => SendOutcome::Dropped,
+                Some(outcome) => outcome,
+                None => {
+                    leg.failed(&io::Error::from(io::ErrorKind::WouldBlock), now);
+                    SendOutcome::Dropped
+                }
+            };
+            *result = Some(LegResult {
+                leg: leg.leg,
+                outcome,
+                status_change: leg.update_status(now),
+            });
         }
     }
-    changes
+    results
 }
 
 struct Sender {
@@ -321,6 +344,7 @@ impl Sender {
 
         let mut clock_errors = RepeatedErrorLog::default();
         let mut packet_errors = RepeatedErrorLog::default();
+        let mut rejected_periods = 0;
 
         while !exit.load(Ordering::SeqCst) {
             // wait for the next period's packets, but not forever, so shutdown and API requests are
@@ -333,6 +357,13 @@ impl Sender {
 
             if let Some(packets) = packets {
                 self.send_period(packets, &mut clock_errors, &mut packet_errors);
+            }
+
+            // counted by the audio side, which must not send monitoring events itself
+            let rejected = self.rx.rejected_periods();
+            if rejected != rejected_periods {
+                self.report_periods_rejected(rejected - rejected_periods);
+                rejected_periods = rejected;
             }
 
             match self.api_rx.try_recv() {
@@ -407,6 +438,7 @@ impl Sender {
         }
 
         if discarded > 0 {
+            self.report_packets_discarded(discarded);
             warn!(
                 "Sender '{}' discarded {discarded} packets that were up to {max_discarded_lead} frames ahead of the media clock. The media clock has probably been stepped.",
                 self.id
@@ -447,25 +479,29 @@ impl Sender {
         let pre_send = self.clock.current_time();
 
         // errors are logged per leg, a failing leg never stops the other one
-        let changes = send_on_legs(&mut self.legs, &self.rtp_buffer[..len]);
+        let results = send_on_legs(&mut self.legs, &self.rtp_buffer[..len]);
 
         let post_send = self.clock.current_time();
 
-        for (leg, up) in changes.into_iter().flatten() {
-            self.report_leg_status(leg, up);
+        for result in results.iter().flatten() {
+            if let Some(up) = result.status_change {
+                self.report_leg_status(result.leg, up);
+            }
         }
 
         // timing stats are optional, clock errors are already reported by the caller
-        if let (Ok(pre_send), Ok(post_send)) = (pre_send, post_send) {
-            self.report_packet_sent(
-                self.config.ptime_frames(),
-                len,
-                ingress_time,
-                seq,
-                pre_send,
-                post_send,
-            );
-        }
+        let timing = match (pre_send, post_send) {
+            (Ok(pre_send), Ok(post_send)) => Some((pre_send, post_send)),
+            _ => None,
+        };
+        self.report_packet_sent(
+            self.config.ptime_frames(),
+            len,
+            ingress_time,
+            seq,
+            timing,
+            results.map(|it| it.map(|it| (it.leg, it.outcome))),
+        );
 
         Ok(())
     }
@@ -583,6 +619,41 @@ mod leg_test {
     }
 
     #[test]
+    fn each_legs_outcome_is_reported() {
+        let mut primary = leg();
+        primary.leg = Leg::Primary;
+        let mut secondary = leg();
+        // sending to the broadcast address is refused, the socket doesn't allow broadcasts
+        secondary.target = ([255, 255, 255, 255], 5004).into();
+        let mut legs = Legs::redundant(primary, secondary);
+
+        let [primary, secondary] = send_on_legs(&mut legs, &[0; 16]);
+        let primary = primary.expect("primary result");
+        let secondary = secondary.expect("secondary result");
+        assert_eq!(primary.leg, Leg::Primary);
+        assert_eq!(primary.outcome, SendOutcome::Sent);
+        assert_eq!(secondary.leg, Leg::Secondary);
+        assert_eq!(secondary.outcome, SendOutcome::Failed);
+
+        let mut single = Legs::single(leg());
+        let [primary, secondary] = send_on_legs(&mut single, &[0; 16]);
+        assert_eq!(primary.map(|it| it.outcome), Some(SendOutcome::Sent));
+        assert_eq!(secondary, None);
+    }
+
+    #[test]
+    fn packets_sent_without_link_are_dropped() {
+        let mut single = Legs::single(leg());
+        single.primary.link = Some((Some(false), Instant::now()));
+
+        let [primary, _] = send_on_legs(&mut single, &[0; 16]);
+        let primary = primary.expect("primary result");
+        // the network stack accepted the packet, but the interface discards it
+        assert_eq!(primary.outcome, SendOutcome::Dropped);
+        assert_eq!(primary.status_change, Some(false));
+    }
+
+    #[test]
     fn link_state_is_cached() {
         let mut leg = leg();
         let now = Instant::now();
@@ -691,6 +762,8 @@ mod monitoring {
 
     impl Sender {
         pub(crate) fn report_sender_created(&self, buffer: AudioBufferPointer) {
+            self.monitoring
+                .sender_stats(TxStats::Started(self.config.clone()));
             self.monitoring.sender_state(SenderState::Created {
                 id: self.id.clone(),
                 label: self.label.clone(),
@@ -705,17 +778,27 @@ mod monitoring {
             packet_size: usize,
             ingress_time: Frames,
             seq: Seq,
-            pre_send: Time,
-            post_send: Time,
+            timing: Option<(Time, Time)>,
+            legs: [Option<(Leg, SendOutcome)>; 2],
         ) {
             self.monitoring.sender_stats(TxStats::PacketSent {
                 ptime_frames,
                 packet_size,
                 ingress_time,
                 seq,
-                pre_send,
-                post_send,
+                timing,
+                legs,
             });
+        }
+
+        pub(crate) fn report_packets_discarded(&self, count: usize) {
+            self.monitoring
+                .sender_stats(TxStats::PacketsDiscarded(count));
+        }
+
+        pub(crate) fn report_periods_rejected(&self, count: usize) {
+            self.monitoring
+                .sender_stats(TxStats::PeriodsRejected(count));
         }
 
         pub(crate) fn report_leg_status(&self, leg: Leg, up: bool) {

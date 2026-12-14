@@ -26,10 +26,42 @@ use crate::monitoring::{
         playout_stats::PlayoutStats, receiver_stats::ReceiverStats, sender_stats::SenderStats,
     },
 };
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    time::{Duration, Instant},
+};
 use tokio::{select, sync::mpsc};
 use tosub::Subsystem;
 use tracing::info;
+
+/// How often counters and averages are reported at most.
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A counter that is reported at most once per [`REPORT_INTERVAL`] after it has changed.
+#[derive(Default)]
+struct Counter {
+    total: usize,
+    changed_since: Option<Instant>,
+}
+
+impl Counter {
+    fn add(&mut self, n: usize) {
+        if n > 0 {
+            self.total += n;
+            self.changed_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// The total, if it has changed and is due to be reported.
+    fn due(&mut self) -> Option<usize> {
+        let since = self.changed_since?;
+        if since.elapsed() < REPORT_INTERVAL {
+            return None;
+        }
+        self.changed_since = None;
+        Some(self.total)
+    }
+}
 
 pub async fn stats(
     subsys: Subsystem,

@@ -187,6 +187,43 @@ pub enum SenderStatsReport {
     },
     /// Packets could not be sent on a leg (`up == false`), or can be sent again.
     LegStatus { sender: String, leg: Leg, up: bool },
+    /// The total of a counter so far.
+    Counter {
+        sender: String,
+        counter: SenderCounter,
+        count: usize,
+        timestamp: SystemTime,
+    },
+    /// Send timing over the last reporting interval.
+    Timing {
+        sender: String,
+        transmit_delay: TransmitDelay,
+        max_send_duration_us: u64,
+    },
+}
+
+/// What a sender counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SenderCounter {
+    SentPackets(Leg),
+    /// Packets that did not reach the network (send buffer full, no link).
+    DroppedPackets(Leg),
+    /// Packets the network stack rejected.
+    FailedPackets(Leg),
+    /// Audio that did not continue where the previous packet ended.
+    Gaps,
+    /// Packets too far ahead of the media clock, e.g. after a clock step.
+    DiscardedPackets,
+    /// Periods the audio side could not hand over because the sender thread was not ready.
+    RejectedPeriods,
+}
+
+/// How late packets left relative to their ingress time.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransmitDelay {
+    pub average_ms: f32,
+    pub max_ms: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -270,20 +307,35 @@ pub enum Stats {
 
 #[derive(Debug, Clone)]
 pub enum TxStats {
-    BufferOverflow,
+    /// The configuration of the sender; reported once when it starts.
+    Started(SenderConfig),
     PacketSent {
         ptime_frames: Frames,
         packet_size: usize,
         ingress_time: Frames,
         seq: Seq,
-        pre_send: Time,
-        post_send: Time,
+        /// The media clock right before and after sending, if it could be read.
+        timing: Option<(Time, Time)>,
+        /// What happened to the packet on each leg.
+        legs: [Option<(Leg, SendOutcome)>; 2],
     },
+    /// Packets that were too far ahead of the media clock to be sent, e.g. after a clock step.
+    PacketsDiscarded(usize),
+    /// Periods the audio side could not hand over because the sender thread was not ready.
+    PeriodsRejected(usize),
     /// Packets could not be sent on a leg (`up == false`), or can be sent again.
-    LegStatus {
-        leg: Leg,
-        up: bool,
-    },
+    LegStatus { leg: Leg, up: bool },
+}
+
+/// What happened to a packet on one leg of a sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    Sent,
+    /// The packet did not reach the network: the send buffer stayed full until it was given up, or
+    /// the interface has no link.
+    Dropped,
+    /// The network stack rejected the packet (e.g. no route).
+    Failed,
 }
 
 #[derive(Debug, Clone)]

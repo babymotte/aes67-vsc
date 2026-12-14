@@ -21,8 +21,8 @@ use crate::{
     legs::{Leg, Legs},
     monitoring::{
         Delay, HealthReport, ReceiverHealthReport, ReceiverState, ReceiverStatsReport, Report,
-        SenderHealthReport, SenderState, SenderStatsReport, Skew, StateEvent, StatsReport,
-        VscHealthReport, VscState, VscStatsReport,
+        SenderCounter, SenderHealthReport, SenderState, SenderStatsReport, Skew, StateEvent,
+        StatsReport, TransmitDelay, VscHealthReport, VscState, VscStatsReport,
     },
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
@@ -35,9 +35,10 @@ use tosub::Subsystem;
 use tracing::{info, warn};
 use worterbuch_client::{Value, Worterbuch, topic};
 
+/// How often something happened so far, and when it last happened.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LostPackets {
+struct EventCount {
     count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(with = "serde_millis")]
@@ -50,12 +51,25 @@ struct SenderStats {
     ptime_frames: Frames,
     packet_size: usize,
     legs: Legs<SenderLegStats>,
+    transmit_delay: TransmitDelay,
+    max_send_duration_us: u64,
+    /// Audio that did not continue where the previous packet ended.
+    gaps: EventCount,
+    /// Packets too far ahead of the media clock, e.g. after a clock step.
+    discarded_packets: EventCount,
+    /// Periods the audio side could not hand over because the sender thread was not ready.
+    rejected_periods: EventCount,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SenderLegStats {
     up: bool,
+    sent_packets: usize,
+    /// Packets that did not reach the network (send buffer full, no link).
+    dropped_packets: EventCount,
+    /// Packets the network stack rejected.
+    failed_packets: EventCount,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,9 +81,9 @@ struct ReceiverStats {
     measured_link_offset_frames: Frames,
     measured_link_offset_millis: f32,
     /// Packets lost on all legs.
-    lost_packets: LostPackets,
+    lost_packets: EventCount,
     /// Packets whose first copy arrived too late for playout.
-    late_packets: LostPackets,
+    late_packets: EventCount,
     muted: bool,
     legs: Legs<LegStats>,
     /// The average difference in arrival time between the legs of a redundant stream.
@@ -81,8 +95,8 @@ struct ReceiverStats {
 #[serde(rename_all = "camelCase")]
 struct LegStats {
     up: bool,
-    lost_packets: LostPackets,
-    late_packets: LostPackets,
+    lost_packets: EventCount,
+    late_packets: EventCount,
 }
 
 /// How the status of PHCs is published, see `docs/design/monitoring.md`.
@@ -91,7 +105,7 @@ struct LegStats {
 struct PhcData {
     followed_leg: Option<Leg>,
     leg_difference_ns: Option<i64>,
-    failovers: LostPackets,
+    failovers: EventCount,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_failover: Option<FailoverData>,
     legs: Legs<PhcLegData>,
@@ -136,7 +150,7 @@ impl From<&PhcStatus> for PhcData {
         PhcData {
             followed_leg: status.followed_leg,
             leg_difference_ns: status.leg_difference_ns,
-            failovers: LostPackets {
+            failovers: EventCount {
                 count: status.failovers as usize,
                 last: status.last_failover.as_ref().map(|it| it.time),
             },
@@ -367,7 +381,10 @@ impl ObservabilityActor {
         address: AudioBufferPointer,
     ) {
         let stats = SenderStats {
-            legs: config.legs.as_ref().map(|_| SenderLegStats { up: true }),
+            legs: config.legs.as_ref().map(|_| SenderLegStats {
+                up: true,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let data = SenderData {
@@ -453,23 +470,69 @@ impl ObservabilityActor {
                     .await;
             }
             SenderStatsReport::LegStatus { sender, leg, up } => {
-                self.sender_leg_status_changed(sender, leg, up).await;
+                self.update_sender_stats(sender, |stats| {
+                    if let Some(leg) = sender_leg_stats(stats, leg) {
+                        leg.up = up;
+                    }
+                })
+                .await;
+            }
+            SenderStatsReport::Counter {
+                sender,
+                counter,
+                count,
+                timestamp,
+            } => {
+                let events = EventCount {
+                    count,
+                    last: Some(timestamp),
+                };
+                self.update_sender_stats(sender, |stats| match counter {
+                    SenderCounter::SentPackets(leg) => {
+                        if let Some(leg) = sender_leg_stats(stats, leg) {
+                            leg.sent_packets = count;
+                        }
+                    }
+                    SenderCounter::DroppedPackets(leg) => {
+                        if let Some(leg) = sender_leg_stats(stats, leg) {
+                            leg.dropped_packets = events;
+                        }
+                    }
+                    SenderCounter::FailedPackets(leg) => {
+                        if let Some(leg) = sender_leg_stats(stats, leg) {
+                            leg.failed_packets = events;
+                        }
+                    }
+                    SenderCounter::Gaps => stats.gaps = events,
+                    SenderCounter::DiscardedPackets => stats.discarded_packets = events,
+                    SenderCounter::RejectedPeriods => stats.rejected_periods = events,
+                })
+                .await;
+            }
+            SenderStatsReport::Timing {
+                sender,
+                transmit_delay,
+                max_send_duration_us,
+            } => {
+                self.update_sender_stats(sender, |stats| {
+                    stats.transmit_delay = transmit_delay;
+                    stats.max_send_duration_us = max_send_duration_us;
+                })
+                .await;
             }
         }
     }
 
-    async fn sender_leg_status_changed(&mut self, qualified_id: String, leg: Leg, up: bool) {
+    /// Change the stats of a sender and publish what changed.
+    async fn update_sender_stats(
+        &mut self,
+        qualified_id: String,
+        update: impl FnOnce(&mut SenderStats),
+    ) {
         let Some(sender) = self.senders.get_mut(&qualified_id) else {
             return;
         };
-        let stats = match leg {
-            Leg::Primary => Some(&mut sender.stats.legs.primary),
-            Leg::Secondary => sender.stats.legs.secondary.as_mut(),
-        };
-        let Some(stats) = stats else {
-            return;
-        };
-        stats.up = up;
+        update(&mut sender.stats);
         let stats = sender.stats.clone();
         self.publish_sender_stats(&qualified_id, stats).await;
     }
@@ -538,13 +601,11 @@ impl ObservabilityActor {
         ptime_frames: Frames,
         packet_size: usize,
     ) {
-        let Some(sender) = self.senders.get_mut(&qualified_id) else {
-            return;
-        };
-        sender.stats.ptime_frames = ptime_frames;
-        sender.stats.packet_size = packet_size;
-        let stats = sender.stats.clone();
-        self.publish_sender_stats(&qualified_id, stats).await;
+        self.update_sender_stats(qualified_id, |stats| {
+            stats.ptime_frames = ptime_frames;
+            stats.packet_size = packet_size;
+        })
+        .await;
     }
 
     async fn receiver_clock_offset_changed(&mut self, qualified_id: String, offset: u64) {
@@ -605,7 +666,7 @@ impl ObservabilityActor {
         let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
             return;
         };
-        let counter = LostPackets {
+        let counter = EventCount {
             count: lost_packets,
             last: Some(timestamp),
         };
@@ -630,7 +691,7 @@ impl ObservabilityActor {
         let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
             return;
         };
-        let counter = LostPackets {
+        let counter = EventCount {
             count: late_packets,
             last: Some(timestamp),
         };
@@ -732,8 +793,9 @@ impl ObservabilityActor {
         publish_individual(&self.wb, topic!(qualified_id, "config"), config).await;
     }
 
-    async fn publish_sender_stats(&self, qualified_id: &str, stats: SenderStats) {
-        publish_individual(&self.wb, topic!(qualified_id, "stats"), stats).await;
+    async fn publish_sender_stats(&mut self, qualified_id: &str, stats: SenderStats) {
+        self.publish_changed(topic!(qualified_id, "stats"), stats)
+            .await;
     }
 
     async fn publish_sender_label(&self, qualified_id: &str, label: String) {
@@ -745,6 +807,8 @@ impl ObservabilityActor {
             .pdelete_async(topic!(qualified_id, "#"), true)
             .await
             .ok();
+        let prefix = topic!(qualified_id, "");
+        self.published.retain(|key, _| !key.starts_with(&prefix));
     }
 
     async fn publish_receiver(&self, qualified_id: &str, data: ReceiverData) {
@@ -797,6 +861,13 @@ fn individual_values(key: String, object: Value, values: &mut Vec<(String, Value
         }
     } else {
         values.push((key, object));
+    }
+}
+
+fn sender_leg_stats(stats: &mut SenderStats, leg: Leg) -> Option<&mut SenderLegStats> {
+    match leg {
+        Leg::Primary => Some(&mut stats.legs.primary),
+        Leg::Secondary => stats.legs.secondary.as_mut(),
     }
 }
 
