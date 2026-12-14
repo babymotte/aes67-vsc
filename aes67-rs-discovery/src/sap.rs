@@ -26,7 +26,24 @@ use std::time::SystemTime;
 use tokio::select;
 use tosub::Subsystem;
 use tracing::{debug, info};
-use worterbuch_client::{Worterbuch, topic};
+use worterbuch_client::{Value, Worterbuch, topic};
+
+/// SAP on one of the audio network interfaces: announces sessions and stores the ones it discovers.
+pub struct SapLeg {
+    pub sap: Sap,
+    task: Option<Subsystem>,
+}
+
+impl SapLeg {
+    /// Send deletions for the announced sessions, stop discovering and forget the discovered
+    /// sessions. Returns once SAP has stopped.
+    pub async fn stop(&self) {
+        if let Some(task) = &self.task {
+            task.request_local_shutdown();
+            task.join().await.ok();
+        }
+    }
+}
 
 pub async fn start_discovery(
     subsys: &Subsystem,
@@ -34,13 +51,13 @@ pub async fn start_discovery(
     wb: Worterbuch,
     leg: Leg,
     iface_name: &str,
-) -> DiscoveryResult<Sap> {
+) -> DiscoveryResult<SapLeg> {
     info!("Starting SAP discovery on {leg} network interface {iface_name} …");
 
     let (sap, mut events) = Sap::new(iface_name, SapConfig::default()).await?;
 
     let sapc = sap.clone();
-    subsys.spawn(format!("sap-{leg}"), move |s| async move {
+    let task = subsys.spawn(format!("sap-{leg}"), move |s| async move {
         // TODO fetch current discovery entries
         // TODO track session age and remove old ones
 
@@ -54,14 +71,18 @@ pub async fn start_discovery(
             }
         }
 
-        sapc.delete_all_sessions().await?;
+        // sends a deletion for each announced session
+        sapc.shutdown().await;
+        // what was discovered on this leg is no longer kept up to date
+        wb.pdelete::<Value>(topic!(app_id, "discovery", "sap", leg, "#"), true)
+            .await?;
 
         info!("SAP discovery on {leg} network interface stopped.");
 
         Ok::<(), DiscoveryError>(())
     });
 
-    Ok(sap)
+    Ok(SapLeg { sap, task })
 }
 
 /// Announcements are stored per leg, so that a session that is announced on both networks stays known while

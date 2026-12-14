@@ -26,7 +26,7 @@ use aes67_rs::{
     receiver::config::SessionInfo,
 };
 use aes67_rs_sdp::SdpWrapper;
-use sap_rs::Sap;
+use sap::SapLeg;
 use sdp::SessionDescription;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, hash::Hash, time::SystemTime};
@@ -93,6 +93,9 @@ enum DiscoveryApiMessage {
         nics: Legs<String>,
         tx: oneshot::Sender<Result<(), DiscoveryError>>,
     },
+    StopSapDiscovery {
+        tx: oneshot::Sender<()>,
+    },
 }
 
 #[derive(Clone)]
@@ -144,6 +147,17 @@ impl DiscoveryApi {
             .ok();
         rx.await?
     }
+
+    /// Stop SAP: deletions are sent for the announced sessions and the discovered sessions are
+    /// forgotten. SAP can be started again afterwards, e.g. on other network interfaces.
+    pub async fn stop_sap_discovery(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(DiscoveryApiMessage::StopSapDiscovery { tx })
+            .await
+            .ok();
+        rx.await.ok();
+    }
 }
 
 struct ApiActor {
@@ -151,7 +165,7 @@ struct ApiActor {
     api_rx: mpsc::Receiver<DiscoveryApiMessage>,
     app_id: String,
     wb: Worterbuch,
-    sap: Option<Legs<Sap>>,
+    sap: Option<Legs<SapLeg>>,
     pending_sessions: HashMap<SessionVersion, SessionInfo>,
 }
 
@@ -218,6 +232,10 @@ impl ApiActor {
             DiscoveryApiMessage::StartSapDiscovery { nics, tx } => {
                 tx.send(self.start_sap_discovery(nics).await).ok();
             }
+            DiscoveryApiMessage::StopSapDiscovery { tx } => {
+                self.stop_sap_discovery().await;
+                tx.send(()).ok();
+            }
         }
         Ok(())
     }
@@ -250,7 +268,7 @@ impl ApiActor {
 
         if let Some(sap) = &self.sap {
             for (_, sap) in sap.iter() {
-                sap.delete_session(session_id).await?;
+                sap.sap.delete_session(session_id).await?;
             }
         } else {
             info!("SAP discovery not running, cannot revoke session");
@@ -296,14 +314,24 @@ impl ApiActor {
 
         Ok(())
     }
+
+    async fn stop_sap_discovery(&mut self) {
+        let Some(sap) = self.sap.take() else {
+            return;
+        };
+        info!("Stopping SAP discovery …");
+        for (_, sap) in sap.iter() {
+            sap.stop().await;
+        }
+    }
 }
 
 /// Announce a session on the networks it has a leg on.
-async fn announce(sap: &Legs<Sap>, session_info: &SessionInfo) -> DiscoveryResult<()> {
+async fn announce(sap: &Legs<SapLeg>, session_info: &SessionInfo) -> DiscoveryResult<()> {
     let sd = SessionDescription::from(session_info);
     for (leg, sap) in sap.iter() {
         if session_info.legs.get(leg).is_some() {
-            sap.announce_session(sd.clone()).await?;
+            sap.sap.announce_session(sd.clone()).await?;
         }
     }
     Ok(())

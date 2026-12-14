@@ -86,8 +86,8 @@ impl HealthActor {
                 recv = self.rx.recv() => match recv {
                     Some(report) => self.process_report(report).await,
                     None => {
+                        // the monitored virtual sound card has stopped
                         info!("Health report channel closed; shutting down Subsystem");
-                        self.subsys.request_global_shutdown();
                         break;
                     }
                 },

@@ -93,7 +93,6 @@ enum VscApiMessage {
     UpdateReceiver(SessionId, oneshot::Sender<ManagementAgentResult<()>>),
     DeleteSender(SessionId, oneshot::Sender<ManagementAgentResult<()>>),
     DeleteReceiver(SessionId, oneshot::Sender<ManagementAgentResult<()>>),
-    Exit,
     CreateSenderConfig(oneshot::Sender<ManagementAgentResult<SessionId>>),
     CreateReceiverConfig(
         Option<Sdp>,
@@ -259,12 +258,6 @@ impl ManagementAgentApi {
 
         Ok(())
     }
-
-    async fn exit(&self) -> ManagementAgentResult<()> {
-        info!("Exiting …");
-        self.api_tx.send(VscApiMessage::Exit).await?;
-        Ok(())
-    }
 }
 
 struct VscApiActor<IOH: IoHandler> {
@@ -273,6 +266,8 @@ struct VscApiActor<IOH: IoHandler> {
     wb: Worterbuch,
     app_id: String,
     vsc_api: Option<VirtualSoundCardApi>,
+    /// While the virtual sound card runs: the subsystem everything it started runs in
+    vsc_session: Option<VscSession>,
     io_handler: IOH,
     discovery: DiscoveryApi,
     /// Status of the PTP daemon synchronizing the clock, if it is monitored
@@ -281,9 +276,20 @@ struct VscApiActor<IOH: IoHandler> {
     refclk: RefClk,
     /// Senders that are running and announced
     running_senders: BTreeSet<SessionId>,
+    /// Receivers that are running
+    running_receivers: BTreeSet<SessionId>,
     /// While the virtual sound card runs: its audio network interfaces and their last known IPv4
     /// addresses, which the senders' session descriptions are based on
     audio_addresses: Option<Legs<AudioAddress>>,
+}
+
+/// A running virtual sound card: its clock, streams and monitoring run in `subsys`, so stopping it
+/// stops all of them.
+struct VscSession {
+    subsys: Subsystem,
+    /// statime keeps global state that cannot be cleaned up, so a virtual sound card that follows
+    /// it can only be stopped by exiting the application.
+    statime: bool,
 }
 
 /// The last known IPv4 address of an audio network interface.
@@ -320,11 +326,13 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             wb,
             app_id,
             vsc_api: None,
+            vsc_session: None,
             io_handler,
             discovery,
             ptp_status: None,
             refclk: RefClk::Traceable,
             running_senders: BTreeSet::new(),
+            running_receivers: BTreeSet::new(),
             audio_addresses: None,
         }
     }
@@ -383,9 +391,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             VscApiMessage::DeleteReceiver(id, tx) => {
                 let _ = tx.send(self.delete_receiver(id).await);
             }
-            VscApiMessage::Exit => {
-                self.subsys.request_global_shutdown();
-            }
         };
 
         Ok(())
@@ -401,6 +406,37 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         info!("Starting AES67-VSC …");
         info!("Using configuration: {:?}", config);
 
+        let Some(subsys) = self.subsys.spawn("vsc", async |s: Subsystem| {
+            s.shutdown_requested().await;
+            Ok::<(), ManagementAgentError>(())
+        }) else {
+            return Err(VscApiError::NotRunning.into());
+        };
+        let statime = matches!(config.ptp, Some(PtpMode::Internal { .. }));
+
+        if let Err(e) = self.start_vsc_in(&subsys, config).await {
+            // undo what has been started so far
+            self.discovery.stop_sap_discovery().await;
+            subsys.request_local_shutdown();
+            subsys.join().await.ok();
+            self.ptp_status = None;
+            return Err(e);
+        }
+        self.vsc_session = Some(VscSession { subsys, statime });
+
+        self.autostart_senders().await?;
+
+        self.autostart_receivers().await?;
+
+        Ok(())
+    }
+
+    /// Start the clock, SAP and the virtual sound card itself in `subsys`.
+    async fn start_vsc_in(
+        &mut self,
+        subsys: &Subsystem,
+        config: Config,
+    ) -> ManagementAgentResult<()> {
         let name = self.app_id.clone();
         let wb = self.wb.clone();
         let clock_mode = config.ptp.map(|ptp| match ptp {
@@ -424,7 +460,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                             ptp4l_socket: secondary_ptp4l_socket,
                         }),
                 },
-                subsys: &self.subsys,
+                subsys,
             },
             PtpMode::Internal { nic } => ClockMode::Internal {
                 nics: Legs::single(nic),
@@ -442,7 +478,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         let vsc_api = VirtualSoundCardApi::new(
             name,
-            &self.subsys,
+            subsys,
             MonitoringBackend::Worterbuch(wb),
             clock,
             audio_nics,
@@ -454,10 +490,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             address: current_ipv4(&nic),
             nic,
         }));
-
-        self.autostart_senders().await?;
-
-        self.autostart_receivers().await?;
 
         Ok(())
     }
@@ -522,15 +554,48 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     }
 
     async fn stop_vsc(&mut self) -> ManagementAgentResult<()> {
-        match self.vsc_api.take() {
-            None => return Err(VscApiError::NotRunning.into()),
-            Some(vsc_api) => {
-                vsc_api.close().await?;
+        let Some(session) = self.vsc_session.take() else {
+            return Err(VscApiError::NotRunning.into());
+        };
+
+        if session.statime {
+            info!("The clock follows statime, which cannot be stopped cleanly; exiting …");
+            self.subsys.request_global_shutdown();
+            return Ok(());
+        }
+
+        info!("Stopping AES67-VSC …");
+
+        // the streams first, each with its I/O client before its core, as when deleting them; their
+        // autostart flags are kept, so they are started again with the virtual sound card
+        for id in self.running_senders.clone() {
+            if let Err(e) = self.delete_sender(id).await {
+                warn!("Could not stop sender {id}: {e}");
+            }
+        }
+        for id in self.running_receivers.clone() {
+            if let Err(e) = self.delete_receiver(id).await {
+                warn!("Could not stop receiver {id}: {e}");
             }
         }
         self.running_senders.clear();
+        self.running_receivers.clear();
+
+        if let Some(vsc_api) = self.vsc_api.take()
+            && let Err(e) = vsc_api.close().await
+        {
+            warn!("Could not stop the virtual sound card: {e}");
+        }
+        self.discovery.stop_sap_discovery().await;
+        // whatever else ran for the virtual sound card, e.g. the clock
+        session.subsys.request_local_shutdown();
+        session.subsys.join().await.ok();
+
         self.ptp_status = None;
+        self.refclk = RefClk::Traceable;
         self.audio_addresses = None;
+
+        info!("AES67-VSC stopped.");
 
         Ok(())
     }
@@ -788,6 +853,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                     vsc_api.destroy_receiver(id).await?;
                     return Err(e.into());
                 }
+                self.running_receivers.insert(id);
             }
         }
 
@@ -857,6 +923,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 // core (buffer producer). This ensures the JACK callback can't access
                 // the buffer after the producer is destroyed.
                 self.io_handler.receiver_deleted(id).await?;
+                self.running_receivers.remove(&id);
                 let res = vsc_api.destroy_receiver(id).await;
                 if let Err(e) = res {
                     self.wb

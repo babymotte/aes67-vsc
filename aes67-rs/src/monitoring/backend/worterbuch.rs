@@ -279,8 +279,8 @@ impl ObservabilityActor {
                         warn!("Observability receiver lagged behind; skipping events");
                     },
                     Err(broadcast::error::RecvError::Closed) => {
+                        // the monitored virtual sound card has stopped
                         info!("Observability event channel closed; shutting down Subsystem");
-                        self.subsys.request_global_shutdown();
                         break;
                     },
                 },

@@ -40,9 +40,8 @@ pub(crate) async fn vsc_start(State(api): State<ManagementAgentApi>) -> Manageme
 }
 
 pub(crate) async fn vsc_stop(State(api): State<ManagementAgentApi>) -> ManagementAgentResult<()> {
-    // api.stop_vsc().await?;
-    // TODO due to leaky implementations in statime currently the only clean way to stop the VSC is to stop the whole application
-    api.exit().await?;
+    // exits the application if the clock follows statime, see VscSession
+    api.stop_vsc().await?;
     Ok(())
 }
 

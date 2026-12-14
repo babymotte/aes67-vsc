@@ -44,10 +44,8 @@ pub(super) async fn run(
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!("Monitoring log backend lagged behind; skipped {n} reports");
                 }
-                Err(broadcast::error::RecvError::Closed) => {
-                    subsys.request_global_shutdown();
-                    break;
-                }
+                // the monitored virtual sound card has stopped
+                Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = subsys.shutdown_requested() => break,
         }

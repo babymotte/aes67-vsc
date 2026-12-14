@@ -104,8 +104,8 @@ impl StatsActor {
                 recv = self.rx.recv() => match recv {
                     Some((evt, src)) => self.process_event(evt,src).await,
                     None => {
+                        // the monitored virtual sound card has stopped
                         info!("Monitoring event channel closed; shutting down Subsystem");
-                        self.subsys.request_global_shutdown();
                         break;
                     }
                 },
