@@ -2,8 +2,9 @@
 name = "aes67-rs"
 version = "0.1.0"
 edition = "2024"
-description = "AES67 compatiple RTP stream senders and receivers"
+description = "AES67 compatible RTP stream senders and receivers"
 license = "AGPL-3.0-or-later"
+repository = "https://github.com/babymotte/aes67-vsc"
 
 [dependencies]
 axum = { workspace = true }

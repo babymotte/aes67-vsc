@@ -2,6 +2,7 @@
 name = "aes67-rs-vsc-management-agent"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [dependencies]
 aes67-rs = { workspace = true }

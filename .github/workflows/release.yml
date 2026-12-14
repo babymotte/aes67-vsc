@@ -1,154 +1,93 @@
-name: Release binary artifacts
+name: Release
 
 on:
   push:
     tags:
       - "v*.*.*"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  test:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v3
-
-      - name: Install dependencies
-        run: sudo apt-get install -y libjack-jackd2-dev
-
-      - name: Install latest rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          default: true
-          override: true
-
-      - name: Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: aes67-vsc-2-${{ runner.os }}-cargo
-          key: aes67-vsc-2-${{ runner.os }}-cargo
-
-      - name: Run format check
-        run: cargo fmt --check
-      - name: Run linter
-        run: cargo clippy #-- --deny warnings
-      - name: Run tests
-        run: cargo test
+  checks:
+    uses: ./.github/workflows/checks.yml
 
   publish:
-    needs: test
-    runs-on: ubuntu-latest
-
+    needs: checks
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v3
+      - uses: actions/checkout@v7
 
-      - name: Install latest rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          default: true
-          override: true
+      - name: Install rust toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install
 
-      - name: Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: aes67-vsc-2-${{ runner.os }}-cargo
-          key: aes67-vsc-2-${{ runner.os }}-cargo
-
+      # aes67-rs and its workspace dependencies; all other crates are `publish = false`
       - name: Publish to crates.io
-        run: cargo publish
+        run: cargo publish --locked -p ptp-management -p aes67-rs
         env:
-          CRATES_TOKEN: ${{ secrets.CRATES_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
 
-  docker:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
-
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          # list of Docker images to use as base name for tags
-          images: |
-            babymotte/aes67-vsc-2
-          # generate Docker tags based on the following events/attributes
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern=
-            type=semver,pattern=.
-            type=semver,pattern=
-            type=sha
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and push
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # For pull requests, export results to the build cache.
-          # Otherwise, push to a registry.
-          outputs: ${{ github.event_name == 'pull_request' && 'type=cacheonly' || 'type=registry,push=true' }}
-
-  release:
-    needs: test
-    runs-on: ${{ matrix.image }}
-
+  build:
+    needs: checks
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            image: ubuntu-latest
-            ext: ""
-          - target: x86_64-pc-windows-msvc
-            image: windows-latest
-            ext: ".exe"
-          - target: aarch64-apple-darwin
-            image: macos-latest
-            ext: ""
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+
+    env:
+      PKG: aes67-rs-jack-vsc-${{ github.ref_name }}-${{ matrix.target }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v3
+      - uses: actions/checkout@v7
 
-      - name: Install latest rust toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          default: true
-          override: true
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjack-jackd2-dev
 
-      - name: Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: aes67-vsc-2-${{ runner.os }}-cargo
-          key: aes67-vsc-2-${{ runner.os }}-cargo
+      - name: Install rust toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --locked --release -p aes67-rs-jack-vsc
 
-      - name: Package Binaries
-        uses: vimtor/action-zip@v1
+      - name: Download web UI
+        uses: actions/download-artifact@v8
         with:
-          files: target/release/aes67-vsc-2${{ matrix.ext }}
-          dest: aes67-vsc-2-${{ matrix.target }}.zip
+          name: web-ui
+          path: ${{ env.PKG }}/html
 
-      - name: Release
-        uses: softprops/action-gh-release@v1
+      - name: Package
+        run: |
+          cp target/release/aes67-rs-jack-vsc "$PKG/"
+          strip "$PKG/aes67-rs-jack-vsc"
+          cp config.yaml LICENSE "$PKG/"
+          tar czf "$PKG.tar.gz" "$PKG"
+
+      - uses: actions/upload-artifact@v7
         with:
-          files: aes67-vsc-2-${{ matrix.target }}.zip
+          name: ${{ env.PKG }}
+          path: ${{ env.PKG }}.tar.gz
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: aes67-rs-jack-vsc-*
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: "*.tar.gz"

@@ -1,0 +1,64 @@
+name: Checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install rust toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjack-jackd2-dev
+
+      - name: Install rust toolchain (from rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          # only main writes the cache; tags and PRs restore from it
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # TODO: add `-- --deny warnings` (as in check.sh) once the existing warnings are fixed
+      - name: Run linter
+        run: cargo clippy --locked --all-targets
+
+      - name: Run tests
+        run: cargo test --locked
+
+  web-ui:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: aes67-rs-vsc-web-ui
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: aes67-rs-vsc-web-ui/package-lock.json
+
+      - run: npm ci
+      - run: npm run build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-ui
+          path: aes67-rs-vsc-web-ui/dist
+          retention-days: 7

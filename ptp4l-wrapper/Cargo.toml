@@ -2,6 +2,7 @@
 name = "ptp4l-wrapper"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [dependencies]
 miette = { workspace = true }

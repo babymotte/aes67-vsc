@@ -2,6 +2,7 @@
 name = "aes67-rs-jack-vsc"
 version = "0.1.0"
 edition = "2024"
+publish = false
 default-run = "aes67-rs-jack-vsc"
 
 [dependencies]

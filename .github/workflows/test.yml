@@ -1,33 +1,18 @@
-name: Rust Test
+name: CI
 
 on:
   push:
     branches: ["main"]
-    tags-ignore:
-      - "v*.*.*"
   pull_request:
     branches: ["main"]
 
-jobs:
-  test:
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
-    steps:
-      - uses: actions/checkout@v3
-      - run: sudo apt-get install -y libjack-jackd2-dev
-      - uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          override: true
-          default: true
-      - name: Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: aes67-vsc-2-${{ runner.os }}-cargo
-          key: aes67-vsc-2-${{ runner.os }}-cargo
-      - name: Run format check
-        run: cargo fmt --check
-      - name: Run linter
-        run: cargo clippy #-- --deny warnings
-      - name: Run tests
-        run: cargo test
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
