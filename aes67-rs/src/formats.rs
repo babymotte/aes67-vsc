@@ -93,30 +93,6 @@ pub struct Session {
     pub version: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
-pub struct BufferFormat {
-    pub buffer_len: usize,
-    pub audio_format: AudioFormat,
-}
-
-impl BufferFormat {
-    pub fn for_rtp_playout_buffer(buffer_time: MilliSeconds, audio_format: AudioFormat) -> Self {
-        let buffer_len = audio_format.bytes_per_buffer(buffer_time);
-        Self {
-            buffer_len,
-            audio_format,
-        }
-    }
-
-    pub fn frames_per_buffer(&self) -> usize {
-        self.buffer_len / self.audio_format.frame_format.bytes_per_frame()
-    }
-
-    pub fn bytes_per_buffer(&self) -> usize {
-        self.audio_format.frame_format.bytes_per_frame() * self.frames_per_buffer()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioFormat {

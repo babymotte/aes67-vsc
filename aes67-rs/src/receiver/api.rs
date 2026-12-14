@@ -23,16 +23,6 @@ use crate::{
 use tokio::sync::{mpsc, oneshot};
 use tracing::instrument;
 
-#[derive(Debug, PartialEq)]
-pub enum DataState {
-    Ready,
-    NotReady,
-    ReceiverNotReady,
-    Missed,
-    InvalidChannelNumber,
-    SyncError,
-}
-
 #[derive(Debug)]
 pub enum ReceiverApiMessage {
     Stop(oneshot::Sender<()>),

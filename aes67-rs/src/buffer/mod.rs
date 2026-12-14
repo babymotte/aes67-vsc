@@ -15,10 +15,6 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-use crate::{
-    formats::{BufferFormat, SampleReader},
-    receiver::{api::DataState, config::ReceiverConfig},
-};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::UnsafeCell,
@@ -100,12 +96,6 @@ impl<T> Debug for SharedBuffer<T> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BufferConfig {
-    pub format: BufferFormat,
-    pub address: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioBufferPointer {
     ptr: usize,
     len: usize,
@@ -126,148 +116,5 @@ impl AudioBufferPointer {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
-    }
-}
-
-pub struct AudioBuffer<'a, 'b> {
-    buf: &'a mut [u8],
-    config: &'b ReceiverConfig,
-}
-
-impl<'a, 'b> AudioBuffer<'a, 'b> {
-    pub fn new(buf: &'a mut [u8], config: &'b ReceiverConfig) -> Self {
-        Self { buf, config }
-    }
-
-    pub fn insert(&mut self, payload: &[u8], playout_time: u64) {
-        let bpf = self.config.bytes_per_frame();
-        let frames_in_buffer = (self.buf.len() / bpf) as u64;
-        let frame_index = playout_time % frames_in_buffer;
-        let byte_index = frame_index as usize * bpf;
-        let end_index = byte_index + payload.len();
-
-        if end_index <= self.buf.len() {
-            self.buf[byte_index..end_index].copy_from_slice(payload);
-        } else {
-            let modulo = end_index - self.buf.len();
-
-            if !modulo.is_multiple_of(bpf) {
-                panic!("wrap within frame");
-            }
-
-            let pivot = payload.len() - modulo;
-            self.buf[byte_index..].copy_from_slice(&payload[..pivot]);
-            self.buf[..modulo].copy_from_slice(&payload[pivot..]);
-        }
-    }
-}
-
-pub struct FloatingPointAudioBuffer {
-    buf: Box<[f32]>,
-    config: ReceiverConfig,
-}
-
-impl FloatingPointAudioBuffer {
-    pub fn new(buf: Box<[f32]>, config: ReceiverConfig) -> Self {
-        if !buf
-            .len()
-            .is_multiple_of(config.audio_format.frame_format.channels)
-        {
-            panic!("buffer length must be a multiple of the number of channels")
-        }
-        Self { buf, config }
-    }
-
-    pub fn frames(&self) -> usize {
-        self.buf.len() / self.config.audio_format.frame_format.channels
-    }
-
-    pub fn insert(&mut self, payload: &[u8], playout_time: u64) {
-        let sample_format = &self.config.audio_format.frame_format.sample_format;
-        let buffer_len = self.buf.len();
-        let channels = self.config.audio_format.frame_format.channels;
-
-        let bytes_per_input_sample: usize = self
-            .config
-            .audio_format
-            .frame_format
-            .sample_format
-            .bytes_per_sample();
-
-        for (offset, sample) in payload.chunks(bytes_per_input_sample).enumerate() {
-            let index =
-                ((playout_time * channels as u64 + offset as u64) % buffer_len as u64) as usize;
-            self.buf[index] = sample_format.read_sample(sample);
-        }
-    }
-
-    pub fn insert_deinterlaced(&mut self, payload: &[u8], playout_time: u64) {
-        let sample_format = &self.config.audio_format.frame_format.sample_format;
-        let channels = self.config.audio_format.frame_format.channels;
-        let chunk_size = self.buf.len() / channels;
-        let channel_partitions = self.buf.chunks_mut(chunk_size);
-
-        let bytes_per_input_sample: usize = self
-            .config
-            .audio_format
-            .frame_format
-            .sample_format
-            .bytes_per_sample();
-
-        for (channel_index, output_buffer) in channel_partitions.enumerate() {
-            for (offset, sample) in payload
-                .chunks(bytes_per_input_sample)
-                .skip(channel_index)
-                .step_by(channels)
-                .enumerate()
-            {
-                let index = ((playout_time + offset as u64) % output_buffer.len() as u64) as usize;
-                output_buffer[index] = sample_format.read_sample(sample);
-            }
-        }
-    }
-
-    pub fn read(&self, output_buffer: &mut [f32], playout_time: u64) -> DataState {
-        let buffer_len = self.buf.len();
-        let channels = self.config.audio_format.frame_format.channels;
-
-        let start_index = ((playout_time * channels as u64) % buffer_len as u64) as usize;
-        let end_index: usize = start_index + output_buffer.len();
-        if end_index <= buffer_len {
-            output_buffer.copy_from_slice(&self.buf[start_index..end_index]);
-        } else {
-            let remainder = end_index % buffer_len;
-            let pivot = output_buffer.len() - remainder;
-            output_buffer[..pivot].copy_from_slice(&self.buf[start_index..]);
-            output_buffer[pivot..].copy_from_slice(&self.buf[..remainder]);
-        }
-        DataState::Ready
-    }
-
-    pub fn read_deinterlaced(
-        &self,
-        output_buffer: &mut [f32],
-        playout_time: u64,
-        channel: usize,
-    ) -> DataState {
-        let channels = self.config.audio_format.frame_format.channels;
-        let chunk_size = self.buf.len() / channels;
-        let mut channel_partitions = self.buf.chunks(chunk_size);
-
-        let Some(rtp_buffer) = channel_partitions.nth(channel) else {
-            return DataState::InvalidChannelNumber;
-        };
-
-        let start_index = (playout_time % rtp_buffer.len() as u64) as usize;
-        let end_index: usize = start_index + output_buffer.len();
-        if end_index <= rtp_buffer.len() {
-            output_buffer.copy_from_slice(&rtp_buffer[start_index..end_index]);
-        } else {
-            let remainder = end_index - rtp_buffer.len();
-            let pivot = output_buffer.len() - remainder;
-            output_buffer[..pivot].copy_from_slice(&rtp_buffer[start_index..]);
-            output_buffer[pivot..].copy_from_slice(&rtp_buffer[..remainder]);
-        }
-        DataState::Ready
     }
 }
