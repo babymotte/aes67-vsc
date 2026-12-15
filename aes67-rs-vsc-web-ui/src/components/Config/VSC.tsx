@@ -1,7 +1,7 @@
 import Select from "../Select";
 import { appName, running } from "../../vscState";
 import { createEffect, createSignal, For } from "solid-js";
-import { set, subscribeLs } from "../../worterbuch";
+import { subscribeLs } from "../../worterbuch";
 import { startVsc, stopVsc } from "../../api";
 import { showError } from "../../notifications";
 import { IoPlay, IoStop } from "solid-icons/io";
@@ -59,8 +59,8 @@ function NetworkInterfaceOption(props: { nic: string }) {
 }
 
 export default function VSC() {
+  // the management agent remembers whether the VSC should run and starts it again when it can
   const startStopVSC = async (running: boolean) => {
-    set(`${appName()}/config/autostart`, !running);
     if (running) {
       stopVsc().catch((err) => showError("Could not stop the VSC", err));
     } else {

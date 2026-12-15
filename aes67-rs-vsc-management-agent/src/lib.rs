@@ -15,6 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+mod autostart;
 pub mod config;
 pub mod error;
 pub mod multicast_addr_pool;
@@ -22,6 +23,7 @@ mod netinf_watcher;
 mod rest;
 
 use crate::{
+    autostart::{Autostart, Decision},
     error::{IoHandlerResult, ManagementAgentError, ManagementAgentResult},
     rest::{
         app_name, refresh_netinfs, vsc_rx_config_create, vsc_rx_create, vsc_rx_delete,
@@ -59,7 +61,7 @@ use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::TcpListener,
@@ -80,7 +82,8 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// away are announced with the actual grandmaster.
 const INITIAL_PTP_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// How often the addresses of the audio network interfaces are checked for changes.
+/// How often the addresses of the audio network interfaces are checked for changes, and, while the
+/// virtual sound card should run but doesn't, whether it can be started.
 const ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 enum VscApiMessage {
@@ -280,6 +283,8 @@ struct VscApiActor<IOH: IoHandler> {
     /// While the virtual sound card runs: its audio network interfaces and their last known IPv4
     /// addresses, which the senders' session descriptions are based on
     audio_addresses: Option<Legs<AudioAddress>>,
+    /// Starts the virtual sound card when it should run but doesn't
+    autostart: Autostart,
 }
 
 /// A running virtual sound card: its clock, streams and monitoring run in `subsys`, so stopping it
@@ -333,6 +338,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             running_senders: BTreeSet::new(),
             running_receivers: BTreeSet::new(),
             audio_addresses: None,
+            autostart: Autostart::default(),
         }
     }
 
@@ -341,7 +347,10 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         address_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             select! {
-                _ = address_check.tick() => self.check_audio_addresses().await,
+                _ = address_check.tick() => {
+                    self.check_audio_addresses().await;
+                    self.check_autostart().await;
+                },
                 recv = self.rx.recv() => if let Some(msg) = recv {
                     self.process_api_message(msg).await?;
                 },
@@ -359,10 +368,15 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
     async fn process_api_message(&mut self, msg: VscApiMessage) -> Result<()> {
         match msg {
+            // an explicit start or stop states whether the virtual sound card should run, also after
+            // a failed start and across restarts
             VscApiMessage::StartVsc(tx) => {
+                self.set_autostart(true).await;
                 let _ = tx.send(self.start_vsc().await);
             }
             VscApiMessage::StopVsc(tx) => {
+                self.set_autostart(false).await;
+                self.autostart.reset();
                 let _ = tx.send(self.stop_vsc().await);
             }
 
@@ -393,6 +407,66 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         };
 
         Ok(())
+    }
+
+    async fn set_autostart(&self, autostart: bool) {
+        if let Err(e) = self
+            .wb
+            .set(topic!(self.app_id, "config", "autostart"), autostart)
+            .await
+        {
+            warn!("Could not store whether the VSC should be started automatically: {e}");
+        }
+    }
+
+    async fn autostart_enabled(&self) -> bool {
+        self.wb
+            .get(topic!(self.app_id, "config", "autostart"))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
+    /// Start the virtual sound card if it should run but doesn't, as soon as the network interfaces it is
+    /// configured to use exist, see [`Autostart`].
+    async fn check_autostart(&mut self) {
+        if self.vsc_session.is_some() || !self.autostart_enabled().await {
+            self.autostart.reset();
+            return;
+        }
+        let config = match Config::load(&self.app_id, &self.wb).await {
+            Ok(config) => config,
+            Err(e) => {
+                warn!("Could not load the configuration to start the VSC automatically: {e}");
+                return;
+            }
+        };
+        let nics = autostart::snapshot(&autostart::configured_nics(&config));
+        match self.autostart.check(Instant::now(), nics) {
+            Decision::Wait => {}
+            Decision::WaitForNics(missing) => info!(
+                "The VSC will be started as soon as its network interface(s) {} exist.",
+                missing.join(", ")
+            ),
+            Decision::Start => {
+                info!("Starting the VSC automatically …");
+                match self.start_vsc().await {
+                    Ok(()) => info!("VSC started."),
+                    // it runs, only some of its streams could not be started
+                    Err(e) if self.vsc_session.is_some() => {
+                        warn!("VSC started, but not all of its streams: {e}")
+                    }
+                    Err(e) => {
+                        let retry = self.autostart.failed(Instant::now());
+                        warn!(
+                            "Could not start the VSC, trying again in {} s or when its network interfaces change: {e}",
+                            retry.as_secs()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     async fn start_vsc(&mut self) -> ManagementAgentResult<()> {
@@ -1702,26 +1776,9 @@ impl Aes67VscRestApi {
 
         let wbc = wb.clone();
 
-        let autostart = wb
-            .get(topic!(app_id, "config", "autostart"))
-            .await?
-            .unwrap_or(false);
-
         info!("Starting VSC management agent …");
+        // starts the virtual sound card right away if it is set to start automatically
         let api = ManagementAgentApi::new(subsys, app_id.clone(), wb, io_handler);
-
-        if autostart {
-            info!("Autostarting VSC …");
-            if let Err(e) = api
-                .start_vsc()
-                .await
-                .into_diagnostic()
-                .wrap_err("Could not start AES67-VSC REST API")
-            {
-                error!("{e}");
-                eprintln!("{e:?}");
-            };
-        }
 
         let name = "aes67-rs-vsc-management-agent".to_owned();
 
