@@ -54,6 +54,7 @@ use aes67_rs::{
         api::SenderApi,
         config::{PartialSenderConfig, SenderConfig, SenderLeg},
     },
+    socket::DEFAULT_MULTICAST_TTL,
     time::{Clock, ClockMode, PhcNic, PtpStatus, get_primary_clock},
     vsc::VirtualSoundCardApi,
 };
@@ -1332,6 +1333,14 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 )
                 .await?;
         }
+        if let Some(multicast_ttl) = &config.multicast_ttl {
+            self.wb
+                .set_async(
+                    topic!(self.app_id, "config", "tx", id, "multicastTtl"),
+                    multicast_ttl,
+                )
+                .await?;
+        }
         self.wb
             .set_async(
                 topic!(self.app_id, "config", "tx", id, "channelLabels"),
@@ -1420,6 +1429,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             .get(topic!(self.app_id, "config", "tx", id, "rtcp"))
             .await?
             .unwrap_or(false);
+        let multicast_ttl = self
+            .wb
+            .get(topic!(self.app_id, "config", "tx", id, "multicastTtl"))
+            .await?
+            .unwrap_or(DEFAULT_MULTICAST_TTL);
 
         Ok(SenderConfig {
             id,
@@ -1430,6 +1444,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             channel_labels,
             packet_time,
             rtcp,
+            multicast_ttl,
         })
     }
 
@@ -1778,6 +1793,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             rtp_offset,
             payload_type,
             rtcp: Some(config.rtcp),
+            multicast_ttl: config.multicast_ttl,
         })
     }
 

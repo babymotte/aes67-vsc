@@ -33,7 +33,7 @@ use crate::{
         api::{SenderApi, SenderApiMessage},
         config::{SenderConfig, SenderLeg},
     },
-    socket::{create_tx_socket, wait_writable},
+    socket::{create_tx_socket_with_ttl, wait_writable},
     time::{Clock, MediaClock},
     utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority, sleep_precise},
 };
@@ -154,10 +154,11 @@ fn open_legs(
     nics: Legs<NetworkInterface>,
     dscp: Dscp,
 ) -> SenderInternalResult<Legs<SenderLegState>> {
-    let primary = SenderLegState::open(Leg::Primary, config.legs.primary, nics.primary, dscp)?;
+    let ttl = config.multicast_ttl;
+    let primary = SenderLegState::open(Leg::Primary, config.legs.primary, nics.primary, dscp, ttl)?;
     let secondary = match (config.legs.secondary, nics.secondary) {
         (None, _) => None,
-        (Some(leg), Some(nic)) => Some(SenderLegState::open(Leg::Secondary, leg, nic, dscp)?),
+        (Some(leg), Some(nic)) => Some(SenderLegState::open(Leg::Secondary, leg, nic, dscp, ttl)?),
         (Some(_), None) => return Err(ConfigError::NoSecondaryNic.into()),
     };
     Ok(Legs { primary, secondary })
@@ -209,11 +210,12 @@ impl SenderLegState {
         config: SenderLeg,
         nic: NetworkInterface,
         dscp: Dscp,
+        multicast_ttl: u8,
     ) -> SenderInternalResult<Self> {
         Ok(SenderLegState {
             leg,
             nic: nic.name.clone(),
-            socket: create_tx_socket(config.target, nic, dscp)?,
+            socket: create_tx_socket_with_ttl(config.target, nic, dscp, multicast_ttl)?,
             target: config.target,
             send_errors: RepeatedErrorLog::default(),
             up: true,
@@ -640,8 +642,14 @@ mod leg_test {
             .expect("bound")
             .local_addr()
             .expect("address");
-        SenderLegState::open(Leg::Secondary, SenderLeg { target }, iface, Dscp::default())
-            .expect("leg opened")
+        SenderLegState::open(
+            Leg::Secondary,
+            SenderLeg { target },
+            iface,
+            Dscp::default(),
+            1,
+        )
+        .expect("leg opened")
     }
 
     #[test]
@@ -744,6 +752,7 @@ mod pacing_test {
             payload_type: 98,
             channel_labels: vec![],
             rtcp: false,
+            multicast_ttl: crate::socket::DEFAULT_MULTICAST_TTL,
         };
         // 8 channels L24, 1 ms: 12 + 1152 bytes
         assert!(check_packet_size(&config).is_ok());
@@ -958,6 +967,7 @@ mod realtime_test {
             payload_type: 98,
             channel_labels: vec![],
             rtcp: false,
+            multicast_ttl: crate::socket::DEFAULT_MULTICAST_TTL,
         };
 
         let (result_tx, result_rx) = std::sync::mpsc::channel();
@@ -1094,6 +1104,7 @@ mod realtime_test {
             payload_type: 98,
             channel_labels: vec![],
             rtcp: false,
+            multicast_ttl: crate::socket::DEFAULT_MULTICAST_TTL,
         };
 
         let write_period = |api: &mut SenderApi, clock: &mut Clock| {
@@ -1192,6 +1203,7 @@ mod realtime_test {
             payload_type: 98,
             channel_labels: vec![],
             rtcp: false,
+            multicast_ttl: crate::socket::DEFAULT_MULTICAST_TTL,
         };
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1284,6 +1296,7 @@ mod realtime_test {
             payload_type: 98,
             channel_labels: vec![],
             rtcp: true,
+            multicast_ttl: crate::socket::DEFAULT_MULTICAST_TTL,
         };
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1372,6 +1385,7 @@ mod realtime_test {
             payload_type: 98,
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
             rtcp: false,
+            multicast_ttl: crate::socket::DEFAULT_MULTICAST_TTL,
         };
 
         let (result_tx, result_rx) = std::sync::mpsc::channel();
