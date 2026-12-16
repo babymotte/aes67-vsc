@@ -132,18 +132,13 @@ impl ProcessLoop {
             Some(latest) => self.publish(id, &latest).await?,
             None => {
                 e.remove();
+                // the session is gone, including everything published about it, e.g. its receiver
+                // configuration, otherwise it would still be offered for receiving
+                let key = topic!(self.instance_name, "discovery", "sessions", id);
                 self.worterbuch_client
-                    .delete_async(topic!(self.instance_name, "discovery", "sessions", id))
+                    .pdelete_async(topic!(key, "#"), true)
                     .await?;
-                self.worterbuch_client
-                    .delete_async(topic!(
-                        self.instance_name,
-                        "discovery",
-                        "sessions",
-                        id,
-                        "name"
-                    ))
-                    .await?;
+                self.worterbuch_client.delete_async(key).await?;
             }
         }
 
@@ -173,10 +168,22 @@ impl ProcessLoop {
                     )
                     .await?;
             }
-            Err(err) => warn!(
-                "Failed to convert SessionDescription to SessionInfo: {}",
-                err
-            ),
+            Err(err) => {
+                warn!(
+                    "Failed to convert SessionDescription to SessionInfo: {}",
+                    err
+                );
+                // a configuration from an earlier version of the session no longer applies
+                self.worterbuch_client
+                    .delete_async(topic!(
+                        self.instance_name,
+                        "discovery",
+                        "sessions",
+                        id,
+                        "config"
+                    ))
+                    .await?;
+            }
         }
 
         Ok(())
@@ -236,6 +243,120 @@ mod test {
             latest(&announcements).map(|it| it.timestamp),
             Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
         );
+    }
+
+    const INSTANCE: &str = "test";
+
+    /// A complete AES67 session description, from which a receiver configuration can be derived.
+    fn valid_session(id: u64, version: u64, rtpmap: &str) -> Session {
+        let sdp = format!(
+            "v=0\r\no=- {id} {version} IN IP4 10.0.0.1\r\ns=test\r\nt=0 0\r\n\
+             m=audio 5004 RTP/AVP 98\r\nc=IN IP4 239.69.1.1/32\r\na=rtpmap:{rtpmap}\r\n\
+             a=ptime:1\r\na=mediaclk:direct=0\r\na=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"
+        );
+        Session {
+            description: SdpWrapper(
+                SessionDescription::unmarshal(&mut Cursor::new(sdp)).expect("valid SDP"),
+            ),
+            timestamp: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    /// Runs `test` against a process loop publishing to an in-memory worterbuch.
+    async fn with_process_loop<F, Fut>(test: F)
+    where
+        F: FnOnce(ProcessLoop, Worterbuch) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send,
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(1))
+            .start_raw(async move |s: Subsystem| {
+                let mut config = worterbuch::Config::new(None).await.expect("config");
+                config.ws_endpoint = None;
+                config.tcp_endpoint = None;
+                config.unix_endpoint = None;
+                config.use_persistence = false;
+                let api = worterbuch::spawn_worterbuch(&s, config, None)
+                    .await
+                    .expect("worterbuch started");
+                let wb = worterbuch_client::local_client_wrapper(api);
+                let process_loop = ProcessLoop {
+                    worterbuch_client: wb.clone(),
+                    sessions_by_id: HashMap::new(),
+                    instance_name: INSTANCE.to_owned(),
+                };
+                test(process_loop, wb).await;
+                done_tx.send(()).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+    }
+
+    /// The keys published for sessions.
+    async fn published(wb: &Worterbuch) -> Vec<String> {
+        let mut keys: Vec<String> = wb
+            .pget::<serde_json::Value>(topic!(INSTANCE, "discovery", "sessions", "#"))
+            .await
+            .expect("pget")
+            .into_iter()
+            .map(|it| it.key)
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn revoked_session_is_removed_completely() {
+        with_process_loop(|mut process_loop, wb| async move {
+            process_loop
+                .session_added("a".to_owned(), valid_session(7, 1, "98 L24/48000/2"))
+                .await
+                .expect("added");
+            assert_eq!(
+                published(&wb).await,
+                [
+                    "test/discovery/sessions/7",
+                    "test/discovery/sessions/7/config",
+                    "test/discovery/sessions/7/name"
+                ]
+            );
+
+            process_loop
+                .session_removed("a".to_owned(), valid_session(7, 1, "98 L24/48000/2"))
+                .await
+                .expect("removed");
+            assert!(published(&wb).await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn config_of_an_earlier_version_is_removed_if_the_new_one_is_unusable() {
+        with_process_loop(|mut process_loop, wb| async move {
+            process_loop
+                .session_added("a".to_owned(), valid_session(7, 1, "98 L24/48000/2"))
+                .await
+                .expect("added");
+            process_loop
+                .session_added("a".to_owned(), valid_session(7, 2, "98 L32/48000/2"))
+                .await
+                .expect("added");
+            assert_eq!(
+                published(&wb).await,
+                [
+                    "test/discovery/sessions/7",
+                    "test/discovery/sessions/7/name"
+                ]
+            );
+        })
+        .await;
     }
 
     #[test]
