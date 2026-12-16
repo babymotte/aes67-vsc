@@ -82,6 +82,8 @@ Senders and receivers that were running are started again with the virtual sound
 
 The link offset of a receiver is the time from when audio was sampled at the sender to when it is played out. It has to cover the sender's latency, the network delay and the receiver's own processing: with JACK, at least twice the JACK period plus the packet delay; in ALSA mode, at least one tick (1 ms by default) plus the packet delay and a margin for ticks that come late, independent of the buffer size applications choose. A receiver's status shows the link offset it actually needed recently, so it can be set just above that.
 
+The other way round, in ALSA mode the card stamps outgoing audio a send delay ahead (two ticks by default, `sendDelayMicros`), so its senders send each packet on time even though a tick hands them a whole tick of audio at once, and even if a tick comes a little late. Devices receiving the VSC's streams therefore only need a link offset for the packet time and the network, whatever the tick; applications see the send delay as playback latency. A sender's transmit delay shows how late its packets actually left.
+
 ### Clock source: PHC
 
 In PHC mode the media clock follows the PHC of the audio network interface. `ptp4l` must run on that interface and offer its read-only management socket at `/run/ptp4lro-<interface>`, as the installed `ptp4l@<interface>` service does (see [`systemd/ptp4l@.service`](systemd/ptp4l@.service) and [`linuxptp/ptp4l-aes67-vsc.conf`](linuxptp/ptp4l-aes67-vsc.conf); set `domainNumber` to the PTP domain of the network). With a secondary interface configured, its PHC takes over when the primary one becomes unusable.
@@ -162,6 +164,7 @@ alsa:                  # ALSA mode only, all optional
   cardName: AES67 VSC  # the card's name shown to users
   tickMicros: 1000     # how often the card moves on
   ringMillis: 128      # the card's buffer
+  # sendDelayMicros: … # how far ahead outgoing audio is stamped, one to three ticks; default two ticks
   # aliasFile: …       # where the channel groups are written, default <data-dir>/alsa-aliases.conf
 ```
 

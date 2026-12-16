@@ -20,12 +20,13 @@
 //! The card has no clock of its own: a real-time thread wakes up once per tick of the media clock,
 //! moves the frames since the last tick between the streams and the card's rings, and tells the
 //! kernel how far the card has got. Media frame `f` of the capture ring holds what receivers play out
-//! at media time `f`, and frame `f` of the playback ring is sent with media time `f`, so the card runs
-//! exactly on PTP time and needs no drift compensation.
+//! at media time `f`, and frame `f` of the playback ring is sent with media time `f` plus the send
+//! delay (see [`AlsaOptions::send_delay_frames`]), so the card runs exactly on PTP time and needs no
+//! drift compensation.
 
 use crate::{
     aliases::{AliasCard, LINK, generate, linked, without_card, write_atomically},
-    config::AlsaOptions,
+    config::{AlsaOptions, MAX_SEND_DELAY_TICKS},
     kernel::{Card, CardConfig, Direction, StreamStatus},
 };
 use aes67_rs::{
@@ -95,18 +96,29 @@ impl Backend for AlsaBackend {
             playback_channels: device.outputs as u32,
             tick_frames: self.options.tick_frames(sample_rate),
             ring_frames: self.options.ring_frames(sample_rate),
+            playback_delay_frames: self.options.send_delay_frames(sample_rate),
         })
         .into_diagnostic()?;
         info!(
-            "ALSA card hw:{} ('{}') created: {} Hz, {} inputs, {} outputs, tick {} frames, buffer {} frames",
+            "ALSA card hw:{} ('{}') created: {} Hz, {} inputs, {} outputs, tick {} frames, buffer {} frames, send delay {} frames",
             card.index(),
             card.id(),
             sample_rate,
             device.inputs,
             device.outputs,
             card.tick_frames(),
-            card.ring_frames()
+            card.ring_frames(),
+            card.playback_delay_frames()
         );
+        if let Some(micros) = self.options.send_delay_micros {
+            let frames = (sample_rate as u64 * micros as u64).div_ceil(1_000_000);
+            if frames.abs_diff(card.playback_delay_frames() as u64) > 1 {
+                warn!(
+                    "sendDelayMicros {micros} is outside one to {MAX_SEND_DELAY_TICKS} ticks; using {} frames.",
+                    card.playback_delay_frames()
+                );
+            }
+        }
 
         monitor
             .info(&DeviceInfo {
@@ -346,6 +358,8 @@ struct Ticker {
     stop: Arc<AtomicBool>,
     tick: Frames,
     ring: Frames,
+    /// how far ahead of its media time a playback frame is stamped
+    send_delay: Frames,
     sample_rate: i128,
     inputs: Channels,
     outputs: Channels,
@@ -372,6 +386,7 @@ impl Ticker {
             outputs: Channels::new(card.channels(Direction::Playback), tick),
             tick: tick as Frames,
             ring: card.ring_frames() as Frames,
+            send_delay: card.playback_delay_frames() as Frames,
             sample_rate: card.sample_rate() as i128,
             card,
             clock,
@@ -469,7 +484,10 @@ impl Ticker {
         } else {
             self.outputs.silence();
         }
-        self.engine.playback(chunk, frames, 0, &self.outputs);
+        // processed up to a tick (plus however late this tick is) after its media time; stamped
+        // ahead, the senders send it on time
+        self.engine
+            .playback(chunk + self.send_delay, frames, 0, &self.outputs);
     }
 
     fn tick_card(&mut self, now: &Time, frame: Frames, seq: [u32; 2]) {

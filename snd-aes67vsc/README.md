@@ -68,3 +68,7 @@ converts for other applications. PipeWire and PulseAudio pick the card up like a
   PCM reports it as a synchronized link timestamp (`SND_PCM_AUDIO_TSTAMP_TYPE_LINK_SYNCHRONIZED`),
   and the capture delay includes the time since the last tick, so `snd_pcm_delay()` moves smoothly
   between ticks.
+- The process sends frame `f` of the playback ring with media time `f + playback_delay_frames`
+  (from the card configuration), so its packets leave on time although a tick hands over a whole
+  tick of frames. The card reports that as playback delay, minus the time since the last tick, and
+  link timestamps requested with `report_delay` subtract it. Modules before 0.3.0 ignore the field.

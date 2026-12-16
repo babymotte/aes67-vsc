@@ -23,6 +23,7 @@
 //!   cardName: AES67 VSC
 //!   tickMicros: 1000     # how often the card advances; ALSA periods are multiples of it
 //!   ringMillis: 128      # the card's buffer
+//!   sendDelayMicros: 2000  # how far ahead of the tick outgoing audio is stamped; default: two ticks
 //!   aliasFile: /var/lib/aes67-alsa-vsc/alsa-aliases.conf  # default: in the data directory
 //! ```
 
@@ -43,6 +44,8 @@ pub struct AlsaOptions {
     pub card_name: String,
     pub tick_micros: u32,
     pub ring_millis: u32,
+    /// How far ahead outgoing audio is stamped, see [`send_delay_frames`](Self::send_delay_frames).
+    pub send_delay_micros: Option<u32>,
     /// Where the channel groups are written as ALSA devices; set from the data directory if missing.
     pub alias_file: Option<PathBuf>,
 }
@@ -54,10 +57,14 @@ impl Default for AlsaOptions {
             card_name: "AES67 VSC".to_owned(),
             tick_micros: 1000,
             ring_millis: 128,
+            send_delay_micros: None,
             alias_file: None,
         }
     }
 }
+
+/// The send delay can be at most this many ticks: the sender's queue holds three periods.
+pub const MAX_SEND_DELAY_TICKS: u32 = 3;
 
 impl AlsaOptions {
     /// Reads the `alsa` section of the configuration file; a missing file or section means defaults.
@@ -83,6 +90,26 @@ impl AlsaOptions {
         let tick = self.tick_frames(sample_rate) as u64;
         let frames = (sample_rate as u64 * self.ring_millis as u64).div_ceil(1000);
         (frames.div_ceil(tick).max(2) * tick) as u32
+    }
+
+    /// How far ahead of its media time a playback frame is stamped, in frames at `sample_rate`.
+    ///
+    /// A tick processes the frames since the last tick, so they are up to a tick old when they reach
+    /// the senders. Stamped with their own media time, their packets would leave up to a tick late
+    /// and eat into the receivers' link offset. Stamped ahead by more than a tick, they are sent
+    /// exactly on time, and the rest of the delay absorbs ticks that wake up late. Applications see
+    /// the delay as playback latency.
+    ///
+    /// Defaults to two ticks; kept between one and [`MAX_SEND_DELAY_TICKS`] ticks.
+    pub fn send_delay_frames(&self, sample_rate: u32) -> u32 {
+        let tick = self.tick_frames(sample_rate);
+        match self.send_delay_micros {
+            None => 2 * tick,
+            Some(micros) => {
+                let frames = (sample_rate as u64 * micros as u64 + 500_000) / 1_000_000;
+                (frames as u32).clamp(tick, MAX_SEND_DELAY_TICKS * tick)
+            }
+        }
     }
 }
 
@@ -112,5 +139,18 @@ mod test {
         assert_eq!(file.alsa.card_id, "Studio");
         assert_eq!(file.alsa.tick_frames(48000), 96);
         assert_eq!(file.alsa.ring_millis, 128);
+        assert_eq!(file.alsa.send_delay_frames(48000), 192);
+    }
+
+    #[test]
+    fn the_send_delay_is_kept_between_one_and_three_ticks() {
+        let mut options = AlsaOptions::default();
+        assert_eq!(options.send_delay_frames(48000), 96);
+        options.send_delay_micros = Some(1500);
+        assert_eq!(options.send_delay_frames(48000), 72);
+        options.send_delay_micros = Some(100);
+        assert_eq!(options.send_delay_frames(48000), 48);
+        options.send_delay_micros = Some(10_000);
+        assert_eq!(options.send_delay_frames(48000), 144);
     }
 }

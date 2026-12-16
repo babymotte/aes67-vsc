@@ -396,11 +396,17 @@ static snd_pcm_uframes_t vsc_pcm_pointer(struct snd_pcm_substream *substream)
 
 	/*
 	 * The position moves once per tick. Captured frames are as old as the time since that tick
-	 * says, so the capture delay grows smoothly between ticks instead of in steps. (A playback
-	 * frame is stamped with its own media time, so playback has no delay beyond the buffer.)
+	 * says, so the capture delay grows smoothly between ticks instead of in steps. The frame at the
+	 * playback position goes out at its media time plus the playback delay, which is that much
+	 * minus the time since the tick away.
 	 */
+	u64 since_tick = vsc_frames_since_tick(vc);
+	u32 playback_delay = vc->config.playback_delay_frames;
+
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
-		substream->runtime->delay = vsc_frames_since_tick(vc);
+		substream->runtime->delay = since_tick;
+	else
+		substream->runtime->delay = playback_delay > since_tick ? playback_delay - since_tick : 0;
 	return READ_ONCE(vc->streams[substream->stream].pos);
 }
 
@@ -438,6 +444,10 @@ static int vsc_pcm_get_time_info(struct snd_pcm_substream *substream, struct tim
 	if (st->running && vc->last_frame > st->start_frame)
 		frames = vc->last_frame - st->start_frame;
 	spin_unlock_irqrestore(&vc->lock, flags);
+
+	/* at the tick, the playback delay is all of it and capture has none */
+	if (config->report_delay && substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		frames -= min_t(u64, frames, vc->config.playback_delay_frames);
 
 	*system_ts = ns_to_timespec64(ns);
 	*audio_ts = ns_to_timespec64(mul_u64_u32_div(frames, NSEC_PER_SEC, vc->config.rate));
@@ -565,6 +575,8 @@ static int vsc_check_config(struct aes67vsc_card_config *cfg)
 		return -EINVAL;
 	if (!cfg->tick_frames || cfg->ring_frames % cfg->tick_frames ||
 	    cfg->ring_frames / cfg->tick_frames < 2)
+		return -EINVAL;
+	if (cfg->playback_delay_frames > cfg->ring_frames)
 		return -EINVAL;
 	bytes = (u64)cfg->ring_frames * (cfg->capture_channels + cfg->playback_channels) *
 		SAMPLE_BYTES;
@@ -766,4 +778,4 @@ module_misc_device(vsc_misc);
 MODULE_AUTHOR("Michael Bachmann");
 MODULE_DESCRIPTION("ALSA sound card driven by the AES67 virtual sound card");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.2.0");
+MODULE_VERSION("0.3.0");

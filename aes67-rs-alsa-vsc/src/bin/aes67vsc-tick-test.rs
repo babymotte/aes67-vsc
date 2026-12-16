@@ -51,6 +51,9 @@ struct Args {
     /// Frames per ring
     #[arg(long, default_value_t = 6144)]
     ring: u32,
+    /// Frames the card reports as playback delay beyond the buffer
+    #[arg(long, default_value_t = 0)]
+    playback_delay: u32,
     /// Frequency of the sine written to capture channel 1; channel n gets n times this
     #[arg(long, default_value_t = 1000.0)]
     freq: f64,
@@ -145,6 +148,7 @@ fn main() {
         playback_channels: args.playback,
         tick_frames: args.tick,
         ring_frames: args.ring,
+        playback_delay_frames: args.playback_delay,
     }) {
         Ok(card) => card,
         Err(e) => {

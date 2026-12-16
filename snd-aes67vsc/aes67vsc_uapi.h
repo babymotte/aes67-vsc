@@ -75,7 +75,9 @@ struct aes67vsc_card_config {
 	__u32 format;
 	/* out: the ALSA card number */
 	__s32 card_index;
-	__u32 reserved0;
+	/* in: frame f of the playback ring goes out with media time f + playback_delay_frames; reported
+	 * to applications as delay. At most ring_frames. Modules before 0.3.0 ignore it. */
+	__u32 playback_delay_frames;
 	/* out: the mapping to create and where its parts are, in bytes; offsets are page-aligned */
 	__u64 mmap_size;
 	__u64 control_offset;

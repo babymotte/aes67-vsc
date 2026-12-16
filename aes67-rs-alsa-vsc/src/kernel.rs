@@ -102,7 +102,7 @@ struct RawCardConfig {
     ring_frames: u32,
     format: u32,
     card_index: i32,
-    reserved0: u32,
+    playback_delay_frames: u32,
     mmap_size: u64,
     control_offset: u64,
     capture_offset: u64,
@@ -193,6 +193,9 @@ pub struct CardConfig {
     pub tick_frames: u32,
     /// Frames per ring, a multiple of `tick_frames` and at least twice it.
     pub ring_frames: u32,
+    /// Frame `f` of the playback ring goes out with media time `f + playback_delay_frames`; the card
+    /// reports it to applications as delay. At most `ring_frames`.
+    pub playback_delay_frames: u32,
 }
 
 fn c_string<const N: usize>(field: &str, value: &str) -> Result<[u8; N], CardError> {
@@ -251,7 +254,7 @@ impl Card {
             ring_frames: config.ring_frames,
             format: FORMAT_S32_LE,
             card_index: -1,
-            reserved0: 0,
+            playback_delay_frames: config.playback_delay_frames,
             mmap_size: 0,
             control_offset: 0,
             capture_offset: 0,
@@ -265,6 +268,12 @@ impl Card {
             return Err(CardError::InvalidConfig(format!(
                 "the ring ({} frames) must be a multiple of at least two ticks ({} frames)",
                 config.ring_frames, config.tick_frames
+            )));
+        }
+        if config.playback_delay_frames > config.ring_frames {
+            return Err(CardError::InvalidConfig(format!(
+                "the playback delay ({} frames) must not exceed the ring ({} frames)",
+                config.playback_delay_frames, config.ring_frames
             )));
         }
 
@@ -353,6 +362,10 @@ impl Card {
 
     pub fn ring_frames(&self) -> u32 {
         self.raw.ring_frames
+    }
+
+    pub fn playback_delay_frames(&self) -> u32 {
+        self.raw.playback_delay_frames
     }
 
     fn control(&self) -> *const RawControl {
