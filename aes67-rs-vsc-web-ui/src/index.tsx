@@ -31,6 +31,7 @@ render(
           path="/rx/:id?"
           component={(props) => <App page="rx" streamId={props.params.id} />}
         />
+        <Route path="/routing" component={() => <App page="routing" />} />
         <Route path="/clock" component={() => <App page="clock" />} />
         <Route path="/config" component={() => <App page="config" />} />
         <Route path="*" component={() => <App page="overview" />} />

@@ -89,3 +89,23 @@ export async function deleteSender(id: number): Promise<void> {
 export async function deleteReceiver(id: number): Promise<void> {
   await post("/api/v1/vsc/rx/delete", { id });
 }
+
+/** A receiver channel, the source of a device input. */
+export type ReceiverChannel = { receiver: number; channel: number };
+
+/** Patches a receiver channel to a device input, or unpatches the input. */
+export async function setInputSource(
+  input: number,
+  source: ReceiverChannel | null,
+): Promise<void> {
+  await post("/api/v1/vsc/routing/input", { input, source });
+}
+
+/** Patches a sender channel to a device output, or unpatches the channel. */
+export async function setSenderOutput(
+  sender: number,
+  channel: number,
+  output: number | null,
+): Promise<void> {
+  await post("/api/v1/vsc/routing/sender", { sender, channel, output });
+}

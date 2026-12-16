@@ -18,7 +18,8 @@
 mod logging;
 
 use aes67_rs::utils::prevent_deep_c_state;
-use aes67_rs_jack_vsc::io_handler::JackIoHandler;
+use aes67_rs_jack_vsc::device::JackBackend;
+use aes67_rs_vsc_io::handler::MatrixIoHandler;
 use aes67_rs_vsc_management_agent::{
     config::{AppConfig, Args},
     init_management_agent,
@@ -57,7 +58,7 @@ async fn main() -> miette::Result<()> {
 }
 
 async fn run(subsys: Subsystem, id: String, args: Args, config: AppConfig) -> miette::Result<()> {
-    let io_handler = JackIoHandler::new(&subsys);
+    let io_handler = MatrixIoHandler::new(&subsys, JackBackend);
 
     init_management_agent(
         &subsys,

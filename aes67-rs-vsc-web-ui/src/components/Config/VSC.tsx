@@ -7,6 +7,10 @@ import { showError } from "../../notifications";
 import { IoPlay, IoStop } from "solid-icons/io";
 import { createWbSignal } from "../../utils";
 
+// as in the management agent
+const DEFAULT_DEVICE_CHANNELS = 64;
+const MAX_DEVICE_CHANNELS = 512;
+
 const collator = new Intl.Collator(undefined, {
   numeric: true,
   sensitivity: "base",
@@ -224,6 +228,33 @@ export default function VSC() {
     }
   };
 
+  // the channels of the audio device the VSC exposes; streams are patched to them on the routing page
+  const deviceChannels = (key: "inputs" | "outputs") => {
+    const [value, setValue] = createWbSignal<number, number>(
+      `/config/device/${key}`,
+      DEFAULT_DEVICE_CHANNELS,
+    );
+    const [input, setInput] = createSignal<string | undefined>();
+    const update = (e: Event) => {
+      const el = e.target as HTMLInputElement;
+      const parsed = Number(el.value.trim());
+      if (
+        el.value.trim() !== "" &&
+        Number.isInteger(parsed) &&
+        parsed >= 1 &&
+        parsed <= MAX_DEVICE_CHANNELS
+      ) {
+        setInput(undefined);
+        setValue(parsed);
+      } else {
+        setInput(el.value);
+      }
+    };
+    return { value, input, update };
+  };
+  const deviceInputs = deviceChannels("inputs");
+  const deviceOutputs = deviceChannels("outputs");
+
   return (
     <div class="config-page">
       <h2>VSC Configuration</h2>
@@ -250,6 +281,36 @@ export default function VSC() {
           </span>
         )}
       </button>
+
+      <h3>Audio Device</h3>
+
+      <label class="key" for="device-inputs">
+        Inputs:
+      </label>
+      <input
+        classList={{ invalid: deviceInputs.input() !== undefined }}
+        disabled={running()}
+        id="device-inputs"
+        type="text"
+        inputmode="numeric"
+        title={`Channels from the network to the host, filled by receivers (1–${MAX_DEVICE_CHANNELS})`}
+        value={deviceInputs.input() ?? deviceInputs.value().toString()}
+        onChange={deviceInputs.update}
+      />
+
+      <label class="key" for="device-outputs">
+        Outputs:
+      </label>
+      <input
+        classList={{ invalid: deviceOutputs.input() !== undefined }}
+        disabled={running()}
+        id="device-outputs"
+        type="text"
+        inputmode="numeric"
+        title={`Channels from the host to the network, taken by senders (1–${MAX_DEVICE_CHANNELS})`}
+        value={deviceOutputs.input() ?? deviceOutputs.value().toString()}
+        onChange={deviceOutputs.update}
+      />
 
       <h3>Audio over IP</h3>
 

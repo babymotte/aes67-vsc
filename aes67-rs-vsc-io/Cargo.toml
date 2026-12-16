@@ -1,0 +1,18 @@
+[package]
+name = "aes67-rs-vsc-io"
+version = "2.0.1"
+edition = "2024"
+publish = false
+description = "Routing engine connecting AES67 streams to the fixed channels of the virtual sound card's audio device"
+
+[dependencies]
+aes67-rs = { workspace = true }
+aes67-rs-vsc-management-agent = { workspace = true }
+miette = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tosub = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time"] }

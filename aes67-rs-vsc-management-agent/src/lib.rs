@@ -21,15 +21,17 @@ pub mod error;
 pub mod multicast_addr_pool;
 mod netinf_watcher;
 mod rest;
+pub mod routing;
 
 use crate::{
     autostart::{Autostart, Decision},
     error::{IoHandlerResult, ManagementAgentError, ManagementAgentResult},
     rest::{
-        app_name, refresh_netinfs, vsc_rx_config_create, vsc_rx_create, vsc_rx_delete,
-        vsc_rx_update, vsc_start, vsc_stop, vsc_tx_config_create, vsc_tx_create, vsc_tx_delete,
-        vsc_tx_update,
+        app_name, refresh_netinfs, vsc_routing_input, vsc_routing_sender, vsc_rx_config_create,
+        vsc_rx_create, vsc_rx_delete, vsc_rx_update, vsc_start, vsc_stop, vsc_tx_config_create,
+        vsc_tx_create, vsc_tx_delete, vsc_tx_update,
     },
+    routing::{DeviceConfig, ReceiverChannel, Routing},
 };
 use aes67_rs::{
     config::{Config, PtpMode, adjust_labels_for_channel_count},
@@ -99,6 +101,17 @@ enum VscApiMessage {
     CreateReceiverConfig(
         Option<Sdp>,
         oneshot::Sender<ManagementAgentResult<SessionId>>,
+    ),
+    SetInputSource(
+        usize,
+        Option<ReceiverChannel>,
+        oneshot::Sender<ManagementAgentResult<()>>,
+    ),
+    SetSenderOutput(
+        SessionId,
+        usize,
+        Option<usize>,
+        oneshot::Sender<ManagementAgentResult<()>>,
     ),
 }
 
@@ -260,6 +273,33 @@ impl ManagementAgentApi {
 
         Ok(())
     }
+
+    /// Patch a receiver channel to a device input, or unpatch the input.
+    pub async fn set_input_source(
+        &self,
+        input: usize,
+        source: Option<ReceiverChannel>,
+    ) -> ManagementAgentResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.api_tx
+            .send(VscApiMessage::SetInputSource(input, source, tx))
+            .await?;
+        rx.await?
+    }
+
+    /// Patch a sender channel to a device output, or unpatch it.
+    pub async fn set_sender_output(
+        &self,
+        sender: SessionId,
+        channel: usize,
+        output: Option<usize>,
+    ) -> ManagementAgentResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.api_tx
+            .send(VscApiMessage::SetSenderOutput(sender, channel, output, tx))
+            .await?;
+        rx.await?
+    }
 }
 
 struct VscApiActor<IOH: IoHandler> {
@@ -285,6 +325,10 @@ struct VscApiActor<IOH: IoHandler> {
     audio_addresses: Option<Legs<AudioAddress>>,
     /// Starts the virtual sound card when it should run but doesn't
     autostart: Autostart,
+    /// The device channels of the running virtual sound card, or the configured ones while it is stopped
+    device: DeviceConfig,
+    /// Which stream channels are patched to which device channels
+    routing: Routing,
 }
 
 /// A running virtual sound card: its clock, streams and monitoring run in `subsys`, so stopping it
@@ -339,10 +383,13 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             running_receivers: BTreeSet::new(),
             audio_addresses: None,
             autostart: Autostart::default(),
+            device: DeviceConfig::default(),
+            routing: Routing::default(),
         }
     }
 
     async fn run(mut self) -> Result<()> {
+        self.load_routing().await;
         let mut address_check = tokio::time::interval(ADDRESS_CHECK_INTERVAL);
         address_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -403,6 +450,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             }
             VscApiMessage::DeleteReceiver(id, tx) => {
                 let _ = tx.send(self.delete_receiver(id).await);
+            }
+            VscApiMessage::SetInputSource(input, source, tx) => {
+                let _ = tx.send(self.set_input_source(input, source).await);
+            }
+            VscApiMessage::SetSenderOutput(sender, channel, output, tx) => {
+                let _ = tx.send(self.set_sender_output(sender, channel, output).await);
             }
         };
 
@@ -542,6 +595,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         });
         let clock = get_primary_clock(name.clone(), clock_mode, config.audio.sample_rate)?;
         self.watch_ptp_status(&clock).await;
+        let io_clock = clock.clone();
 
         let audio_nics = config.audio.nic.clone().try_map(find_nic_with_name)?;
 
@@ -558,6 +612,26 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             config.audio.dscp,
         )
         .await?;
+
+        self.load_routing().await;
+        self.prune_routing().await;
+        self.publish_routing().await;
+        if let Err(e) = self
+            .io_handler
+            .vsc_started(
+                self.app_id.clone(),
+                subsys.clone(),
+                io_clock,
+                self.device,
+                self.routing.clone(),
+            )
+            .await
+        {
+            if let Err(e) = vsc_api.close().await {
+                warn!("Could not stop the virtual sound card: {e}");
+            }
+            return Err(e.into());
+        }
 
         self.vsc_api = Some(vsc_api);
         self.audio_addresses = Some(config.audio.nic.clone().map(|nic| AudioAddress {
@@ -654,6 +728,10 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         }
         self.running_senders.clear();
         self.running_receivers.clear();
+
+        if let Err(e) = self.io_handler.vsc_stopped().await {
+            warn!("Could not stop the audio device: {e}");
+        }
 
         if let Some(vsc_api) = self.vsc_api.take()
             && let Err(e) = vsc_api.close().await
@@ -862,6 +940,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             None => return Err(VscApiError::NotRunning.into()),
             Some(vsc_api) => {
                 let config = self.fetch_sender_config(id).await?;
+                let channels = config.audio_format.frame_format.channels;
                 self.increment_session_version(&config).await?;
                 let (api, monitoring, clock) = vsc_api.create_sender(config.clone()).await?;
                 if let Err(e) = self
@@ -881,6 +960,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                     return Err(e.into());
                 } else {
                     self.running_senders.insert(id);
+                    self.patch_sender(id, channels).await;
                     self.announce_session(config).await?;
                 }
             }
@@ -911,6 +991,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             None => return Err(VscApiError::NotRunning.into()),
             Some(vsc_api) => {
                 let config = self.fetch_receiver_config(id).await?;
+                let channels = config.audio_format.frame_format.channels;
                 let (api, monitoring, clock) = vsc_api.create_receiver(config.clone()).await?;
                 if let Err(e) = self
                     .io_handler
@@ -928,9 +1009,101 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                     return Err(e.into());
                 }
                 self.running_receivers.insert(id);
+                self.patch_receiver(id, channels).await;
             }
         }
 
+        Ok(())
+    }
+
+    /// Load the device channel counts and the routing, fitted to the device.
+    async fn load_routing(&mut self) {
+        let default = DeviceConfig::default();
+        self.device = DeviceConfig {
+            inputs: device_channels(&self.wb, topic!(self.app_id, "config", "device", "inputs"))
+                .await
+                .unwrap_or(default.inputs),
+            outputs: device_channels(&self.wb, topic!(self.app_id, "config", "device", "outputs"))
+                .await
+                .unwrap_or(default.outputs),
+        }
+        .clamped();
+
+        self.routing = match self
+            .wb
+            .get::<Routing>(topic!(self.app_id, "config", "routing"))
+            .await
+        {
+            Ok(routing) => routing.unwrap_or_default(),
+            Err(e) => {
+                warn!("Could not load the routing: {e}");
+                Routing::default()
+            }
+        };
+        self.routing.fit(self.device);
+    }
+
+    /// Forget the patches of streams whose configuration has been deleted.
+    async fn prune_routing(&mut self) {
+        let receivers = configured_streams(&self.wb, topic!(self.app_id, "config", "rx")).await;
+        let senders = configured_streams(&self.wb, topic!(self.app_id, "config", "tx")).await;
+        if let (Some(receivers), Some(senders)) = (receivers, senders) {
+            self.routing.prune(&receivers, &senders);
+        }
+    }
+
+    /// Store the routing and hand it to the I/O handler if the virtual sound card runs.
+    async fn publish_routing(&mut self) {
+        if let Err(e) = self
+            .wb
+            .set(topic!(self.app_id, "config", "routing"), &self.routing)
+            .await
+        {
+            warn!("Could not store the routing: {e}");
+        }
+        if self.vsc_api.is_some()
+            && let Err(e) = self.io_handler.routing_changed(self.routing.clone()).await
+        {
+            warn!("Could not apply the routing: {e}");
+        }
+    }
+
+    async fn patch_receiver(&mut self, id: SessionId, channels: usize) {
+        if !self.routing.patch_receiver(id, channels) {
+            self.prune_routing().await;
+            if !self.routing.patch_receiver(id, channels) {
+                warn!("No {channels} contiguous device inputs are free for receiver {id}.");
+            }
+        }
+        self.publish_routing().await;
+    }
+
+    async fn patch_sender(&mut self, id: SessionId, channels: usize) {
+        if !self.routing.patch_sender(id, channels, self.device.outputs) {
+            warn!("No {channels} contiguous device outputs are free for sender {id}.");
+        }
+        self.publish_routing().await;
+    }
+
+    async fn set_input_source(
+        &mut self,
+        input: usize,
+        source: Option<ReceiverChannel>,
+    ) -> ManagementAgentResult<()> {
+        self.routing.set_input(input, source)?;
+        self.publish_routing().await;
+        Ok(())
+    }
+
+    async fn set_sender_output(
+        &mut self,
+        sender: SessionId,
+        channel: usize,
+        output: Option<usize>,
+    ) -> ManagementAgentResult<()> {
+        self.routing
+            .set_sender_output(sender, channel, output, self.device.outputs)?;
+        self.publish_routing().await;
         Ok(())
     }
 
@@ -1659,7 +1832,51 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     }
 }
 
+/// A configured number of device channels.
+async fn device_channels(wb: &Worterbuch, key: Key) -> Option<usize> {
+    wb.get::<usize>(key)
+        .await
+        .inspect_err(|e| warn!("Could not load the device configuration: {e}"))
+        .ok()
+        .flatten()
+}
+
+/// The IDs of the streams configured under `parent`, if they can be listed.
+async fn configured_streams(wb: &Worterbuch, parent: Key) -> Option<BTreeSet<SessionId>> {
+    match wb.ls(Some(parent.clone())).await {
+        Ok(ids) => Some(ids.iter().filter_map(|id| id.parse().ok()).collect()),
+        // nothing was ever configured below `parent`
+        Err(worterbuch_client::error::ConnectionError::ServerResponse(e))
+            if e.error_code == worterbuch_client::ErrorCode::NoSuchValue =>
+        {
+            Some(BTreeSet::new())
+        }
+        Err(e) => {
+            warn!("Could not list the stream configurations under {parent}: {e}");
+            None
+        }
+    }
+}
+
 pub trait IoHandler: Clone + Send + Sync + 'static {
+    /// The virtual sound card has started: the audio device it exposes is opened with `device`'s channels
+    /// and runs in `subsys`, timed by `clock`.
+    fn vsc_started(
+        &self,
+        app_id: String,
+        subsys: Subsystem,
+        clock: Clock,
+        device: DeviceConfig,
+        routing: Routing,
+    ) -> impl Future<Output = IoHandlerResult<()>> + Send;
+
+    /// The virtual sound card is stopping; its streams have been deleted already.
+    fn vsc_stopped(&self) -> impl Future<Output = IoHandlerResult<()>> + Send;
+
+    /// Stream channels have been patched to other device channels.
+    fn routing_changed(&self, routing: Routing)
+    -> impl Future<Output = IoHandlerResult<()>> + Send;
+
     fn sender_created(
         &self,
         app_id: String,
@@ -1859,6 +2076,14 @@ async fn run_rest_api(
         .route(
             "/api/v1/vsc/rx/delete",
             post(vsc_rx_delete).with_state(api.clone()),
+        )
+        .route(
+            "/api/v1/vsc/routing/input",
+            post(vsc_routing_input).with_state(api.clone()),
+        )
+        .route(
+            "/api/v1/vsc/routing/sender",
+            post(vsc_routing_sender).with_state(api.clone()),
         );
 
     info!("REST API is listening on {}", listener.local_addr()?);

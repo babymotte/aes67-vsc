@@ -4,6 +4,7 @@ import Senders from "./components/Senders/Senders";
 import Config from "./components/Config/Config";
 import Overview from "./components/Overview/Overview";
 import Clock from "./components/Clock/Clock";
+import Routing from "./components/Routing/Routing";
 import { ThemeToggle } from "./theme";
 import "./App.css";
 import { running } from "./vscState";
@@ -13,12 +14,13 @@ import { useNavigate } from "@solidjs/router";
 import { AddReceiverButton, AddSenderButton } from "./components/AddStream";
 import Notifications from "./components/Notifications";
 
-export type Page = "overview" | "tx" | "rx" | "clock" | "config";
+export type Page = "overview" | "tx" | "rx" | "routing" | "clock" | "config";
 
 const pages: { page: Page; path: string; label: string }[] = [
   { page: "overview", path: "/", label: "Overview" },
   { page: "tx", path: "/tx", label: "Senders" },
   { page: "rx", path: "/rx", label: "Receivers" },
+  { page: "routing", path: "/routing", label: "Routing" },
   { page: "clock", path: "/clock", label: "Clock" },
   { page: "config", path: "/config", label: "Config" },
 ];
@@ -68,6 +70,9 @@ export default function App(props: { page: Page; streamId?: string }) {
             </Match>
             <Match when={props.page === "rx"}>
               <Receivers select={props.streamId} />
+            </Match>
+            <Match when={props.page === "routing"}>
+              <Routing />
             </Match>
             <Match when={props.page === "clock"}>
               <Clock />

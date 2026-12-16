@@ -1,6 +1,6 @@
 # AES67 VSC
 
-A virtual sound card for Linux that sends and receives [AES67](https://en.wikipedia.org/wiki/AES67) audio over IP, written in Rust. Senders and receivers appear as JACK ports, so any JACK or PipeWire application can play to the network or record from it, and everything is configured and monitored in a web UI.
+A virtual sound card for Linux that sends and receives [AES67](https://en.wikipedia.org/wiki/AES67) audio over IP, written in Rust. It exposes a fixed set of audio device channels, 64 inputs and 64 outputs by default, and a routing matrix in the web UI patches the channels of senders and receivers to them. Any JACK or PipeWire application can play to the network or record from it, and everything is configured and monitored in the web UI. An ALSA mode, in which the virtual sound card is a regular ALSA card provided by a small kernel module, is in development (see [Audio backends](#audio-backends)).
 
 The AES67 implementation itself is a standalone library, `aes67-rs`, that knows nothing about the audio system it is used with. The JACK virtual sound card is one application built on it.
 
@@ -9,6 +9,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 ## Features
 
 - **Senders and receivers**: L16 and L24 audio at 44.1, 48 or 96 kHz, with packet times from 125 µs to 4 ms, any number of channels that fit into a packet.
+- **Routing matrix**: senders and receivers are patched to free device channels when they start, and can be repatched in the web UI at any time. Applications connect to the device once and keep their connections while streams come and go.
 - **ST 2022-7 redundancy**: streams can be sent and received on two networks at once. A receiver plays whichever copy of a packet arrives first, so it keeps playing without a gap when one network fails.
 - **Clock sources**:
   - the PHC (hardware clock) of a network interface, disciplined by [linuxptp](https://linuxptp.sourceforge.net/)'s `ptp4l`, optionally with a second interface's PHC as a fallback. The system clock is never touched.
@@ -30,7 +31,8 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 | [`aes67-rs-discovery`](aes67-rs-discovery) | Session announcement and discovery (SAP). |
 | [`aes67-rs-vsc-management-agent`](aes67-rs-vsc-management-agent) | Runs a virtual sound card in-process: its REST API, configuration storage and the state the web UI shows. |
 | [`aes67-rs-vsc-web-ui`](aes67-rs-vsc-web-ui) | The web UI (SolidJS). |
-| [`aes67-rs-jack-vsc`](aes67-rs-jack-vsc) | The JACK virtual sound card application. Works with JACK2 and with PipeWire's JACK implementation. |
+| [`aes67-rs-vsc-io`](aes67-rs-vsc-io) | The audio engine shared by all audio backends: moves audio between the device channels and the streams according to the routing matrix, in the backend's real-time thread. |
+| [`aes67-rs-jack-vsc`](aes67-rs-jack-vsc) | The JACK virtual sound card application: one JACK client whose ports are the device channels. Works with JACK2 and with PipeWire's JACK implementation. |
 | [`aes67-rs-c`](aes67-rs-c) | C API and headers for `aes67-rs`. |
 | [`ptp-management`](ptp-management) | Client for `ptp4l`'s management interface, used to monitor the PTP state of PHCs. |
 | [`ptp4l-wrapper`](ptp4l-wrapper) | Starts `ptp4l` from Rust (experimental, not used by the application). |
@@ -65,10 +67,11 @@ It uses `sudo` for the system-wide parts. Log out and back in afterwards for the
 
 Everything is configured in the web UI:
 
-1. **Config**: choose the sample rate, the network interface(s) for audio (a secondary one enables ST 2022-7 redundancy) and the clock source, then start the virtual sound card.
-2. **Senders**: add a sender, set its channel count, bit depth, packet time and destination, and start it. Its channels appear as JACK input ports that applications can play to.
-3. **Receivers**: add a receiver from a discovered session, from SDP or with a blank configuration, and start it. Its channels appear as JACK output ports.
-4. **Clock** and **Overview** show the state of the PTP clock and of all streams.
+1. **Config**: choose the number of device inputs and outputs, the sample rate, the network interface(s) for audio (a secondary one enables ST 2022-7 redundancy) and the clock source, then start the virtual sound card. The device channels appear as the ports `capture_1` … `capture_N` (audio from the network) and `playback_1` … `playback_M` (audio to the network) of the JACK client `aes67-jack-vsc`.
+2. **Senders**: add a sender, set its channel count, bit depth, packet time and destination, and start it. Its channels are patched to the first free block of device outputs.
+3. **Receivers**: add a receiver from a discovered session, from SDP or with a blank configuration, and start it. Its channels are patched to the first free block of device inputs.
+4. **Routing**: shows which stream channel is patched to which device channel; click a crosspoint to change it. A device input takes at most one receiver channel, a sender channel at most one device output; nothing is mixed. Device inputs without a source are silent.
+5. **Clock** and **Overview** show the state of the PTP clock and of all streams.
 
 Senders and receivers that were running are started again with the virtual sound card.
 
@@ -79,6 +82,46 @@ The link offset of a receiver is the time from when audio was sampled at the sen
 ### Clock source: PHC
 
 In PHC mode the media clock follows the PHC of the audio network interface. `ptp4l` must run on that interface and offer its read-only management socket at `/run/ptp4lro-<interface>`, as the installed `ptp4l@<interface>` service does (see [`systemd/ptp4l@.service`](systemd/ptp4l@.service) and [`linuxptp/ptp4l-aes67-vsc.conf`](linuxptp/ptp4l-aes67-vsc.conf); set `domainNumber` to the PTP domain of the network). With a secondary interface configured, its PHC takes over when the primary one becomes unusable.
+
+## Audio backends
+
+The management agent, the routing matrix and the web UI are the same for every backend; a backend only provides the audio device and calls the audio engine ([`aes67-rs-vsc-io`](aes67-rs-vsc-io)) from its real-time thread once per period. Each backend is its own binary, and only one of them runs at a time.
+
+- **JACK** ([`aes67-rs-jack-vsc`](aes67-rs-jack-vsc)), available now: the device is a JACK client. It runs entirely in userspace and needs no kernel module, so it is the easiest way to get started and works wherever JACK2 or PipeWire run. The media clock follows PTP by adjusting the timestamps of JACK periods ("slewing"), so the JACK graph itself may run from any clock, including a soundcard's.
+- **ALSA** (in development): the device is a regular ALSA card (`hw:AES67VSC`), provided by a small kernel module that lives in this repository. Applications, PipeWire, PulseAudio and JACK all see an ordinary sound card, with no wrapper or JACK server needed. The kernel module contains no networking and no clock: the virtual sound card process opens `/dev/aes67vsc`, which creates the card, shares the audio ring buffers with it through `mmap`, and advances them in PTP-timed ticks (1 ms by default). Closing the device removes the card again, so a crashed process never leaves a card behind. Channel names and channel groups (e.g. stereo pairs of a stream) configured in the web UI are offered to applications as ALSA device aliases.
+
+## Comparison with Merging's RAVENNA ALSA driver
+
+[Merging Technologies' RAVENNA/AES67 ALSA driver](https://bitbucket.org/MergingTechnologies/ravenna-alsa-lkm) is the best-known other way to get AES67 into ALSA on Linux. It is a kernel module (GPLv2, about 20,000 lines of C) controlled by a userspace daemon, the "Butler", which Merging ships as a closed-source x86-64 binary under its own EULA; the open-source [AES67 Linux daemon](https://github.com/bondagit/aes67-linux-daemon) can replace the Butler. The two projects divide the work between kernel and userspace very differently:
+
+| | AES67 VSC (ALSA mode) | Merging RAVENNA ALSA driver |
+|---|---|---|
+| RTP send/receive | Userspace (Rust), ordinary UDP sockets | Kernel: a netfilter hook takes RTP packets at `PRE_ROUTING` before the IP stack, and packets are sent from the kernel |
+| PTP | Userspace: `ptp4l` disciplines the network interface's hardware clock (PHC); alternatively a built-in PTP client or the system clock | A PTP slave inside the kernel module, with software timestamps |
+| Audio clock / period timing | Userspace thread, woken by PTP time, drives the card with ticks | `hrtimer` in the kernel |
+| Kernel ↔ userspace interface | A character device: `ioctl`s to create and drive the card, shared `mmap` buffers | Netlink messages between the module and the daemon |
+| Kernel module size | Small: the ALSA card, its buffers and the character device | Large: packet handling, RTP streams and PTP in kernel code |
+| Stream management | Web UI and REST API of the management agent, SAP discovery | Butler web UI, RAVENNA/AES67 sessions, mDNS (RAVENNA) and SAP |
+| Channels | Configurable (64/64 by default), streams patched to channels with a routing matrix | Up to 64 I/O, the public build is limited to 8 I/O without Merging hardware on the network |
+| Formats | L16/L24 at 44.1, 48 and 96 kHz | PCM up to 384 kHz, DSD 64/128/256 (playback) |
+| Redundancy | ST 2022-7 on two networks | ST 2022-7 on two networks (in the kernel module) |
+| Without the kernel module | Runs in userspace with JACK | — |
+| Licence | AGPL-3.0, all components | Kernel module GPLv2; Butler closed source |
+
+**Advantages of moving the network and clock into userspace (this project)**
+
+- Robustness: a bug in packet parsing, PTP or stream management crashes a process, which can be restarted, instead of the kernel. Packets from the network, which an attacker may control, are never parsed in kernel code.
+- Precise clocks: hardware timestamps of the network interface via `ptp4l` are typically sub-microsecond, where software timestamps in the kernel are subject to interrupt and scheduling jitter.
+- Maintenance: the kernel module is small and only uses the stable parts of the ALSA and character device APIs, so it is easy to keep building against new kernels, and everything else can be developed, tested and debugged like any other program.
+- Flexibility: the same engine works with JACK without any kernel module, and features like redundancy, RTCP and monitoring are written in Rust instead of kernel C.
+- Fully open source, with no channel limit.
+
+**Advantages of Merging's in-kernel design**
+
+- Lower and steadier latency: packets are handled in the kernel's receive path without a context switch, and the period timer is a kernel `hrtimer` that does not depend on a userspace thread being scheduled in time. The VSC needs a real-time thread (and ideally a PREEMPT_RT or low-latency kernel) to keep up its ticks.
+- Fewer copies: audio goes from the packet into the ALSA buffer in one step, while the VSC copies it from the socket into userspace and then into the shared buffer.
+- Wider format support: up to 384 kHz and native DSD, which the VSC does not support.
+- Maturity: years of use in production with Merging's own hardware, and RAVENNA-specific features such as mDNS discovery and RAVENNA sessions.
 
 ## Configuration file
 

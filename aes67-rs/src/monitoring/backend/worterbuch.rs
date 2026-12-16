@@ -250,6 +250,9 @@ struct ObservabilityActor {
     wb: Worterbuch,
     senders: HashMap<String, SenderData>,
     receivers: HashMap<String, ReceiverData>,
+    /// Whether receivers are muted, for receivers whose mute state was reported before they were
+    /// created: both are reported independently, so the creation may be processed later.
+    early_receiver_muted: HashMap<String, bool>,
     running: bool,
     /// The values published by [`publish_changed`](Self::publish_changed).
     published: HashMap<String, Value>,
@@ -269,6 +272,7 @@ impl ObservabilityActor {
             wb,
             senders: HashMap::new(),
             receivers: HashMap::new(),
+            early_receiver_muted: HashMap::new(),
             running: false,
             published: HashMap::new(),
         }
@@ -425,6 +429,10 @@ impl ObservabilityActor {
     ) {
         let stats = ReceiverStats {
             legs: config.legs.as_ref().map(|_| LegStats::default()),
+            muted: self
+                .early_receiver_muted
+                .remove(&qualified_id)
+                .unwrap_or_default(),
             ..Default::default()
         };
         let data = ReceiverData {
@@ -448,6 +456,7 @@ impl ObservabilityActor {
 
     async fn receiver_destroyed(&mut self, qualified_id: String) {
         self.receivers.remove(&qualified_id);
+        self.early_receiver_muted.remove(&qualified_id);
         self.unpublish_receiver(&qualified_id).await;
     }
 
@@ -743,6 +752,7 @@ impl ObservabilityActor {
 
     async fn receiver_muted_changed(&mut self, qualified_id: String, muted: bool) {
         let Some(receiver) = self.receivers.get_mut(&qualified_id) else {
+            self.early_receiver_muted.insert(qualified_id, muted);
             return;
         };
         receiver.stats.muted = muted;

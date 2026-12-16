@@ -634,3 +634,142 @@ dialog::backdrop {
   font-size: 1.2em;
   line-height: 1;
 }
+
+/* routing matrix */
+
+.routing-page {
+  max-width: none;
+}
+
+.routing-hint {
+  margin: 0;
+  color: var(--text-muted);
+  max-width: 60em;
+}
+
+.routing-card {
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.routing-scroll {
+  overflow: auto;
+  max-height: 70vh;
+}
+
+.routing-matrix {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.85em;
+}
+
+.routing-matrix thead th {
+  position: sticky;
+  background-color: var(--bg-raised);
+  z-index: 1;
+  font-weight: 500;
+}
+
+.routing-matrix thead tr:first-child th {
+  top: 0;
+}
+
+.routing-matrix thead tr:nth-child(2) th {
+  top: 1.8em;
+}
+
+.routing-matrix th.corner {
+  left: 0;
+  z-index: 2;
+  text-align: left;
+  vertical-align: bottom;
+  color: var(--text-muted);
+  padding: 0 0.6em 0.3em 0;
+}
+
+.routing-matrix th.stream-name {
+  height: 1.8em;
+  padding: 0 0.4em;
+  border-left: 1px solid var(--border);
+  text-align: left;
+}
+
+/* names widen narrow streams' columns, but only so far */
+.routing-matrix th.stream-name span {
+  display: block;
+  max-width: 10em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-matrix th.channel-name {
+  height: 5em;
+  vertical-align: bottom;
+  color: var(--text-muted);
+  font-weight: 400;
+  padding: 0 0 0.3em;
+  border-bottom: 1px solid var(--border);
+}
+
+.routing-matrix th.channel-name span {
+  display: inline-block;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  max-height: 4.5em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-matrix th.device-channel {
+  position: sticky;
+  left: 0;
+  background-color: var(--bg-raised);
+  color: var(--text-muted);
+  font-weight: 400;
+  text-align: right;
+  white-space: nowrap;
+  padding: 0 0.6em 0 0;
+}
+
+.routing-matrix th.hover {
+  color: var(--accent);
+}
+
+.routing-matrix th.first,
+.routing-matrix td.first {
+  border-left: 1px solid var(--border);
+}
+
+.routing-matrix td {
+  width: 1.6em;
+  min-width: 1.6em;
+  height: 1.6em;
+  padding: 0;
+  cursor: pointer;
+  border-bottom: 1px solid var(--bg-hover);
+  border-right: 1px solid var(--bg-hover);
+  position: relative;
+}
+
+.routing-matrix td.hover {
+  background-color: var(--bg-hover);
+}
+
+.routing-matrix td.patched::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 1em;
+  height: 1em;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background-color: var(--accent);
+}
+
+.routing-matrix td:hover {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}

@@ -19,6 +19,7 @@ use crate::{
     ManagementAgentApi, Sdp,
     error::{LogError, ManagementAgentResult},
     netinf_watcher,
+    routing::ReceiverChannel,
 };
 use aes67_rs::formats::SessionId;
 use axum::{Json, extract::State};
@@ -130,5 +131,42 @@ pub(crate) async fn vsc_rx_delete(
     api.delete_receiver(spec.id)
         .await
         .log_error("Failed to delete receiver")?;
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InputPatch {
+    input: usize,
+    source: Option<ReceiverChannel>,
+}
+
+/// Patches a receiver channel to a device input, or unpatches the input if `source` is null.
+pub(crate) async fn vsc_routing_input(
+    State(api): State<ManagementAgentApi>,
+    Json(patch): Json<InputPatch>,
+) -> ManagementAgentResult<()> {
+    api.set_input_source(patch.input, patch.source)
+        .await
+        .log_error("Failed to patch device input")?;
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SenderPatch {
+    sender: SessionId,
+    channel: usize,
+    output: Option<usize>,
+}
+
+/// Patches a sender channel to a device output, or unpatches the channel if `output` is null.
+pub(crate) async fn vsc_routing_sender(
+    State(api): State<ManagementAgentApi>,
+    Json(patch): Json<SenderPatch>,
+) -> ManagementAgentResult<()> {
+    api.set_sender_output(patch.sender, patch.channel, patch.output)
+        .await
+        .log_error("Failed to patch sender channel")?;
     Ok(())
 }

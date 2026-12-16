@@ -9,6 +9,7 @@ default-run = "aes67-rs-jack-vsc"
 aes67-rs = { workspace = true }
 aes67-rs-discovery = { workspace = true }
 aes67-rs-vsc-management-agent = { workspace = true }
+aes67-rs-vsc-io = { workspace = true }
 dirs = { workspace = true }
 dotenvy = { workspace = true }
 jack = { workspace = true }
