@@ -8,10 +8,23 @@ card disappears when that process closes the device, exits or crashes.
 The interface is defined in [`aes67vsc_uapi.h`](aes67vsc_uapi.h); the Rust side is
 [`aes67-rs-alsa-vsc/src/kernel.rs`](../aes67-rs-alsa-vsc/src/kernel.rs).
 
-> **Status:** under development. The module works with the test tool below; the virtual sound card
-> does not use it yet.
 
-## Building and loading
+## Installing
+
+[`install-alsa.sh`](../install-alsa.sh) installs the module with DKMS, together with the virtual
+sound card. DKMS builds it for the running kernel and again after every kernel update. To install
+only the module the same way:
+
+```sh
+sudo mkdir -p /usr/src/snd-aes67vsc-0.3.0
+sudo cp aes67vsc.c aes67vsc_uapi.h Kbuild Makefile dkms.conf /usr/src/snd-aes67vsc-0.3.0/
+sudo dkms install snd-aes67vsc/0.3.0
+sudo modprobe snd-aes67vsc
+```
+
+`PACKAGE_VERSION` in [`dkms.conf`](dkms.conf) must match `MODULE_VERSION` in `aes67vsc.c`.
+
+## Building and loading for development
 
 Needs the headers of the running kernel (`linux-headers` on Arch, `linux-headers-$(uname -r)` on
 Debian/Ubuntu):
@@ -30,6 +43,18 @@ sudo udevadm control --reload-rules
 ```
 
 `sudo rmmod snd_aes67vsc` unloads it again; that fails while a card exists.
+
+### Cross-building
+
+For another architecture, point `KDIR` at the target kernel's build tree (configured and prepared
+with `make modules_prepare`) and pass the kernel's usual cross-build variables:
+
+```sh
+make KDIR=/path/to/target/linux ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+```
+
+The interface uses the generic ioctl encoding of x86, arm, arm64 and riscv; the Rust side assumes
+it too.
 
 ## Testing without the network
 

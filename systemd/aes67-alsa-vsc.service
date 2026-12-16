@@ -1,0 +1,30 @@
+[Unit]
+Description=AES67 ALSA VSC
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=1
+User=aes67vsc
+Group=aes67vsc
+# audio: /dev/aes67vsc and /dev/cpu_dma_latency; ptp: the network interfaces' PTP hardware clocks
+SupplementaryGroups=audio ptp
+ExecStartPre=+modprobe snd-aes67vsc
+ExecStart=/usr/local/bin/aes67-rs-alsa-vsc --config /etc/aes67-alsa-vsc/config.yaml --data-dir /var/lib/aes67-alsa-vsc
+# alsa-lib reads the channel groups' alias file in here for every user, through /etc/alsa/conf.d
+StateDirectory=aes67-alsa-vsc
+StateDirectoryMode=0755
+UMask=0027
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYS_NICE CAP_SYS_TIME CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYS_NICE CAP_SYS_TIME CAP_NET_ADMIN
+LimitRTPRIO=99
+LimitMEMLOCK=infinity
+Environment="AES67_VSC_WEBROOT_PATH=/usr/local/share/aes67-alsa-vsc/html"
+Environment="AES67_VSC_WS_BIND_ADDRESS=0.0.0.0"
+Environment="RUST_LOG=aes67_rs_ui=info,aes67_rs::monitoring=error,statime=warn,worterbuch=warn,tosub=warn,sap_rs=warn,info"
+
+[Install]
+WantedBy=multi-user.target

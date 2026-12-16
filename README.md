@@ -38,19 +38,30 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 | [`aes67-rs-c`](aes67-rs-c) | C API and headers for `aes67-rs`. |
 | [`ptp-management`](ptp-management) | Client for `ptp4l`'s management interface, used to monitor the PTP state of PHCs. |
 | [`ptp4l-wrapper`](ptp4l-wrapper) | Starts `ptp4l` from Rust (experimental, not used by the application). |
-| [`linuxptp`](linuxptp), [`systemd`](systemd), [`udev`](udev) | Configuration files used by the install script. |
+| [`linuxptp`](linuxptp), [`systemd`](systemd), [`udev`](udev) | Configuration files used by the install scripts. |
 
 ## Requirements
 
 - Linux
 - Rust (edition 2024, i.e. Rust 1.85 or newer) and Node.js with npm, to build
 - For JACK mode: JACK2, or PipeWire with its JACK support (`pipewire-jack`)
-- For ALSA mode: the kernel headers of the running kernel, to build the module (see [`snd-aes67vsc`](snd-aes67vsc))
+- For ALSA mode: DKMS and the headers of the running kernel, to build the module (Arch: `dkms linux-headers`, Debian/Ubuntu: `dkms linux-headers-$(uname -r)`)
 - For the PHC clock source: a network interface with hardware timestamping (check with `ethtool -T <interface>`) and linuxptp
 
 ## Installation
 
-[`install.sh`](install.sh) builds the JACK application and the web UI and installs both for the current user (ALSA mode is not installed by it yet, see [ALSA mode](#alsa-mode)):
+Each mode has its own install script. Only one mode can be installed at a time: each script stops and disables the other mode's service.
+
+Both scripts use `sudo` for the system-wide parts, which they share ([`install-system.sh`](install-system.sh)):
+
+- adding udev rules that give the `ptp` and `audio` groups access to PHC devices, `/dev/cpu_dma_latency` and `/dev/aes67vsc`, and adding the user to both groups,
+- installing a `ptp4l@<interface>` systemd service and enabling it for every interface with hardware timestamping.
+
+Log out and back in afterwards for the group changes to take effect, then open <http://localhost:43567>.
+
+### Installing JACK mode
+
+[`install.sh`](install.sh) builds the JACK application and the web UI and installs both for the current user:
 
 ```sh
 ./install.sh
@@ -60,11 +71,24 @@ It
 
 - installs the binary to `~/.local/bin`, the web UI to `~/.local/share/aes67-jack-vsc/html` and [`config.yaml`](config.yaml) to `~/.config/aes67-jack-vsc`,
 - grants the binary the capabilities it needs (binding to privileged ports, real-time scheduling, clock and network administration),
-- adds udev rules that give the `ptp` and `audio` groups access to PHC devices and `/dev/cpu_dma_latency`, and adds the user to both groups,
-- installs and starts the `aes67-jack-vsc` systemd user service,
-- installs a `ptp4l@<interface>` systemd service and enables it for every interface with hardware timestamping.
+- installs and starts the `aes67-jack-vsc` systemd user service.
 
-It uses `sudo` for the system-wide parts. Log out and back in afterwards for the group changes to take effect, then open <http://localhost:43567>.
+### Installing ALSA mode
+
+[`install-alsa.sh`](install-alsa.sh) installs ALSA mode system-wide, so that it runs without anyone logged in:
+
+```sh
+./install-alsa.sh
+```
+
+It
+
+- builds and installs the kernel module with DKMS, which rebuilds it after kernel updates, and loads it (an older version still in use stays loaded until it is unloaded),
+- installs the binary to `/usr/local/bin`, the web UI to `/usr/local/share/aes67-alsa-vsc/html` and [`config.yaml`](config.yaml) to `/etc/aes67-alsa-vsc`, unless a configuration is there already,
+- installs and starts the `aes67-alsa-vsc` system service ([`systemd/aes67-alsa-vsc.service`](systemd/aes67-alsa-vsc.service)). It runs as the `aes67vsc` system user with the capabilities it needs and keeps its data in `/var/lib/aes67-alsa-vsc`,
+- links the [channel groups](#channel-groups)' alias file into `/etc/alsa/conf.d`.
+
+[`uninstall-alsa.sh`](uninstall-alsa.sh) removes all of that again, but keeps the configuration, the data and the user; with `--purge` it removes those too.
 
 ## Usage
 
@@ -97,7 +121,7 @@ The management agent, the routing matrix and the web UI are the same for every b
 
 ### ALSA mode
 
-Build and load the kernel module as described in [`snd-aes67vsc`](snd-aes67vsc), and give the `audio` group access to `/dev/aes67vsc` with [`udev/99-aes67vsc.rules`](udev/99-aes67vsc.rules). Then run `aes67-rs-alsa-vsc` instead of `aes67-rs-jack-vsc`, with the same arguments (see [Development](#development)). Starting the virtual sound card in the web UI creates the card with the configured channels and sample rate; stopping it removes the card.
+[`install-alsa.sh`](install-alsa.sh) installs everything ALSA mode needs (see [Installing ALSA mode](#installing-alsa-mode)). To run it from the repository instead, build and load the kernel module as described in [`snd-aes67vsc`](snd-aes67vsc), and give the `audio` group access to `/dev/aes67vsc` with [`udev/99-aes67vsc.rules`](udev/99-aes67vsc.rules). Then run `aes67-rs-alsa-vsc` instead of `aes67-rs-jack-vsc`, with the same arguments (see [Development](#development)). Starting the virtual sound card in the web UI creates the card with the configured channels and sample rate; stopping it removes the card.
 
 The card offers 32 bit samples (`S32_LE`), interleaved, at the configured sample rate only, with mmap support. The buffer is always the card's ring (128 ms by default); applications choose the period size, in whole ticks. The card moves on in ticks, so latency between an application and the network is set by the application's period and the tick, not by a server's period. The ticks come from a real-time thread, so give the binary the capability to use real-time scheduling (`CAP_SYS_NICE`) or an `rtprio` limit; without it, ticks may come late under load. If the process stalls for longer than the ring, running streams get an xrun and continue.
 
@@ -107,7 +131,7 @@ The card's name and timing are set in the `alsa` section of the [configuration f
 
 `hw:AES67` is one device with all channels, which one application at a time can open. So that several applications can share the card, each group of channels configured on the **Config → Channel groups** page is offered as an ALSA device of its own, e.g. `aes67_out_1_2` for device outputs 1 and 2 or `aes67_in_3` for input 3. `aplay -L` lists them with the groups' names. They accept any sample format, rate and channel count, and any number of applications can use them at once, each its own groups. The default groups are stereo pairs of all channels.
 
-The virtual sound card writes these devices to `alsa-aliases.conf` in its data directory (or to the `aliasFile` of the configuration file). alsa-lib reads it through a link that root creates once; the log shows the command:
+The virtual sound card writes these devices to `alsa-aliases.conf` in its data directory (or to the `aliasFile` of the configuration file). alsa-lib reads it through a link that root creates once. `install-alsa.sh` creates it for the installed service; otherwise the log shows the command:
 
 ```sh
 sudo ln -s <data-dir>/alsa-aliases.conf /etc/alsa/conf.d/50-aes67vsc.conf
@@ -184,7 +208,9 @@ AES67_VSC_WEBROOT_PATH=aes67-rs-vsc-web-ui/dist \
 
 The ALSA binary, `aes67-rs-alsa-vsc`, takes the same arguments.
 
-The binary needs the same capabilities as the installed one, see [`debug.sh`](debug.sh). With PipeWire, `pw-jack -p <frames>` runs it with a given period size.
+The binary needs the same capabilities as the installed one, see [`debug-jack.sh`](debug-jack.sh) and [`debug-alsa.sh`](debug-alsa.sh). With PipeWire, `pw-jack -p <frames>` runs it with a given period size.
+
+For an embedded target, build the ALSA binary with its Rust target and a matching linker (e.g. `cargo build --release -p aes67-rs-alsa-vsc --target aarch64-unknown-linux-gnu`, with `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc`), and the kernel module against the target's kernel as described in [`snd-aes67vsc`](snd-aes67vsc#cross-building). The web UI is the same for every target.
 
 For working on the web UI, `npm run dev` in [`aes67-rs-vsc-web-ui`](aes67-rs-vsc-web-ui) starts a development server that forwards API requests to a running instance on port 43567.
 

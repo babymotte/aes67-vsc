@@ -33,6 +33,7 @@ use aes67_rs_vsc_management_agent::groups::{ChannelGroup, ChannelGroups};
 use std::{
     fmt::Write as _,
     fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -191,6 +192,8 @@ fn comment(s: &str) -> String {
 }
 
 /// Write the file next to its final place, then rename it there, so alsa-lib never reads half of it.
+/// The file is readable by everyone whatever the umask: alsa-lib reads it in every user's
+/// applications and fails altogether if it can't.
 pub fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
@@ -200,6 +203,7 @@ pub fn write_atomically(path: &Path, content: &str) -> io::Result<()> {
     let mut tmp = PathBuf::from(path);
     tmp.as_mut_os_string().push(".tmp");
     fs::write(&tmp, content)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
     fs::rename(&tmp, path)
 }
 
@@ -286,5 +290,18 @@ mod tests {
         assert!(file.contains(r#"description "AES67_1 out: Stage \"L/R\" \\ main""#));
         assert!(file.contains("ipc_key 1785135110"));
         assert!(file.contains("ipc_key 1785135111"));
+    }
+
+    #[test]
+    fn the_file_is_readable_by_everyone_whatever_the_umask() {
+        let dir = std::env::temp_dir().join(format!("aes67vsc-aliases-{}", std::process::id()));
+        let path = dir.join("aliases.conf");
+        let old = unsafe { libc::umask(0o077) };
+        let written = write_atomically(&path, &without_card());
+        unsafe { libc::umask(old) };
+        written.unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mode, 0o644);
     }
 }
