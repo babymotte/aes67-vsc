@@ -4,8 +4,21 @@ version = "2.0.1"
 edition = "2024"
 publish = false
 description = "The AES67 virtual sound card as an ALSA card, provided by the snd-aes67vsc kernel module"
+default-run = "aes67-rs-alsa-vsc"
 
 [dependencies]
+aes67-rs = { workspace = true }
+aes67-rs-vsc-io = { workspace = true }
+aes67-rs-vsc-management-agent = { workspace = true }
 clap = { workspace = true }
+dotenvy = { workspace = true }
 libc = { workspace = true }
+miette = { workspace = true, features = ["fancy"] }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+supports-color = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full", "tracing"] }
+tosub = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

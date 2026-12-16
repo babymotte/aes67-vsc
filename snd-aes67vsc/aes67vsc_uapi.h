@@ -85,7 +85,9 @@ struct aes67vsc_card_config {
 
 struct aes67vsc_tick {
 	/* all frames before this media frame have been processed: written to the capture ring and read
-	 * from the playback ring; a multiple of tick_frames, never decreasing */
+	 * from the playback ring; a multiple of tick_frames. If it went backwards or advanced by more than
+	 * a ring since the last tick (the media clock stepped, or the VSC stalled), running streams are
+	 * stopped with an xrun. */
 	__u64 frame;
 	/* CLOCK_MONOTONIC time of that frame, in nanoseconds */
 	__u64 monotonic_ns;

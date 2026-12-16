@@ -1,8 +1,8 @@
 # AES67 VSC
 
-A virtual sound card for Linux that sends and receives [AES67](https://en.wikipedia.org/wiki/AES67) audio over IP, written in Rust. It exposes a fixed set of audio device channels, 64 inputs and 64 outputs by default, and a routing matrix in the web UI patches the channels of senders and receivers to them. Any JACK or PipeWire application can play to the network or record from it, and everything is configured and monitored in the web UI. An ALSA mode, in which the virtual sound card is a regular ALSA card provided by a small kernel module, is in development (see [Audio backends](#audio-backends)).
+A virtual sound card for Linux that sends and receives [AES67](https://en.wikipedia.org/wiki/AES67) audio over IP, written in Rust. It exposes a fixed set of audio device channels, 64 inputs and 64 outputs by default, and a routing matrix in the web UI patches the channels of senders and receivers to them. The device is either a JACK client or a regular ALSA card provided by a small kernel module (see [Audio backends](#audio-backends)), so any JACK, PipeWire or ALSA application can play to the network or record from it. Everything is configured and monitored in the web UI.
 
-The AES67 implementation itself is a standalone library, `aes67-rs`, that knows nothing about the audio system it is used with. The JACK virtual sound card is one application built on it.
+The AES67 implementation itself is a standalone library, `aes67-rs`, that knows nothing about the audio system it is used with. The JACK and ALSA virtual sound cards are applications built on it.
 
 > **Status:** under active development, not released yet. Configuration formats and APIs may change without notice. Linux only.
 
@@ -33,7 +33,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 | [`aes67-rs-vsc-web-ui`](aes67-rs-vsc-web-ui) | The web UI (SolidJS). |
 | [`aes67-rs-vsc-io`](aes67-rs-vsc-io) | The audio engine shared by all audio backends: moves audio between the device channels and the streams according to the routing matrix, in the backend's real-time thread. |
 | [`aes67-rs-jack-vsc`](aes67-rs-jack-vsc) | The JACK virtual sound card application: one JACK client whose ports are the device channels. Works with JACK2 and with PipeWire's JACK implementation. |
-| [`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc) | The ALSA virtual sound card (in development): bindings to the kernel module and `aes67vsc-tick-test`, a test tool that drives the card without networking. |
+| [`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc) | The ALSA virtual sound card application, which drives the card of the kernel module from the PTP clock, and `aes67vsc-tick-test`, a test tool that drives the card without networking. |
 | [`snd-aes67vsc`](snd-aes67vsc) | The kernel module that provides the ALSA card (C, GPL-2.0). |
 | [`aes67-rs-c`](aes67-rs-c) | C API and headers for `aes67-rs`. |
 | [`ptp-management`](ptp-management) | Client for `ptp4l`'s management interface, used to monitor the PTP state of PHCs. |
@@ -44,12 +44,13 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 
 - Linux
 - Rust (edition 2024, i.e. Rust 1.85 or newer) and Node.js with npm, to build
-- JACK2, or PipeWire with its JACK support (`pipewire-jack`)
+- For JACK mode: JACK2, or PipeWire with its JACK support (`pipewire-jack`)
+- For ALSA mode: the kernel headers of the running kernel, to build the module (see [`snd-aes67vsc`](snd-aes67vsc))
 - For the PHC clock source: a network interface with hardware timestamping (check with `ethtool -T <interface>`) and linuxptp
 
 ## Installation
 
-[`install.sh`](install.sh) builds the application and the web UI and installs both for the current user:
+[`install.sh`](install.sh) builds the JACK application and the web UI and installs both for the current user (ALSA mode is not installed by it yet, see [ALSA mode](#alsa-mode)):
 
 ```sh
 ./install.sh
@@ -69,7 +70,7 @@ It uses `sudo` for the system-wide parts. Log out and back in afterwards for the
 
 Everything is configured in the web UI:
 
-1. **Config**: choose the number of device inputs and outputs, the sample rate, the network interface(s) for audio (a secondary one enables ST 2022-7 redundancy) and the clock source, then start the virtual sound card. The device channels appear as the ports `capture_1` … `capture_N` (audio from the network) and `playback_1` … `playback_M` (audio to the network) of the JACK client `aes67-jack-vsc`.
+1. **Config**: choose the number of device inputs and outputs, the sample rate, the network interface(s) for audio (a secondary one enables ST 2022-7 redundancy) and the clock source, then start the virtual sound card. In JACK mode the device channels appear as the ports `capture_1` … `capture_N` (audio from the network) and `playback_1` … `playback_M` (audio to the network) of the JACK client `aes67-jack-vsc`; in ALSA mode they are the capture and playback channels of the card `hw:AES67`.
 2. **Senders**: add a sender, set its channel count, bit depth, packet time and destination, and start it. Its channels are patched to the first free block of device outputs.
 3. **Receivers**: add a receiver from a discovered session, from SDP or with a blank configuration, and start it. Its channels are patched to the first free block of device inputs.
 4. **Routing**: shows which stream channel is patched to which device channel; click a crosspoint to change it. A device input takes at most one receiver channel, a sender channel at most one device output; nothing is mixed. Device inputs without a source are silent.
@@ -79,7 +80,7 @@ Senders and receivers that were running are started again with the virtual sound
 
 ### Link offset
 
-The link offset of a receiver is the time from when audio was sampled at the sender to when it is played out. It has to cover the sender's latency, the network delay and the receiver's own processing: with JACK, at least twice the JACK period plus the packet delay. A receiver's status shows the link offset it actually needed recently, so it can be set just above that.
+The link offset of a receiver is the time from when audio was sampled at the sender to when it is played out. It has to cover the sender's latency, the network delay and the receiver's own processing: with JACK, at least twice the JACK period plus the packet delay; in ALSA mode, at least one tick (1 ms by default) plus the packet delay and a margin for ticks that come late, independent of the buffer size applications choose. A receiver's status shows the link offset it actually needed recently, so it can be set just above that.
 
 ### Clock source: PHC
 
@@ -90,7 +91,15 @@ In PHC mode the media clock follows the PHC of the audio network interface. `ptp
 The management agent, the routing matrix and the web UI are the same for every backend; a backend only provides the audio device and calls the audio engine ([`aes67-rs-vsc-io`](aes67-rs-vsc-io)) from its real-time thread once per period. Each backend is its own binary, and only one of them runs at a time.
 
 - **JACK** ([`aes67-rs-jack-vsc`](aes67-rs-jack-vsc)), available now: the device is a JACK client. It runs entirely in userspace and needs no kernel module, so it is the easiest way to get started and works wherever JACK2 or PipeWire run. The media clock follows PTP by adjusting the timestamps of JACK periods ("slewing"), so the JACK graph itself may run from any clock, including a soundcard's.
-- **ALSA** (in development): the device is a regular ALSA card (`hw:AES67`), provided by a small kernel module that lives in this repository. Applications, PipeWire, PulseAudio and JACK all see an ordinary sound card, with no wrapper or JACK server needed. The kernel module contains no networking and no clock: the virtual sound card process opens `/dev/aes67vsc`, which creates the card, shares the audio ring buffers with it through `mmap`, and advances them in PTP-timed ticks (1 ms by default). Closing the device removes the card again, so a crashed process never leaves a card behind. Channel names and channel groups (e.g. stereo pairs of a stream) configured in the web UI are offered to applications as ALSA device aliases. The kernel module and a test tool that drives it without networking are available in [`snd-aes67vsc`](snd-aes67vsc); the virtual sound card itself does not use it yet.
+- **ALSA** ([`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc)): the device is a regular ALSA card (`hw:AES67`), provided by a small kernel module that lives in this repository. Applications, PipeWire, PulseAudio and JACK all see an ordinary sound card, with no wrapper or JACK server needed. The kernel module contains no networking and no clock: the virtual sound card process opens `/dev/aes67vsc`, which creates the card, shares the audio ring buffers with it through `mmap`, and advances them in PTP-timed ticks (1 ms by default). Closing the device removes the card again, so a crashed process never leaves a card behind. Because the card's position is derived from the PTP clock rather than counted, the card runs exactly at the network's sample rate and needs no drift compensation; applications see it as a sound card whose clock is PTP. Offering channel names and channel groups (e.g. stereo pairs of a stream) configured in the web UI to applications as ALSA device aliases is planned.
+
+### ALSA mode
+
+Build and load the kernel module as described in [`snd-aes67vsc`](snd-aes67vsc), and give the `audio` group access to `/dev/aes67vsc` with [`udev/99-aes67vsc.rules`](udev/99-aes67vsc.rules). Then run `aes67-rs-alsa-vsc` instead of `aes67-rs-jack-vsc`, with the same arguments (see [Development](#development)). Starting the virtual sound card in the web UI creates the card with the configured channels and sample rate; stopping it removes the card.
+
+The card offers 32 bit samples (`S32_LE`), interleaved, at the configured sample rate only, with mmap support. The buffer is always the card's ring (128 ms by default); applications choose the period size, in whole ticks. The card moves on in ticks, so latency between an application and the network is set by the application's period and the tick, not by a server's period. The ticks come from a real-time thread, so give the binary the capability to use real-time scheduling (`CAP_SYS_NICE`) or an `rtprio` limit; without it, ticks may come late under load. If the process stalls for longer than the ring, running streams get an xrun and continue.
+
+The card's name and timing are set in the `alsa` section of the [configuration file](#configuration-file).
 
 ## Comparison with Merging's RAVENNA ALSA driver
 
@@ -134,6 +143,11 @@ webUi:
   port: 43567          # port of the web UI and REST API
   # bindAddress: 0.0.0.0
 telemetry: null        # optional OpenTelemetry export
+alsa:                  # ALSA mode only, all optional
+  cardId: AES67        # the card's ALSA id, as in hw:AES67
+  cardName: AES67 VSC  # the card's name shown to users
+  tickMicros: 1000     # how often the card moves on
+  ringMillis: 128      # the card's buffer
 ```
 
 The configuration made in the web UI is stored in the data directory given with `--data-dir`.
@@ -143,12 +157,14 @@ The configuration made in the web UI is stored in the data directory given with 
 Build and run the application from the repository:
 
 ```sh
-cargo build -p aes67-rs-jack-vsc
+cargo build -p aes67-rs-jack-vsc   # or -p aes67-rs-alsa-vsc
 (cd aes67-rs-vsc-web-ui && npm install && npm run build)
 
 AES67_VSC_WEBROOT_PATH=aes67-rs-vsc-web-ui/dist \
   ./target/debug/aes67-rs-jack-vsc --config config.yaml --data-dir data
 ```
+
+The ALSA binary, `aes67-rs-alsa-vsc`, takes the same arguments.
 
 The binary needs the same capabilities as the installed one, see [`debug.sh`](debug.sh). With PipeWire, `pw-jack -p <frames>` runs it with a given period size.
 

@@ -58,9 +58,21 @@ dependencies = [
 name = "aes67-rs-alsa-vsc"
 version = "2.0.1"
 dependencies = [
+ "aes67-rs",
+ "aes67-rs-vsc-io",
+ "aes67-rs-vsc-management-agent",
  "clap",
+ "dotenvy",
  "libc",
+ "miette",
+ "serde",
+ "serde_yaml",
+ "supports-color",
  "thiserror 2.0.21",
+ "tokio",
+ "tosub",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

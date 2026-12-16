@@ -47,6 +47,12 @@
 
 #define DRIVER_NAME "aes67vsc"
 #define SAMPLE_BYTES 4
+/*
+ * How long read/write wait for the card to move before they fail with EIO. The default (1.1 buffers)
+ * is too short to outlast a VSC stall, which ends in an xrun once the VSC ticks again; if the VSC
+ * dies instead, its file is closed and the card disconnected anyway.
+ */
+#define WAIT_TIME_MS 2000
 
 static_assert(AES67VSC_PLAYBACK == SNDRV_PCM_STREAM_PLAYBACK);
 static_assert(AES67VSC_CAPTURE == SNDRV_PCM_STREAM_CAPTURE);
@@ -217,6 +223,7 @@ static int vsc_pcm_open(struct snd_pcm_substream *substream)
 		.periods_min = 2,
 		.periods_max = cfg->ring_frames / cfg->tick_frames,
 	};
+	substream->wait_time = WAIT_TIME_MS;
 
 	/* the buffer is the ring; periods are whole ticks and divide it */
 	err = snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_BUFFER_SIZE,
@@ -396,15 +403,17 @@ static const struct snd_pcm_ops vsc_pcm_ops = {
 static int vsc_tick(struct vsc_card *vc, const struct aes67vsc_tick *tick)
 {
 	struct snd_pcm_substream *elapsed[2] = {};
+	struct snd_pcm_substream *lost[2] = {};
 	unsigned long flags;
-	int dir, err = 0;
+	bool jump;
+	int dir;
 
 	mutex_lock(&vc->tick_lock);
 	spin_lock_irqsave(&vc->lock, flags);
-	if (vc->ticked && tick->frame < vc->last_frame) {
-		err = -EINVAL;
-		goto unlock;
-	}
+	/* the media clock stepped backwards, or more than a ring passed since the last tick: running
+	 * streams have lost their place in the ring */
+	jump = vc->ticked && (tick->frame < vc->last_frame ||
+			      tick->frame - vc->last_frame > vc->config.ring_frames);
 	vc->ticked = true;
 	vc->last_frame = tick->frame;
 	vc->last_ns = tick->monotonic_ns;
@@ -417,6 +426,10 @@ static int vsc_tick(struct vsc_card *vc, const struct aes67vsc_tick *tick)
 
 		if (!st->running || !st->substream || !st->period_frames)
 			continue;
+		if (jump) {
+			lost[dir] = st->substream;
+			continue;
+		}
 		if (st->anchor || tick->seq[dir] != s->seq) {
 			/* the VSC has not seen this run of the stream yet, so it did not process its
 			 * frames for this tick: the stream starts here instead */
@@ -441,19 +454,21 @@ static int vsc_tick(struct vsc_card *vc, const struct aes67vsc_tick *tick)
 	spin_unlock_irqrestore(&vc->lock, flags);
 
 	/* may stop the stream (xrun), which takes vc->lock in trigger */
-	for (dir = 0; dir < 2; dir++)
+	for (dir = 0; dir < 2; dir++) {
 		if (elapsed[dir])
 			snd_pcm_period_elapsed(elapsed[dir]);
+		if (lost[dir])
+			snd_pcm_stop_xrun(lost[dir]);
+	}
 
 	/* count xruns, whether ALSA noticed them in this tick or while the application asked */
 	spin_lock_irqsave(&vc->lock, flags);
 	for (dir = 0; dir < 2; dir++)
 		if (vc->streams[dir].substream)
 			vsc_count_xrun(vc, dir);
-unlock:
 	spin_unlock_irqrestore(&vc->lock, flags);
 	mutex_unlock(&vc->tick_lock);
-	return err;
+	return 0;
 }
 
 /* card */

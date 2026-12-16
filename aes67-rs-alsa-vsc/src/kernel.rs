@@ -434,7 +434,10 @@ impl Card {
     }
 
     /// Tells the kernel that all frames before `frame` have been processed, for the directions in
-    /// the state `seq` describes (the `seq` of their status when the tick was processed).
+    /// the state `seq` describes (the `seq` of their status when the tick was processed). A
+    /// direction whose status changed since then is re-anchored at `frame` (pass `u32::MAX` to
+    /// re-anchor both). If `frame` went backwards or advanced by more than the ring, the card stops
+    /// its running streams with an xrun.
     pub fn tick(&self, frame: u64, monotonic_ns: u64, seq: [u32; 2]) -> io::Result<()> {
         let tick = RawTick {
             frame,
