@@ -56,7 +56,8 @@
 #define AES67VSC_STATE_STOPPED 5  /* stopped, e.g. after an xrun or drain */
 
 struct aes67vsc_card_config {
-	/* in: the card's ALSA id (e.g. "AES67", see /proc/asound/cards) and name, NUL-terminated */
+	/* in: the card's ALSA id (e.g. "AES67", see /proc/asound/cards) and name, NUL-terminated;
+	 * out: the id the card got, which differs if another card has the id already (e.g. "AES67_1") */
 	char id[AES67VSC_ID_LEN];
 	char name[AES67VSC_NAME_LEN];
 	/* in: sample rate in Hz */

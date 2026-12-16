@@ -109,3 +109,17 @@ export async function setSenderOutput(
 ): Promise<void> {
   await post("/api/v1/vsc/routing/sender", { sender, channel, output });
 }
+
+/** Consecutive device channels under one name; `first` counts from 0. */
+export type ChannelGroup = { name: string; first: number; channels: number };
+export type ChannelGroups = {
+  inputs: ChannelGroup[];
+  outputs: ChannelGroup[];
+};
+
+/** Configure the device's channel groups, or go back to stereo pairs with `null`. */
+export async function setChannelGroups(
+  groups: ChannelGroups | null,
+): Promise<void> {
+  await post("/api/v1/vsc/device/groups", { groups });
+}

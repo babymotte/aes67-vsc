@@ -8,6 +8,9 @@ import Routing from "./components/Routing/Routing";
 import { ThemeToggle } from "./theme";
 import "./App.css";
 import { running } from "./vscState";
+import { monitoring, now } from "./monitoring";
+import { deviceStatus } from "./status";
+import { StatusDot } from "./components/Status";
 import { connected } from "./worterbuch";
 import Indicator from "./components/Indicator";
 import { useNavigate } from "@solidjs/router";
@@ -24,6 +27,21 @@ const pages: { page: Page; path: string; label: string }[] = [
   { page: "clock", path: "/clock", label: "Clock" },
   { page: "config", path: "/config", label: "Config" },
 ];
+
+/** The audio device's state; its reasons and name as the tooltip. */
+function DeviceIndicator() {
+  const status = () => deviceStatus(monitoring.device, running(), now());
+  const title = () =>
+    [monitoring.device.info?.name, ...status().reasons.map((it) => it.text)]
+      .filter((it) => it)
+      .join(" · ");
+  return (
+    <span class="icon-label" title={title()}>
+      <StatusDot level={status().level} />
+      <span>Device</span>
+    </span>
+  );
+}
 
 /** `streamId` selects a sender or receiver on their pages. */
 export default function App(props: { page: Page; streamId?: string }) {
@@ -56,6 +74,7 @@ export default function App(props: { page: Page; streamId?: string }) {
         <div class="header-status">
           <Indicator onLabel="Service" offLabel="Service" on={connected} />
           <Indicator onLabel="VSC" offLabel="VSC" on={running} />
+          <DeviceIndicator />
           <ThemeToggle />
         </div>
       </div>

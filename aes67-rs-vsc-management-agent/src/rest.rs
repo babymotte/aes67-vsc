@@ -18,6 +18,7 @@
 use crate::{
     ManagementAgentApi, Sdp,
     error::{LogError, ManagementAgentResult},
+    groups::ChannelGroups,
     netinf_watcher,
     routing::ReceiverChannel,
 };
@@ -168,5 +169,22 @@ pub(crate) async fn vsc_routing_sender(
     api.set_sender_output(patch.sender, patch.channel, patch.output)
         .await
         .log_error("Failed to patch sender channel")?;
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GroupsUpdate {
+    groups: Option<ChannelGroups>,
+}
+
+/// Configures the device's channel groups, or goes back to stereo pairs if `groups` is null.
+pub(crate) async fn vsc_device_groups(
+    State(api): State<ManagementAgentApi>,
+    Json(update): Json<GroupsUpdate>,
+) -> ManagementAgentResult<()> {
+    api.set_groups(update.groups)
+        .await
+        .log_error("Failed to set the channel groups")?;
     Ok(())
 }

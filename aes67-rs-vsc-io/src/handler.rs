@@ -25,6 +25,7 @@ use aes67_rs::{
 };
 use aes67_rs_vsc_management_agent::{
     IoHandler,
+    device::DeviceMonitor,
     error::IoHandlerResult,
     routing::{DeviceConfig, Routing},
 };
@@ -46,7 +47,7 @@ const COLLECT_INTERVAL: Duration = Duration::from_millis(100);
 pub trait Backend: Send + Sync + 'static {
     /// Open the audio device with `device`'s channels and start calling `engine` from the real-time
     /// thread, timed by `clock`. The device runs in the returned subsystem, a child of `subsys`, and is
-    /// closed when that subsystem is shut down.
+    /// closed when that subsystem is shut down. It publishes its state through `monitor`.
     fn start(
         &self,
         app_id: String,
@@ -54,6 +55,7 @@ pub trait Backend: Send + Sync + 'static {
         device: DeviceConfig,
         clock: Clock,
         engine: EngineRt,
+        monitor: DeviceMonitor,
     ) -> impl Future<Output = miette::Result<Subsystem>> + Send;
 }
 
@@ -92,8 +94,18 @@ impl MatrixIoHandler {
 
 type Response = oneshot::Sender<IoHandlerResult<()>>;
 
+/// What the virtual sound card hands over when it starts.
+struct VscStart {
+    app_id: String,
+    subsys: Subsystem,
+    clock: Clock,
+    device: DeviceConfig,
+    routing: Routing,
+    monitor: DeviceMonitor,
+}
+
 enum Message {
-    VscStarted(String, Subsystem, Clock, DeviceConfig, Routing, Response),
+    VscStarted(Box<VscStart>, Response),
     VscStopped(Response),
     RoutingChanged(Routing, Response),
     SenderCreated(SenderApi, SenderConfig, Response),
@@ -135,10 +147,8 @@ impl<B: Backend> Actor<B> {
 
     async fn process(&mut self, msg: Message) {
         match msg {
-            Message::VscStarted(app_id, subsys, clock, device, routing, resp) => {
-                let res = self
-                    .start_device(app_id, subsys, clock, device, routing)
-                    .await;
+            Message::VscStarted(start, resp) => {
+                let res = self.start_device(*start).await;
                 resp.send(res).ok();
             }
             Message::VscStopped(resp) => {
@@ -208,14 +218,15 @@ impl<B: Backend> Actor<B> {
             .ok_or_else(|| miette!("the audio device is not open").into())
     }
 
-    async fn start_device(
-        &mut self,
-        app_id: String,
-        subsys: Subsystem,
-        clock: Clock,
-        device: DeviceConfig,
-        routing: Routing,
-    ) -> IoHandlerResult<()> {
+    async fn start_device(&mut self, start: VscStart) -> IoHandlerResult<()> {
+        let VscStart {
+            app_id,
+            subsys,
+            clock,
+            device,
+            routing,
+            monitor,
+        } = start;
         self.stop_device().await;
 
         info!(
@@ -226,7 +237,7 @@ impl<B: Backend> Actor<B> {
         engine.set_routing(&routing).into_diagnostic()?;
         let device_subsys = self
             .backend
-            .start(app_id, &subsys, device, clock, engine_rt)
+            .start(app_id, &subsys, device, clock, engine_rt, monitor)
             .await?;
         self.device = Some(Device {
             subsys: device_subsys,
@@ -255,8 +266,17 @@ impl IoHandler for MatrixIoHandler {
         clock: Clock,
         device: DeviceConfig,
         routing: Routing,
+        monitor: DeviceMonitor,
     ) -> IoHandlerResult<()> {
-        self.request(|resp| Message::VscStarted(app_id, subsys, clock, device, routing, resp))
+        let start = VscStart {
+            app_id,
+            subsys,
+            clock,
+            device,
+            routing,
+            monitor,
+        };
+        self.request(|resp| Message::VscStarted(Box::new(start), resp))
             .await
     }
 

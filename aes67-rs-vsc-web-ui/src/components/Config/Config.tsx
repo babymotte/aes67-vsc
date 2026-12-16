@@ -1,5 +1,6 @@
 import { createSignal, Match, Suspense, Switch, useTransition } from "solid-js";
 import VSC from "./VSC";
+import Groups from "./Groups";
 import { running } from "../../vscState";
 
 export default function Config() {
@@ -22,6 +23,12 @@ export default function Config() {
           >
             VSC
           </li>
+          <li
+            classList={{ selected: tab() === 1 }}
+            onClick={updateTab(1, false)}
+          >
+            Channel groups
+          </li>
         </ul>
       </div>
       <div class="main-view" classList={{ pending: pending() }}>
@@ -29,6 +36,9 @@ export default function Config() {
           <Switch>
             <Match when={tab() === 0}>
               <VSC />
+            </Match>
+            <Match when={tab() === 1}>
+              <Groups />
             </Match>
           </Switch>
         </Suspense>

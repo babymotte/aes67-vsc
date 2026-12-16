@@ -24,6 +24,7 @@
 //! exactly on PTP time and needs no drift compensation.
 
 use crate::{
+    aliases::{AliasCard, LINK, generate, linked, without_card, write_atomically},
     config::AlsaOptions,
     kernel::{Card, CardConfig, Direction, StreamStatus},
 };
@@ -36,24 +37,33 @@ use aes67_rs_vsc_io::{
     engine::{DeviceInputs, DeviceOutputs, EngineRt},
     handler::Backend,
 };
-use aes67_rs_vsc_management_agent::routing::DeviceConfig;
+use aes67_rs_vsc_management_agent::{
+    device::{DeviceInfo, DeviceMonitor, DeviceStream, DeviceTiming},
+    groups::ChannelGroups,
+    routing::DeviceConfig,
+};
 use miette::{IntoDiagnostic, miette};
 use std::{
+    path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::{select, sync::oneshot, time::interval};
 use tosub::Subsystem;
 use tracing::{debug, info, warn};
 
 const NANOS_PER_SEC: i128 = 1_000_000_000;
 /// Full scale of the card's 32 bit samples.
 const FULL_SCALE: f32 = 2_147_483_648.0;
-/// How often the tick statistics are logged (at debug level).
-const STATS_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the device's state is published.
+const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+const DIRECTIONS: [(Direction, &str); 2] = [
+    (Direction::Playback, "playback"),
+    (Direction::Capture, "capture"),
+];
 
 /// Opens the virtual sound card's device as an ALSA card.
 pub struct AlsaBackend {
@@ -74,6 +84,7 @@ impl Backend for AlsaBackend {
         device: DeviceConfig,
         clock: Clock,
         engine: EngineRt,
+        monitor: DeviceMonitor,
     ) -> miette::Result<Subsystem> {
         let sample_rate = clock.sample_rate();
         let card = Card::create(&CardConfig {
@@ -89,7 +100,7 @@ impl Backend for AlsaBackend {
         info!(
             "ALSA card hw:{} ('{}') created: {} Hz, {} inputs, {} outputs, tick {} frames, buffer {} frames",
             card.index(),
-            self.options.card_id,
+            card.id(),
             sample_rate,
             device.inputs,
             device.outputs,
@@ -97,9 +108,34 @@ impl Backend for AlsaBackend {
             card.ring_frames()
         );
 
+        monitor
+            .info(&DeviceInfo {
+                backend: "ALSA".to_owned(),
+                name: format!("hw:{} ({})", card.index(), card.id()),
+                inputs: device.inputs,
+                outputs: device.outputs,
+                sample_rate,
+                cycle_frames: Some(card.tick_frames()),
+            })
+            .await;
+
+        let aliases = self.options.alias_file.clone().map(|path| Aliases {
+            path,
+            card: AliasCard {
+                id: card.id(),
+                index: card.index(),
+                sample_rate,
+                capture_channels: card.channels(Direction::Capture),
+                playback_channels: card.channels(Direction::Playback),
+                tick_frames: card.tick_frames(),
+                ring_frames: card.ring_frames(),
+            },
+        });
+
         let stop = Arc::new(AtomicBool::new(false));
+        let report = Arc::new(Mutex::new(Report::default()));
         let (done_tx, done_rx) = oneshot::channel();
-        let ticker = Ticker::new(card, clock, engine, stop.clone());
+        let ticker = Ticker::new(card, clock, engine, stop.clone(), report.clone());
         std::thread::Builder::new()
             .name("alsa-tick".to_owned())
             .spawn(move || {
@@ -111,14 +147,70 @@ impl Backend for AlsaBackend {
             .into_diagnostic()?;
 
         subsys
-            .spawn("alsa_device", |s| async move {
-                s.shutdown_requested().await;
+            .spawn("alsa_device", move |s| async move {
+                let mut groups = monitor.groups();
+                let mut publisher = Publisher::new(monitor, report, sample_rate);
+                let mut report_interval = interval(REPORT_INTERVAL);
+                if let Some(aliases) = &aliases {
+                    aliases.write(&groups.borrow_and_update());
+                }
+                loop {
+                    select! {
+                        _ = report_interval.tick() => publisher.publish().await,
+                        Ok(()) = groups.changed() => if let Some(aliases) = &aliases {
+                            aliases.write(&groups.borrow_and_update());
+                        },
+                        _ = s.shutdown_requested() => break,
+                    }
+                }
+                if let Some(aliases) = &aliases {
+                    aliases.remove();
+                }
                 stop.store(true, Ordering::Release);
                 done_rx.await.ok();
                 info!("ALSA card removed.");
                 Ok::<(), miette::Error>(())
             })
             .ok_or_else(|| miette!("the virtual sound card is shutting down"))
+    }
+}
+
+/// The alias file of the card's channel groups.
+struct Aliases {
+    path: PathBuf,
+    card: AliasCard,
+}
+
+impl Aliases {
+    fn write(&self, groups: &ChannelGroups) {
+        match write_atomically(&self.path, &generate(&self.card, groups)) {
+            Ok(()) => {
+                info!(
+                    "ALSA devices of {} input and {} output channel groups written to {}.",
+                    groups.inputs.len(),
+                    groups.outputs.len(),
+                    self.path.display()
+                );
+                if !linked(&self.path) {
+                    info!(
+                        "To offer them to applications: sudo ln -s {} {LINK}",
+                        self.path.display()
+                    );
+                }
+            }
+            Err(e) => warn!(
+                "Could not write the ALSA devices of the channel groups to {}: {e}",
+                self.path.display()
+            ),
+        }
+    }
+
+    /// The aliases cannot open the card while it is gone, so they go with it. The file stays, for the
+    /// link to it.
+    fn remove(&self) {
+        if let Err(e) = write_atomically(&self.path, &without_card()) {
+            warn!("Could not update {}: {e}", self.path.display());
+        }
     }
 }
 
@@ -174,13 +266,77 @@ impl DeviceOutputs for Channels {
     }
 }
 
-/// How punctual the ticks were since the last report.
+/// What the tick thread hands to the publisher. The tick thread only ever tries to lock it, so it
+/// never waits for the publisher.
 #[derive(Default)]
-struct TickStats {
-    ticks: u64,
-    /// ticks that woke up more than a tick late, so that they processed several
-    late: u64,
+struct Report {
+    status: [Option<StreamStatus>; 2],
+    /// ticks that woke up more than a tick late, so that they processed several, since the start
+    late_ticks: u64,
+    /// the latest wake-up since the publisher last looked
     max_late_frames: Frames,
+}
+
+/// Publishes the reports of the tick thread.
+struct Publisher {
+    monitor: DeviceMonitor,
+    report: Arc<Mutex<Report>>,
+    streams: [Option<DeviceStream>; 2],
+    timing: DeviceTiming,
+    late_frames_to_micros: f64,
+}
+
+impl Publisher {
+    fn new(monitor: DeviceMonitor, report: Arc<Mutex<Report>>, sample_rate: u32) -> Self {
+        Self {
+            monitor,
+            report,
+            streams: [None, None],
+            timing: DeviceTiming::default(),
+            late_frames_to_micros: 1_000_000.0 / sample_rate as f64,
+        }
+    }
+
+    async fn publish(&mut self) {
+        let (status, late_ticks, max_late_frames) = {
+            let Ok(mut report) = self.report.lock() else {
+                return;
+            };
+            (
+                report.status,
+                report.late_ticks,
+                std::mem::take(&mut report.max_late_frames),
+            )
+        };
+
+        for (i, (direction, name)) in DIRECTIONS.iter().enumerate() {
+            let Some(status) = status[*direction as usize] else {
+                continue;
+            };
+            let previous = &mut self.streams[i];
+            let mut stream = previous.clone().unwrap_or_default();
+            stream.state = status.state.name().to_owned();
+            stream.period_frames = status.period_frames;
+            stream.buffer_frames = status.buffer_frames;
+            stream.opens = status.opens as u64;
+            stream.xruns.update(status.xruns as u64);
+            if previous.as_ref() != Some(&stream) {
+                if stream.xruns.count > previous.as_ref().map_or(0, |p| p.xruns.count) {
+                    warn!("ALSA {name} stream: xrun ({} so far)", stream.xruns.count);
+                }
+                self.monitor.stream(name, &stream).await;
+                *previous = Some(stream);
+            }
+        }
+
+        if late_ticks > self.timing.late_cycles.count {
+            debug!("{} ALSA ticks more than a tick late so far", late_ticks);
+        }
+        self.timing.late_cycles.update(late_ticks);
+        self.timing.max_late_micros =
+            (max_late_frames as f64 * self.late_frames_to_micros).round() as u64;
+        self.monitor.timing(&self.timing).await;
+    }
 }
 
 struct Ticker {
@@ -196,12 +352,20 @@ struct Ticker {
     /// the frame of the last tick
     processed: Option<Frames>,
     clock_errors: RepeatedErrorLog,
-    stats: TickStats,
-    next_stats: Instant,
+    report: Arc<Mutex<Report>>,
+    late_ticks: u64,
+    max_late_frames: Frames,
+    next_report: Instant,
 }
 
 impl Ticker {
-    fn new(card: Card, clock: Clock, engine: EngineRt, stop: Arc<AtomicBool>) -> Self {
+    fn new(
+        card: Card,
+        clock: Clock,
+        engine: EngineRt,
+        stop: Arc<AtomicBool>,
+        report: Arc<Mutex<Report>>,
+    ) -> Self {
         let tick = card.tick_frames() as usize;
         Self {
             inputs: Channels::new(card.channels(Direction::Capture), tick),
@@ -215,8 +379,10 @@ impl Ticker {
             stop,
             processed: None,
             clock_errors: RepeatedErrorLog::default(),
-            stats: TickStats::default(),
-            next_stats: Instant::now() + STATS_INTERVAL,
+            report,
+            late_ticks: 0,
+            max_late_frames: 0,
+            next_report: Instant::now(),
         }
     }
 
@@ -267,8 +433,8 @@ impl Ticker {
                         self.process(chunk, &status);
                         chunk += self.tick;
                     }
-                    self.count(frame - processed);
                     self.tick_card(&now, frame, [status[0].seq, status[1].seq]);
+                    self.count(&now, processed, frame, status);
                 }
                 None => self.tick_card(&now, frame, [u32::MAX; 2]),
             }
@@ -327,22 +493,26 @@ impl Ticker {
         }
     }
 
-    fn count(&mut self, frames: Frames) {
-        self.stats.ticks += 1;
-        let late = frames.saturating_sub(self.tick);
-        if late > 0 {
-            self.stats.late += 1;
+    /// Counts how late the tick woke up, and hands the counts and the streams' status to the
+    /// publisher from time to time.
+    fn count(&mut self, now: &Time, processed: Frames, frame: Frames, status: [StreamStatus; 2]) {
+        if frame - processed > self.tick {
+            self.late_ticks += 1;
         }
-        self.stats.max_late_frames = self.stats.max_late_frames.max(late);
+        let late = now.media_time.saturating_sub(processed + self.tick);
+        self.max_late_frames = self.max_late_frames.max(late);
 
-        let now = Instant::now();
-        if now >= self.next_stats {
-            let stats = std::mem::take(&mut self.stats);
-            debug!(
-                "{} ticks, {} of them more than a tick late, at most by {} frames",
-                stats.ticks, stats.late, stats.max_late_frames
-            );
-            self.next_stats = now + STATS_INTERVAL;
+        let wall = Instant::now();
+        if wall < self.next_report {
+            return;
+        }
+        // never waits: if the publisher holds the lock, the next tick tries again
+        if let Ok(mut report) = self.report.try_lock() {
+            report.status = status.map(Some);
+            report.late_ticks = self.late_ticks;
+            report.max_late_frames = report.max_late_frames.max(self.max_late_frames);
+            self.max_late_frames = 0;
+            self.next_report = wall + REPORT_INTERVAL / 4;
         }
     }
 }

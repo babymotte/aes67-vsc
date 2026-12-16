@@ -773,3 +773,20 @@ dialog::backdrop {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
 }
+
+/* the channel groups editor */
+.groups-table {
+  grid-column: span 2;
+  border-collapse: collapse;
+}
+
+.groups-table th {
+  text-align: left;
+  color: var(--text-muted);
+  font-weight: normal;
+  padding: 0.2em 0.5em;
+}
+
+.groups-table td {
+  padding: 0.2em 0.5em;
+}

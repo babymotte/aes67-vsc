@@ -17,7 +17,7 @@
 
 use std::io;
 
-use crate::routing::RoutingError;
+use crate::{groups::GroupError, routing::RoutingError};
 use aes67_rs::error::{ClockCreationError, ClockError, ConfigError, VscApiError};
 use aes67_rs_discovery::error::DiscoveryError;
 use axum::{http::StatusCode, response::IntoResponse};
@@ -61,6 +61,8 @@ pub enum ManagementAgentError {
     DiscoveryError(#[from] DiscoveryError),
     #[error("Invalid routing: {0}")]
     RoutingError(#[from] RoutingError),
+    #[error("Invalid channel groups: {0}")]
+    GroupError(#[from] GroupError),
 }
 
 impl From<oneshot::error::RecvError> for ManagementAgentError {
@@ -133,6 +135,7 @@ impl From<ManagementAgentError> for (StatusCode, String) {
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }
             ManagementAgentError::RoutingError(_) => (StatusCode::BAD_REQUEST, e.to_string()),
+            ManagementAgentError::GroupError(_) => (StatusCode::BAD_REQUEST, e.to_string()),
         }
     }
 }

@@ -38,6 +38,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <sound/core.h>
@@ -53,6 +54,8 @@
  * dies instead, its file is closed and the card disconnected anyway.
  */
 #define WAIT_TIME_MS 2000
+/* how well the tick's CLOCK_MONOTONIC time matches its frame: the VSC maps PTP time to it exactly */
+#define TSTAMP_ACCURACY_NS 1000
 
 static_assert(AES67VSC_PLAYBACK == SNDRV_PCM_STREAM_PLAYBACK);
 static_assert(AES67VSC_CAPTURE == SNDRV_PCM_STREAM_CAPTURE);
@@ -210,7 +213,8 @@ static int vsc_pcm_open(struct snd_pcm_substream *substream)
 
 	runtime->hw = (struct snd_pcm_hardware){
 		.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_INTERLEAVED |
-			SNDRV_PCM_INFO_BLOCK_TRANSFER,
+			SNDRV_PCM_INFO_BLOCK_TRANSFER | SNDRV_PCM_INFO_HAS_LINK_ATIME |
+			SNDRV_PCM_INFO_HAS_LINK_SYNCHRONIZED_ATIME,
 		.formats = SNDRV_PCM_FMTBIT_S32_LE,
 		.rates = snd_pcm_rate_to_rate_bit(cfg->rate),
 		.rate_min = cfg->rate,
@@ -374,11 +378,73 @@ static int vsc_pcm_sync_stop(struct snd_pcm_substream *substream)
 	return 0;
 }
 
+/* frames of media time since the last tick, at most a tick */
+static u64 vsc_frames_since_tick(struct vsc_card *vc)
+{
+	u64 last_ns = READ_ONCE(vc->last_ns);
+	u64 now = ktime_get_ns();
+
+	if (!READ_ONCE(vc->ticked) || now <= last_ns)
+		return 0;
+	return min_t(u64, mul_u64_u32_div(now - last_ns, vc->config.rate, NSEC_PER_SEC),
+		     vc->config.tick_frames);
+}
+
 static snd_pcm_uframes_t vsc_pcm_pointer(struct snd_pcm_substream *substream)
 {
 	struct vsc_card *vc = snd_pcm_substream_chip(substream);
 
+	/*
+	 * The position moves once per tick. Captured frames are as old as the time since that tick
+	 * says, so the capture delay grows smoothly between ticks instead of in steps. (A playback
+	 * frame is stamped with its own media time, so playback has no delay beyond the buffer.)
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+		substream->runtime->delay = vsc_frames_since_tick(vc);
 	return READ_ONCE(vc->streams[substream->stream].pos);
+}
+
+/*
+ * Link timestamps: the frames the card has moved since the stream started, and the CLOCK_MONOTONIC
+ * time at which it got there, both as of the last tick. The VSC derives that time from the PTP media
+ * clock, so the two are synchronized.
+ */
+static int vsc_pcm_get_time_info(struct snd_pcm_substream *substream, struct timespec64 *system_ts,
+				 struct timespec64 *audio_ts,
+				 struct snd_pcm_audio_tstamp_config *config,
+				 struct snd_pcm_audio_tstamp_report *report)
+{
+	struct vsc_card *vc = snd_pcm_substream_chip(substream);
+	struct vsc_stream *st = &vc->streams[substream->stream];
+	unsigned long flags;
+	u64 frames = 0, ns;
+
+	switch (config->type_requested) {
+	case SNDRV_PCM_AUDIO_TSTAMP_TYPE_LINK:
+	case SNDRV_PCM_AUDIO_TSTAMP_TYPE_LINK_SYNCHRONIZED:
+		break;
+	default:
+		report->actual_type = SNDRV_PCM_AUDIO_TSTAMP_TYPE_DEFAULT;
+		return 0;
+	}
+
+	spin_lock_irqsave(&vc->lock, flags);
+	if (!vc->ticked) {
+		spin_unlock_irqrestore(&vc->lock, flags);
+		report->actual_type = SNDRV_PCM_AUDIO_TSTAMP_TYPE_DEFAULT;
+		return 0;
+	}
+	ns = vc->last_ns;
+	if (st->running && vc->last_frame > st->start_frame)
+		frames = vc->last_frame - st->start_frame;
+	spin_unlock_irqrestore(&vc->lock, flags);
+
+	*system_ts = ns_to_timespec64(ns);
+	*audio_ts = ns_to_timespec64(mul_u64_u32_div(frames, NSEC_PER_SEC, vc->config.rate));
+	report->actual_type = config->type_requested;
+	report->accuracy_report = 1;
+	report->accuracy = TSTAMP_ACCURACY_NS;
+	return 0;
 }
 
 static struct page *vsc_pcm_page(struct snd_pcm_substream *substream, unsigned long offset)
@@ -395,6 +461,7 @@ static const struct snd_pcm_ops vsc_pcm_ops = {
 	.trigger = vsc_pcm_trigger,
 	.sync_stop = vsc_pcm_sync_stop,
 	.pointer = vsc_pcm_pointer,
+	.get_time_info = vsc_pcm_get_time_info,
 	.page = vsc_pcm_page,
 };
 
@@ -414,9 +481,9 @@ static int vsc_tick(struct vsc_card *vc, const struct aes67vsc_tick *tick)
 	 * streams have lost their place in the ring */
 	jump = vc->ticked && (tick->frame < vc->last_frame ||
 			      tick->frame - vc->last_frame > vc->config.ring_frames);
-	vc->ticked = true;
+	WRITE_ONCE(vc->ticked, true);
 	vc->last_frame = tick->frame;
-	vc->last_ns = tick->monotonic_ns;
+	WRITE_ONCE(vc->last_ns, tick->monotonic_ns);
 	WRITE_ONCE(vc->buf->control->last_frame, tick->frame);
 
 	for (dir = 0; dir < 2; dir++) {
@@ -569,6 +636,7 @@ static int vsc_create_card(struct vsc_file *vf, struct aes67vsc_card_config __us
 	vf->created = true;
 
 	cfg.card_index = card->number;
+	strscpy(cfg.id, card->id);
 	cfg.mmap_size = buf->size;
 	cfg.control_offset = 0;
 	cfg.capture_offset = buf->ring_offset[AES67VSC_CAPTURE];
@@ -698,4 +766,4 @@ module_misc_device(vsc_misc);
 MODULE_AUTHOR("Michael Bachmann");
 MODULE_DESCRIPTION("ALSA sound card driven by the AES67 virtual sound card");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.1.0");
+MODULE_VERSION("0.2.0");

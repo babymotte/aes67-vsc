@@ -5,6 +5,7 @@
 import {
   LEGS,
   type ClockStatus,
+  type DeviceStatus,
   type EventCount,
   type Leg,
   type Legs,
@@ -197,6 +198,39 @@ export function clockStatus(clock: ClockStatus): Assessment {
         text: `${leg} PHC unusable: ${status.unusableReason ?? "unknown reason"}`,
       });
     }
+  }
+  return assess(reasons);
+}
+
+/**
+ * The audio device: missing while the virtual sound card runs is an error; recent xruns or cycles
+ * that started more than a cycle late are warnings (applications or receivers may have dropped
+ * audio).
+ */
+export function deviceStatus(
+  device: DeviceStatus,
+  running: boolean,
+  now: number,
+): Assessment {
+  if (device.info == null) {
+    return running
+      ? {
+          level: "error",
+          reasons: [{ level: "error", text: "audio device not open" }],
+        }
+      : {
+          level: "neutral",
+          reasons: [{ level: "neutral", text: "not running" }],
+        };
+  }
+  const reasons: Reason[] = [];
+  for (const [direction, stream] of Object.entries(device.streams ?? {})) {
+    if (recent(stream?.xruns, now)) {
+      reasons.push({ level: "warn", text: `${direction} xrun` });
+    }
+  }
+  if (recent(device.timing?.lateCycles, now)) {
+    reasons.push({ level: "warn", text: "late cycles" });
   }
   return assess(reasons);
 }

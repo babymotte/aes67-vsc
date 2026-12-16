@@ -61,6 +61,21 @@ pub enum StreamState {
     Unknown(u32),
 }
 
+impl StreamState {
+    /// The state in lower case, as the web UI shows it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            StreamState::Closed => "closed",
+            StreamState::Open => "open",
+            StreamState::Setup => "setup",
+            StreamState::Prepared => "prepared",
+            StreamState::Running => "running",
+            StreamState::Stopped => "stopped",
+            StreamState::Unknown(_) => "unknown",
+        }
+    }
+}
+
 impl From<u32> for StreamState {
     fn from(value: u32) -> Self {
         match value {
@@ -300,6 +315,25 @@ impl Card {
     /// The ALSA card number, as in `hw:<number>`.
     pub fn index(&self) -> i32 {
         self.raw.card_index
+    }
+
+    /// The card's ALSA id, as in `hw:<id>`. It differs from the requested one if another card had
+    /// that id already.
+    pub fn id(&self) -> String {
+        // ALSA's own record; modules before 0.2.0 report the requested id instead of the actual one
+        if let Ok(id) = std::fs::read_to_string(format!("/proc/asound/card{}/id", self.index())) {
+            let id = id.trim();
+            if !id.is_empty() {
+                return id.to_owned();
+            }
+        }
+        let end = self
+            .raw
+            .id
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.raw.id.len());
+        String::from_utf8_lossy(&self.raw.id[..end]).into_owned()
     }
 
     pub fn sample_rate(&self) -> u32 {

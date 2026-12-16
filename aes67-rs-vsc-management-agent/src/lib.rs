@@ -17,7 +17,9 @@
 
 mod autostart;
 pub mod config;
+pub mod device;
 pub mod error;
+pub mod groups;
 pub mod multicast_addr_pool;
 mod netinf_watcher;
 mod rest;
@@ -25,11 +27,13 @@ pub mod routing;
 
 use crate::{
     autostart::{Autostart, Decision},
+    device::DeviceMonitor,
     error::{IoHandlerResult, ManagementAgentError, ManagementAgentResult},
+    groups::ChannelGroups,
     rest::{
-        app_name, refresh_netinfs, vsc_routing_input, vsc_routing_sender, vsc_rx_config_create,
-        vsc_rx_create, vsc_rx_delete, vsc_rx_update, vsc_start, vsc_stop, vsc_tx_config_create,
-        vsc_tx_create, vsc_tx_delete, vsc_tx_update,
+        app_name, refresh_netinfs, vsc_device_groups, vsc_routing_input, vsc_routing_sender,
+        vsc_rx_config_create, vsc_rx_create, vsc_rx_delete, vsc_rx_update, vsc_start, vsc_stop,
+        vsc_tx_config_create, vsc_tx_create, vsc_tx_delete, vsc_tx_update,
     },
     routing::{DeviceConfig, ReceiverChannel, Routing},
 };
@@ -111,6 +115,10 @@ enum VscApiMessage {
         SessionId,
         usize,
         Option<usize>,
+        oneshot::Sender<ManagementAgentResult<()>>,
+    ),
+    SetGroups(
+        Option<ChannelGroups>,
         oneshot::Sender<ManagementAgentResult<()>>,
     ),
 }
@@ -287,6 +295,15 @@ impl ManagementAgentApi {
         rx.await?
     }
 
+    /// Configure the channel groups of the device, or go back to stereo pairs with `None`.
+    pub async fn set_groups(&self, groups: Option<ChannelGroups>) -> ManagementAgentResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.api_tx
+            .send(VscApiMessage::SetGroups(groups, tx))
+            .await?;
+        rx.await?
+    }
+
     /// Patch a sender channel to a device output, or unpatch it.
     pub async fn set_sender_output(
         &self,
@@ -329,6 +346,10 @@ struct VscApiActor<IOH: IoHandler> {
     device: DeviceConfig,
     /// Which stream channels are patched to which device channels
     routing: Routing,
+    /// The channel groups configured in the web UI, if they are not the default stereo pairs
+    groups: Option<ChannelGroups>,
+    /// The channel groups in effect, for the audio device
+    groups_tx: watch::Sender<ChannelGroups>,
 }
 
 /// A running virtual sound card: its clock, streams and monitoring run in `subsys`, so stopping it
@@ -385,6 +406,8 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             autostart: Autostart::default(),
             device: DeviceConfig::default(),
             routing: Routing::default(),
+            groups: None,
+            groups_tx: watch::Sender::new(ChannelGroups::default()),
         }
     }
 
@@ -456,6 +479,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             }
             VscApiMessage::SetSenderOutput(sender, channel, output, tx) => {
                 let _ = tx.send(self.set_sender_output(sender, channel, output).await);
+            }
+            VscApiMessage::SetGroups(groups, tx) => {
+                let _ = tx.send(self.set_groups(groups).await);
             }
         };
 
@@ -616,6 +642,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         self.load_routing().await;
         self.prune_routing().await;
         self.publish_routing().await;
+        self.publish_groups().await;
         if let Err(e) = self
             .io_handler
             .vsc_started(
@@ -624,6 +651,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 io_clock,
                 self.device,
                 self.routing.clone(),
+                self.device_monitor(),
             )
             .await
         {
@@ -732,6 +760,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         if let Err(e) = self.io_handler.vsc_stopped().await {
             warn!("Could not stop the audio device: {e}");
         }
+        self.device_monitor().clear().await;
 
         if let Some(vsc_api) = self.vsc_api.take()
             && let Err(e) = vsc_api.close().await
@@ -1041,6 +1070,66 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             }
         };
         self.routing.fit(self.device);
+
+        self.groups = match self
+            .wb
+            .get::<ChannelGroups>(topic!(self.app_id, "config", "device", "groups"))
+            .await
+        {
+            Ok(groups) => groups.map(|g| g.fitted(self.device)),
+            Err(e) => {
+                warn!("Could not load the channel groups: {e}");
+                None
+            }
+        };
+    }
+
+    fn device_monitor(&self) -> DeviceMonitor {
+        DeviceMonitor::new(
+            self.wb.clone(),
+            self.app_id.clone(),
+            self.groups_tx.subscribe(),
+        )
+    }
+
+    /// The channel groups in effect: the configured ones, or stereo pairs.
+    fn effective_groups(&self) -> ChannelGroups {
+        self.groups
+            .clone()
+            .unwrap_or_else(|| ChannelGroups::stereo_pairs(self.device))
+    }
+
+    /// Hand the channel groups in effect to the audio device and the web UI.
+    async fn publish_groups(&mut self) {
+        let groups = self.effective_groups();
+        if let Err(e) = self
+            .wb
+            .set(topic!(self.app_id, "device", "groups"), &groups)
+            .await
+        {
+            warn!("Could not publish the channel groups: {e}");
+        }
+        self.groups_tx.send_replace(groups);
+    }
+
+    /// Configure the channel groups, or go back to stereo pairs with `None`.
+    async fn set_groups(&mut self, groups: Option<ChannelGroups>) -> ManagementAgentResult<()> {
+        if self.vsc_api.is_none() {
+            return Err(VscApiError::NotRunning.into());
+        }
+        let key = topic!(self.app_id, "config", "device", "groups");
+        match &groups {
+            Some(groups) => {
+                groups.validate(self.device)?;
+                self.wb.set(key, groups).await?;
+            }
+            None => {
+                self.wb.delete::<ChannelGroups>(key).await?;
+            }
+        }
+        self.groups = groups;
+        self.publish_groups().await;
+        Ok(())
     }
 
     /// Forget the patches of streams whose configuration has been deleted.
@@ -1860,7 +1949,7 @@ async fn configured_streams(wb: &Worterbuch, parent: Key) -> Option<BTreeSet<Ses
 
 pub trait IoHandler: Clone + Send + Sync + 'static {
     /// The virtual sound card has started: the audio device it exposes is opened with `device`'s channels
-    /// and runs in `subsys`, timed by `clock`.
+    /// and runs in `subsys`, timed by `clock`. The device publishes its state through `monitor`.
     fn vsc_started(
         &self,
         app_id: String,
@@ -1868,6 +1957,7 @@ pub trait IoHandler: Clone + Send + Sync + 'static {
         clock: Clock,
         device: DeviceConfig,
         routing: Routing,
+        monitor: DeviceMonitor,
     ) -> impl Future<Output = IoHandlerResult<()>> + Send;
 
     /// The virtual sound card is stopping; its streams have been deleted already.
@@ -1960,6 +2050,7 @@ pub async fn init_management_agent(
         &topic!(app_id, "discovery", "#"),
         &topic!(app_id, "tx", "#"),
         &topic!(app_id, "rx", "#"),
+        &topic!(app_id, "device", "#"),
         &topic!(app_id, "networkInterfaces", "#"),
     ])
     .await
@@ -2084,6 +2175,10 @@ async fn run_rest_api(
         .route(
             "/api/v1/vsc/routing/sender",
             post(vsc_routing_sender).with_state(api.clone()),
+        )
+        .route(
+            "/api/v1/vsc/device/groups",
+            post(vsc_device_groups).with_state(api.clone()),
         );
 
     info!("REST API is listening on {}", listener.local_addr()?);

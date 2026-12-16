@@ -18,7 +18,7 @@
 mod logging;
 
 use aes67_rs::utils::prevent_deep_c_state;
-use aes67_rs_alsa_vsc::{config::AlsaOptions, device::AlsaBackend};
+use aes67_rs_alsa_vsc::{aliases, config::AlsaOptions, device::AlsaBackend};
 use aes67_rs_vsc_io::handler::MatrixIoHandler;
 use aes67_rs_vsc_management_agent::{
     config::{AppConfig, Args},
@@ -37,7 +37,16 @@ async fn main() -> miette::Result<()> {
 
     let app_id = "aes67-alsa-vsc".to_owned();
     let config = AppConfig::load(&args.config).await?;
-    let alsa = AlsaOptions::load(&args.config)?;
+    let mut alsa = AlsaOptions::load(&args.config)?;
+    let alias_file = alsa
+        .alias_file
+        .get_or_insert_with(|| args.data_dir.join("alsa-aliases.conf"));
+    // a link to it may exist in the system's ALSA configuration, which must never dangle
+    if !alias_file.exists()
+        && let Err(e) = aliases::write_atomically(alias_file, &aliases::without_card())
+    {
+        tracing::warn!("Could not create {}: {e}", alias_file.display());
+    }
 
     info!("Starting {} …", app_id);
 

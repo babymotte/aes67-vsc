@@ -23,11 +23,12 @@
 //!   cardName: AES67 VSC
 //!   tickMicros: 1000     # how often the card advances; ALSA periods are multiples of it
 //!   ringMillis: 128      # the card's buffer
+//!   aliasFile: /var/lib/aes67-alsa-vsc/alsa-aliases.conf  # default: in the data directory
 //! ```
 
 use miette::{IntoDiagnostic, WrapErr};
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Deserialize)]
 struct ConfigFile {
@@ -42,6 +43,8 @@ pub struct AlsaOptions {
     pub card_name: String,
     pub tick_micros: u32,
     pub ring_millis: u32,
+    /// Where the channel groups are written as ALSA devices; set from the data directory if missing.
+    pub alias_file: Option<PathBuf>,
 }
 
 impl Default for AlsaOptions {
@@ -51,6 +54,7 @@ impl Default for AlsaOptions {
             card_name: "AES67 VSC".to_owned(),
             tick_micros: 1000,
             ring_millis: 128,
+            alias_file: None,
         }
     }
 }

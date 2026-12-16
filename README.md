@@ -17,7 +17,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
   - the system clock, e.g. when it is already synchronized to PTP by other means.
 - **Discovery**: sessions are announced and discovered with SAP. Receivers can be created from a discovered session, from an SDP file on a URL or from pasted SDP content.
 - **Robust against network changes**: the sound card starts with network cables unplugged, and streams start working as soon as a link comes up.
-- **Monitoring**: per-stream status in the web UI: link state per network, lost and late packets, packet and network delay, the link offset a receiver actually needs, transmit timing of senders and the state of the PTP clocks.
+- **Monitoring**: per-stream status in the web UI: link state per network, lost and late packets, packet and network delay, the link offset a receiver actually needs, transmit timing of senders and the state of the PTP clocks. In ALSA mode also how applications use the card (state, period and buffer size, xruns) and how punctual its ticks are.
 - **RTCP** (optional, per stream): senders send sender reports and list the receivers that report back, with their packet loss, jitter and round trip time; receivers report their reception and show when a sender ended its stream (RTCP BYE).
 - **QoS:** sent RTP packets are marked with a configurable DSCP, AF41 (34) by default as AES67 recommends.
 - **C API**: `aes67-rs` can be used from C as a shared library.
@@ -91,7 +91,7 @@ In PHC mode the media clock follows the PHC of the audio network interface. `ptp
 The management agent, the routing matrix and the web UI are the same for every backend; a backend only provides the audio device and calls the audio engine ([`aes67-rs-vsc-io`](aes67-rs-vsc-io)) from its real-time thread once per period. Each backend is its own binary, and only one of them runs at a time.
 
 - **JACK** ([`aes67-rs-jack-vsc`](aes67-rs-jack-vsc)), available now: the device is a JACK client. It runs entirely in userspace and needs no kernel module, so it is the easiest way to get started and works wherever JACK2 or PipeWire run. The media clock follows PTP by adjusting the timestamps of JACK periods ("slewing"), so the JACK graph itself may run from any clock, including a soundcard's.
-- **ALSA** ([`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc)): the device is a regular ALSA card (`hw:AES67`), provided by a small kernel module that lives in this repository. Applications, PipeWire, PulseAudio and JACK all see an ordinary sound card, with no wrapper or JACK server needed. The kernel module contains no networking and no clock: the virtual sound card process opens `/dev/aes67vsc`, which creates the card, shares the audio ring buffers with it through `mmap`, and advances them in PTP-timed ticks (1 ms by default). Closing the device removes the card again, so a crashed process never leaves a card behind. Because the card's position is derived from the PTP clock rather than counted, the card runs exactly at the network's sample rate and needs no drift compensation; applications see it as a sound card whose clock is PTP. Offering channel names and channel groups (e.g. stereo pairs of a stream) configured in the web UI to applications as ALSA device aliases is planned.
+- **ALSA** ([`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc)): the device is a regular ALSA card (`hw:AES67`), provided by a small kernel module that lives in this repository. Applications, PipeWire, PulseAudio and JACK all see an ordinary sound card, with no wrapper or JACK server needed. The kernel module contains no networking and no clock: the virtual sound card process opens `/dev/aes67vsc`, which creates the card, shares the audio ring buffers with it through `mmap`, and advances them in PTP-timed ticks (1 ms by default). Closing the device removes the card again, so a crashed process never leaves a card behind. Because the card's position is derived from the PTP clock rather than counted, the card runs exactly at the network's sample rate and needs no drift compensation; applications see it as a sound card whose clock is PTP. Channel groups configured in the web UI (stereo pairs by default) are offered to applications as ALSA devices of their own, so that several applications can use the card at once.
 
 ### ALSA mode
 
@@ -100,6 +100,20 @@ Build and load the kernel module as described in [`snd-aes67vsc`](snd-aes67vsc),
 The card offers 32 bit samples (`S32_LE`), interleaved, at the configured sample rate only, with mmap support. The buffer is always the card's ring (128 ms by default); applications choose the period size, in whole ticks. The card moves on in ticks, so latency between an application and the network is set by the application's period and the tick, not by a server's period. The ticks come from a real-time thread, so give the binary the capability to use real-time scheduling (`CAP_SYS_NICE`) or an `rtprio` limit; without it, ticks may come late under load. If the process stalls for longer than the ring, running streams get an xrun and continue.
 
 The card's name and timing are set in the `alsa` section of the [configuration file](#configuration-file).
+
+#### Channel groups
+
+`hw:AES67` is one device with all channels, which one application at a time can open. So that several applications can share the card, each group of channels configured on the **Config → Channel groups** page is offered as an ALSA device of its own, e.g. `aes67_out_1_2` for device outputs 1 and 2 or `aes67_in_3` for input 3. `aplay -L` lists them with the groups' names. They accept any sample format, rate and channel count, and any number of applications can use them at once, each its own groups. The default groups are stereo pairs of all channels.
+
+The virtual sound card writes these devices to `alsa-aliases.conf` in its data directory (or to the `aliasFile` of the configuration file). alsa-lib reads it through a link that root creates once; the log shows the command:
+
+```sh
+sudo ln -s <data-dir>/alsa-aliases.conf /etc/alsa/conf.d/50-aes67vsc.conf
+```
+
+Changed groups apply to devices that applications open afterwards. While the card is stopped, the file holds only a comment. Never delete the file while the link exists: alsa-lib fails for every application if the link points nowhere.
+
+When PipeWire uses the card (e.g. with its "Pro Audio" profile), the group devices cannot open it; split the channels in PipeWire instead.
 
 ## Comparison with Merging's RAVENNA ALSA driver
 
@@ -148,6 +162,7 @@ alsa:                  # ALSA mode only, all optional
   cardName: AES67 VSC  # the card's name shown to users
   tickMicros: 1000     # how often the card moves on
   ringMillis: 128      # the card's buffer
+  # aliasFile: …       # where the channel groups are written, default <data-dir>/alsa-aliases.conf
 ```
 
 The configuration made in the web UI is stored in the data directory given with `--data-dir`.

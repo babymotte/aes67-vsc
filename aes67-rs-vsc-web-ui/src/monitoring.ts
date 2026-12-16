@@ -7,6 +7,7 @@ import { createStore, produce, reconcile } from "solid-js/store";
 import type { PStateEvent, Value } from "worterbuch-js";
 import { appName } from "./vscState";
 import { pSubscribe, pSubscribeEvents } from "./worterbuch";
+import type { ChannelGroups } from "./api";
 
 export type Leg = "primary" | "secondary";
 export const LEGS: Leg[] = ["primary", "secondary"];
@@ -123,8 +124,56 @@ export type ClockStatus = {
   legs?: Legs<PhcLegStatus>;
 };
 
+/** The audio device as a whole. */
+export type DeviceInfo = {
+  /** e.g. "ALSA" or "JACK" */
+  backend?: string;
+  /** How applications find the device, e.g. "hw:2 (AES67)". */
+  name?: string;
+  inputs?: number;
+  outputs?: number;
+  sampleRate?: number;
+  /** The frames the device moves on at once, if it has a fixed cycle (ALSA: the tick). */
+  cycleFrames?: number;
+};
+
+/** One direction of a device that applications open (ALSA). */
+export type DeviceStream = {
+  state?:
+    | "closed"
+    | "open"
+    | "setup"
+    | "prepared"
+    | "running"
+    | "stopped"
+    | "unknown";
+  periodFrames?: number;
+  bufferFrames?: number;
+  opens?: number;
+  xruns?: EventCount;
+};
+
+/** How punctual the device's cycles are (ALSA). */
+export type DeviceTiming = {
+  /** Cycles that started more than a cycle late. */
+  lateCycles?: EventCount;
+  /** The latest start of a cycle in the last second, in µs after it was due. */
+  maxLateMicros?: number;
+};
+
+/** The audio device; empty while it is closed. */
+export type DeviceStatus = {
+  info?: DeviceInfo;
+  /** `playback` carries audio to the network, `capture` from it. */
+  streams?: { playback?: DeviceStream; capture?: DeviceStream };
+  timing?: DeviceTiming;
+  /** The channel groups in effect. */
+  groups?: ChannelGroups;
+};
+
 export type MonitoringState = {
   clock: ClockStatus;
+  device: DeviceStatus;
   tx: Record<string, Stream<SenderStats>>;
   rx: Record<string, Stream<ReceiverStats>>;
   /** The names of all configured streams, running or not, by ID. */
@@ -133,6 +182,7 @@ export type MonitoringState = {
 
 const empty = (): MonitoringState => ({
   clock: {},
+  device: {},
   tx: {},
   rx: {},
   configured: { tx: {}, rx: {} },
@@ -177,8 +227,10 @@ function deletePath(tree: Tree, path: string[]) {
   }
 }
 
+type Subtree = "clock" | "device" | "tx" | "rx";
+
 /** Apply worterbuch changes below `<app>/<subtree>` to the store. */
-function applier(subtree: "clock" | "tx" | "rx") {
+function applier(subtree: Subtree) {
   return (event: PStateEvent<Value>) =>
     setMonitoring(
       produce((state) => {
@@ -216,7 +268,7 @@ export function Monitoring() {
     if (!app) {
       return;
     }
-    for (const subtree of ["clock", "tx", "rx"] as const) {
+    for (const subtree of ["clock", "device", "tx", "rx"] as const) {
       pSubscribeEvents(`${app}/${subtree}/#`, applier(subtree), () =>
         setMonitoring(subtree, reconcile({})),
       );

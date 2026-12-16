@@ -60,5 +60,11 @@ converts for other applications. PipeWire and PulseAudio pick the card up like a
   card: applications get `ENODEV` and the card is freed when they close it.
 - The control page shows the process what applications do: state, period and buffer size, the
   number of opens and xruns per direction, behind a sequence counter.
-- An application waiting for data gives up with `EIO` when no period arrives for 1.1 times the
-  buffer length (ALSA's hardware timeout), e.g. if the process stalls for longer than the ring.
+- A tick whose frame went backwards or moved on by more than the ring (the media clock stepped, or
+  the process stalled) stops running streams with an xrun; applications recover as from any xrun.
+  Applications wait up to 2 s for the card to move before they give up with `EIO`, instead of
+  ALSA's default of 1.1 buffers, so that a stall ends in an xrun.
+- Each tick carries the `CLOCK_MONOTONIC` time of its frame, derived from the PTP media clock. The
+  PCM reports it as a synchronized link timestamp (`SND_PCM_AUDIO_TSTAMP_TYPE_LINK_SYNCHRONIZED`),
+  and the capture delay includes the time since the last tick, so `snd_pcm_delay()` moves smoothly
+  between ticks.

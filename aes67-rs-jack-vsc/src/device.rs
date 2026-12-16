@@ -28,7 +28,10 @@ use aes67_rs_vsc_io::{
     engine::{DeviceInputs, DeviceOutputs, EngineRt},
     handler::Backend,
 };
-use aes67_rs_vsc_management_agent::routing::DeviceConfig;
+use aes67_rs_vsc_management_agent::{
+    device::{DeviceInfo, DeviceMonitor},
+    routing::DeviceConfig,
+};
 use jack::{
     AudioIn, AudioOut, Client, ClientOptions, Control, LatencyType, Port, ProcessScope,
     contrib::ClosureProcessHandler,
@@ -55,8 +58,11 @@ impl Backend for JackBackend {
         device: DeviceConfig,
         clock: Clock,
         engine: EngineRt,
+        monitor: DeviceMonitor,
     ) -> miette::Result<Subsystem> {
-        start_device(app_id, subsys, device, clock, engine)
+        let (subsys, info) = start_device(app_id, subsys, device, clock, engine)?;
+        monitor.info(&info).await;
+        Ok(subsys)
     }
 }
 
@@ -80,7 +86,7 @@ fn start_device(
     device: DeviceConfig,
     clock: Clock,
     engine: EngineRt,
-) -> miette::Result<Subsystem> {
+) -> miette::Result<(Subsystem, DeviceInfo)> {
     // the client is named after the application, so its ports, and the connections the session manager
     // persists for them, keep their names across restarts
     let (client, status) = Client::new(&app_id, ClientOptions::default()).into_diagnostic()?;
@@ -88,6 +94,16 @@ fn start_device(
         "JACK client '{}' created with status {status:?}",
         client.name()
     );
+
+    let info = DeviceInfo {
+        backend: "JACK".to_owned(),
+        name: client.name().to_owned(),
+        inputs: device.inputs,
+        outputs: device.outputs,
+        sample_rate: client.sample_rate(),
+        // the JACK period may change at any time
+        cycle_frames: None,
+    };
 
     let capture = (1..=device.inputs)
         .map(|i| client.register_port(&format!("capture_{i}"), AudioOut::default()))
@@ -137,6 +153,7 @@ fn start_device(
         "device".to_owned(),
         Some(latency_observer),
     )
+    .map(|subsys| (subsys, info))
     .ok_or_else(|| miette!("the virtual sound card is shutting down"))
 }
 

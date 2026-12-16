@@ -17,6 +17,7 @@ import {
 } from "../../status";
 import { LegBadges, StatusDot } from "../Status";
 import { running } from "../../vscState";
+import Device from "./Device";
 
 const collator = new Intl.Collator(undefined, {
   numeric: true,
@@ -153,6 +154,7 @@ export default function Overview() {
             <span>{clockSummary(monitoring.clock)}</span>
           </div>
         </section>
+        <Device />
       </Show>
       <div class="tiles-columns">
         <Tiles<SenderStats>

@@ -20,7 +20,11 @@
 //! what applications play. Ticks are derived from the clock, never counted, as the VSC does it with
 //! its media clock.
 
-use aes67_rs_alsa_vsc::kernel::{Card, CardConfig, Direction, StreamStatus};
+use aes67_rs_alsa_vsc::{
+    aliases::{AliasCard, generate, write_atomically},
+    kernel::{Card, CardConfig, Direction, StreamStatus},
+};
+use aes67_rs_vsc_management_agent::{groups::ChannelGroups, routing::DeviceConfig};
 use clap::Parser;
 use std::{
     f64::consts::TAU,
@@ -59,6 +63,9 @@ struct Args {
     /// Keep the CPUs out of deep sleep states (holds /dev/cpu_dma_latency at 0)
     #[arg(long)]
     dma_latency: bool,
+    /// Write ALSA devices for stereo pairs of the card's channels to this file
+    #[arg(long)]
+    aliases: Option<std::path::PathBuf>,
 }
 
 /// Keeps the CPUs from entering sleep states with a wakeup latency above 0 µs while it is open.
@@ -146,14 +153,35 @@ fn main() {
         }
     };
     println!(
-        "card hw:{}: {} Hz, {} capture / {} playback channels, tick {} frames, ring {} frames",
+        "card hw:{} ({}): {} Hz, {} capture / {} playback channels, tick {} frames, ring {} frames",
         card.index(),
+        card.id(),
         args.rate,
         args.capture,
         args.playback,
         args.tick,
         args.ring
     );
+    if let Some(path) = &args.aliases {
+        let groups = ChannelGroups::stereo_pairs(DeviceConfig {
+            inputs: args.capture as usize,
+            outputs: args.playback as usize,
+        });
+        let alias_card = AliasCard {
+            id: card.id(),
+            index: card.index(),
+            sample_rate: args.rate,
+            capture_channels: args.capture as usize,
+            playback_channels: args.playback as usize,
+            tick_frames: args.tick,
+            ring_frames: args.ring,
+        };
+        if let Err(e) = write_atomically(path, &generate(&alias_card, &groups)) {
+            eprintln!("could not write {}: {e}", path.display());
+            std::process::exit(1);
+        }
+        println!("aliases written to {}", path.display());
+    }
     if !set_realtime(args.priority) {
         println!("running without SCHED_FIFO");
     }
@@ -265,14 +293,20 @@ fn main() {
         let wall = Instant::now();
         if wall >= next_report {
             let peak = report.peak.iter().copied().max().unwrap_or(0) as f64 / i32::MAX as f64;
-            let active = report.peak.iter().filter(|p| **p > 0).count();
+            let active = report
+                .peak
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| **p > 0)
+                .map(|(i, _)| (i + 1).to_string())
+                .collect::<Vec<_>>();
             println!(
-                "{} ticks, max late {} µs, {} frames skipped, playback peak {:.3} on {} channels",
+                "{} ticks, max late {} µs, {} frames skipped, playback peak {:.3} on channels [{}]",
                 report.ticks,
                 report.max_late_ns / 1000,
                 report.skipped_frames,
                 peak,
-                active
+                active.join(",")
             );
             report = Report {
                 peak: vec![0; playback_channels],
