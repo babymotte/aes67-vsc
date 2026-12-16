@@ -287,6 +287,7 @@ mod test {
             rtp_offset: 0,
             payload_type: 98,
             rtcp: None,
+            multicast_ttl: aes67_rs::socket::DEFAULT_MULTICAST_TTL,
         };
         assert_eq!(
             session_urls(&info, 9090),

@@ -1795,6 +1795,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             rtp_offset,
             payload_type,
             rtcp: Some(config.rtcp),
+            multicast_ttl: config.multicast_ttl,
         })
     }
 
