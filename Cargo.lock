@@ -55,6 +55,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes67-rs-alsa-vsc"
+version = "2.0.1"
+dependencies = [
+ "clap",
+ "libc",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "aes67-rs-c"
 version = "2.0.1"
 dependencies = [

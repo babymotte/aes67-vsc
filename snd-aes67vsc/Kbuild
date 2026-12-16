@@ -1,0 +1,2 @@
+obj-m := snd-aes67vsc.o
+snd-aes67vsc-y := aes67vsc.o

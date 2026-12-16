@@ -1,0 +1,1 @@
+KERNEL=="aes67vsc", GROUP="audio", MODE="0660"

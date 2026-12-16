@@ -44,6 +44,7 @@ sudo groupadd -f audio || exit $?
 # add udev rules
 sudo cp ./udev/99-ptp.rules /etc/udev/rules.d/ || exit $?
 sudo cp ./udev/99-cpu-dma-latency.rules /etc/udev/rules.d/ || exit $?
+sudo cp ./udev/99-aes67vsc.rules /etc/udev/rules.d/ || exit $?
 
 # reload udev rules
 sudo udevadm control --reload-rules && sudo udevadm trigger || exit $?

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "aes67-rs-jack-vsc",
+    "aes67-rs-alsa-vsc",
     "aes67-rs-vsc-io",
     "aes67-rs",
     "aes67-rs-vsc-management-agent",

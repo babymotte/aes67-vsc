@@ -1,0 +1,64 @@
+# snd-aes67vsc
+
+A Linux kernel module that provides the AES67 virtual sound card as a regular ALSA card. It contains
+no networking and no clock: the virtual sound card process opens `/dev/aes67vsc`, creates the card,
+shares its audio buffers through `mmap` and advances it in ticks timed by its PTP media clock. The
+card disappears when that process closes the device, exits or crashes.
+
+The interface is defined in [`aes67vsc_uapi.h`](aes67vsc_uapi.h); the Rust side is
+[`aes67-rs-alsa-vsc/src/kernel.rs`](../aes67-rs-alsa-vsc/src/kernel.rs).
+
+> **Status:** under development. The module works with the test tool below; the virtual sound card
+> does not use it yet.
+
+## Building and loading
+
+Needs the headers of the running kernel (`linux-headers` on Arch, `linux-headers-$(uname -r)` on
+Debian/Ubuntu):
+
+```sh
+make
+sudo insmod snd-aes67vsc.ko          # needs snd-pcm loaded: sudo modprobe snd-pcm
+```
+
+To let members of the `audio` group create cards without root, install the udev rule before
+loading the module:
+
+```sh
+sudo cp ../udev/99-aes67vsc.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+```
+
+`sudo rmmod snd_aes67vsc` unloads it again; that fails while a card exists.
+
+## Testing without the network
+
+`aes67vsc-tick-test` creates a card and drives it from `CLOCK_MONOTONIC`. It writes a sine into
+every capture channel (1 kHz on channel 1, 2 kHz on channel 2, …) and prints the level of what
+applications play:
+
+```sh
+cargo run --release -p aes67-rs-alsa-vsc --bin aes67vsc-tick-test -- --capture 8 --playback 8
+
+arecord -D hw:AES67 -f S32_LE -r 48000 -c 8 -d 5 test.wav
+aplay -D hw:AES67 test.wav
+```
+
+The card only accepts its own format, rate and channel count (`S32_LE`, interleaved); `plughw:AES67`
+converts for other applications. PipeWire and PulseAudio pick the card up like any other.
+
+## Design
+
+- One vmalloc area per card holds the control page and both rings; ALSA applications map the same
+  memory (`mmap`) or copy from and to it (`read`/`write`). The area is reference-counted by the card
+  and by the file that created it, and a mapping keeps its file open, so it is freed only after
+  every mapping is gone.
+- The PCM position moves only on a tick. A stream that starts between two ticks starts at the last
+  tick; if the process did not see the start yet when it ticks (it passes the sequence number of the
+  state it saw), the stream starts at that tick instead, so no frames are skipped.
+- Closing the device disconnects the card (`snd_card_free_when_closed`), like unplugging a USB
+  card: applications get `ENODEV` and the card is freed when they close it.
+- The control page shows the process what applications do: state, period and buffer size, the
+  number of opens and xruns per direction, behind a sequence counter.
+- An application waiting for data gives up with `EIO` when no period arrives for 1.1 times the
+  buffer length (ALSA's hardware timeout), e.g. if the process stalls for longer than the ring.
