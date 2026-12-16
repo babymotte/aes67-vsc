@@ -1,6 +1,6 @@
 [package]
 name = "aes67-rs-alsa-vsc"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2024"
 publish = false
 description = "The AES67 virtual sound card as an ALSA card, provided by the snd-aes67vsc kernel module"

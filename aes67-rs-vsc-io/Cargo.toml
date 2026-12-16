@@ -1,6 +1,6 @@
 [package]
 name = "aes67-rs-vsc-io"
-version = "2.0.1"
+version = "2.1.0"
 edition = "2024"
 publish = false
 description = "Routing engine connecting AES67 streams to the fixed channels of the virtual sound card's audio device"
