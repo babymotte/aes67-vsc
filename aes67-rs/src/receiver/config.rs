@@ -51,6 +51,12 @@ static MEDIACLK_REGEX: LazyLock<Regex> =
 static CHANNELS_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([0-9]+) channels: (.+)").expect("no dynamic input, can't fail"));
 
+/// The largest channel count accepted from a session description. A single frame of more channels
+/// does not fit into an RTP packet on a standard Ethernet link (L16: 2 bytes per channel). Session
+/// descriptions are received from the network, an unbounded count would let any announcement
+/// trigger a huge allocation.
+pub const MAX_SDP_CHANNELS: usize = 512;
+
 /// The PTP version AES67 streams are referenced to.
 const DEFAULT_PTP_STANDARD: &str = "IEEE1588-2008";
 
@@ -705,15 +711,26 @@ impl TryFrom<&SessionDescription> for SessionInfo {
 
         let (payload_type, sample_format, sample_rate, channels) =
             if let Some(caps) = RTPMAP_REGEX.captures(rtpmap) {
-                (
-                    caps[1].to_owned(),
-                    caps[2].parse()?,
-                    caps[3].parse().expect("regex guarantees this is a number"),
-                    caps[4].parse().expect("regex guarantees this is a number"),
-                )
+                // the regex only guarantees digits, the numbers may still overflow
+                let sample_rate: FramesPerSecond = caps[3]
+                    .parse()
+                    .map_err(|_| ConfigError::InvalidSdp("invalid sample rate".to_owned()))?;
+                let channels: usize = caps[4]
+                    .parse()
+                    .map_err(|_| ConfigError::InvalidSdp("invalid channel count".to_owned()))?;
+                (caps[1].to_owned(), caps[2].parse()?, sample_rate, channels)
             } else {
                 return Err(ConfigError::InvalidSdp("malformed rtpmap".to_owned()));
             };
+
+        if sample_rate == 0 {
+            return Err(ConfigError::InvalidSdp("sample rate is 0".to_owned()));
+        }
+        if !(1..=MAX_SDP_CHANNELS).contains(&channels) {
+            return Err(ConfigError::InvalidSdp(format!(
+                "channel count {channels} out of range 1..={MAX_SDP_CHANNELS}"
+            )));
+        }
 
         let no_labels = |count| Vec::with_capacity(count);
 
@@ -1034,6 +1051,34 @@ a=mid:Secondary
                 rtcp_port: None,
             })
         );
+    }
+
+    #[test]
+    fn out_of_range_rtpmap_numbers_are_an_error() {
+        for rtpmap in [
+            "97 L24/99999999999999999999/2",
+            "97 L24/48000/99999999999999999999999",
+            "97 L24/48000/18446744073709551615",
+            "97 L24/48000/513",
+            "97 L24/48000/0",
+            "97 L24/0/2",
+        ] {
+            let sdp = TYPICAL.replace("97 L24/48000/2", rtpmap);
+            let res = parse(&sdp);
+            assert!(
+                matches!(res, Err(ConfigError::InvalidSdp(_))),
+                "{rtpmap}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_channel_count_is_accepted() {
+        let rtpmap = format!("97 L16/48000/{MAX_SDP_CHANNELS}");
+        let sdp = TYPICAL.replace("97 L24/48000/2", &rtpmap);
+        let info = parse(&sdp).expect("valid SDP");
+        assert_eq!(info.channels, MAX_SDP_CHANNELS);
+        assert_eq!(info.channel_labels.len(), MAX_SDP_CHANNELS);
     }
 
     #[test]
