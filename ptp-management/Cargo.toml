@@ -1,6 +1,6 @@
 [package]
 name = "ptp-management"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 description = "Client for the PTP management interface of linuxptp's ptp4l"
 license = "AGPL-3.0-or-later"

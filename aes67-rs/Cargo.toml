@@ -1,6 +1,6 @@
 [package]
 name = "aes67-rs"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 description = "AES67 compatible RTP stream senders and receivers"
 license = "AGPL-3.0-or-later"

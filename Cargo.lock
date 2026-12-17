@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aes67-rs"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "axum",
  "clock-steering",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-alsa-vsc"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes67-rs",
  "aes67-rs-vsc-io",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-c"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes67-rs",
  "aes67-rs-sdp",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-discovery"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes67-rs",
  "aes67-rs-sdp",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-jack-vsc"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes67-rs",
  "aes67-rs-discovery",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-sdp"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "sdp",
  "serde",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-vsc-io"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes67-rs",
  "aes67-rs-vsc-management-agent",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-vsc-management-agent"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes67-rs",
  "aes67-rs-discovery",
@@ -2531,14 +2531,14 @@ dependencies = [
 
 [[package]]
 name = "ptp-management"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "ptp4l-wrapper"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "dirs",
  "miette",
