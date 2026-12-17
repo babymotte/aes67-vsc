@@ -1,13 +1,21 @@
 /*
  * The routing matrix: which receiver channel fills each device input, and which device output each
- * sender channel takes. It is patching only, nothing is mixed: a device input has at most one
+ * sender channel takes, each on a tab of its own. It is patching only, nothing is mixed: a device input has at most one
  * source, a sender channel at most one device output. One device output may feed any number of
  * sender channels, and one receiver channel any number of device inputs.
  *
  * Receivers and senders are patched to free device channels automatically when they start; this
  * page changes that. The management agent keeps the routing in `<app>/config/routing`.
  */
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  Match,
+  Show,
+  Switch,
+} from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { setInputSource, setSenderOutput } from "../../api";
 import { appName } from "../../vscState";
@@ -174,7 +182,10 @@ function Matrix(props: {
                               }}
                               title={`${props.devicePrefix} ${row + 1} ↔ ${stream.name}: ${label}`}
                               onMouseEnter={() =>
-                                setHover({ row, column: column(stream.id, ch()) })
+                                setHover({
+                                  row,
+                                  column: column(stream.id, ch()),
+                                })
                               }
                               onClick={() => props.toggle(row, stream.id, ch())}
                             />
@@ -248,33 +259,59 @@ export default function RoutingPage() {
     );
   };
 
+  const [tab, setTab] = createSignal<"inputs" | "outputs">("inputs");
+
   return (
-    <div class="page routing-page">
-      <p class="routing-hint">
-        Streams are patched to free device channels when they start. Click a
-        crosspoint to connect or disconnect it: each device input takes one
-        receiver channel, each sender channel takes one device output.
-      </p>
-      <Matrix
-        title="Receivers → Device Inputs"
-        deviceLabel="Input"
-        devicePrefix="In"
-        deviceChannels={inputs()}
-        streams={receivers()}
-        emptyText="No receivers are configured."
-        patched={inputPatched}
-        toggle={toggleInput}
-      />
-      <Matrix
-        title="Device Outputs → Senders"
-        deviceLabel="Output"
-        devicePrefix="Out"
-        deviceChannels={outputs()}
-        streams={senders()}
-        emptyText="No senders are configured."
-        patched={outputPatched}
-        toggle={toggleOutput}
-      />
+    <div class="tab-content">
+      <div class="sub-menu">
+        <ul>
+          <li
+            classList={{ selected: tab() === "inputs" }}
+            onClick={() => setTab("inputs")}
+          >
+            Inputs
+          </li>
+          <li
+            classList={{ selected: tab() === "outputs" }}
+            onClick={() => setTab("outputs")}
+          >
+            Outputs
+          </li>
+        </ul>
+      </div>
+      <div class="page routing-page">
+        <p class="routing-hint">
+          Streams are patched to free device channels when they start. Click a
+          crosspoint to connect or disconnect it: each device input takes one
+          receiver channel, each sender channel takes one device output.
+        </p>
+        <Switch>
+          <Match when={tab() === "inputs"}>
+            <Matrix
+              title="Receivers → Device Inputs"
+              deviceLabel="Input"
+              devicePrefix="In"
+              deviceChannels={inputs()}
+              streams={receivers()}
+              emptyText="No receivers are configured."
+              patched={inputPatched}
+              toggle={toggleInput}
+            />
+          </Match>
+          <Match when={tab() === "outputs"}>
+            <Matrix
+              title="Device Outputs → Senders"
+              deviceLabel="Output"
+              devicePrefix="Out"
+              deviceChannels={outputs()}
+              streams={senders()}
+              emptyText="No senders are configured."
+              patched={outputPatched}
+              toggle={toggleOutput}
+            />
+          </Match>
+        </Switch>
+      </div>
     </div>
   );
 }

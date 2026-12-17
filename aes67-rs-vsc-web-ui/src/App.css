@@ -639,6 +639,8 @@ dialog::backdrop {
 
 .routing-page {
   max-width: none;
+  /* a grid item: without this, a wide matrix widens the page instead of scrolling */
+  min-width: 0;
 }
 
 .routing-hint {
