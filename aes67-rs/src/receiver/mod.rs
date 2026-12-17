@@ -69,6 +69,7 @@ pub(crate) async fn start_receiver(
     monitoring: Monitoring,
     subsys: &Subsystem,
 ) -> ReceiverInternalResult<ReceiverApi> {
+    let config = receivable_legs(config, &nics, &id);
     let receiver_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
     let (tx, rx) = receiver_buffer_channel(config.clone(), monitoring.clone());
@@ -140,6 +141,23 @@ pub(crate) async fn start_receiver(
     info!("Receiver '{subsystem_name}' started successfully.");
 
     Ok(ReceiverApi::new(api_tx, rx))
+}
+
+/// The configuration with only the legs this receiver can receive. Each leg of a redundant (SMPTE ST
+/// 2022-7) stream carries a complete copy of it, so without a secondary network interface the
+/// receiver receives the primary leg on its own, like a stream without redundancy.
+fn receivable_legs(
+    mut config: ReceiverConfig,
+    nics: &Legs<NetworkInterface>,
+    id: &str,
+) -> ReceiverConfig {
+    if config.legs.secondary.is_some() && nics.secondary.is_none() {
+        warn!(
+            "Receiver '{id}': the stream is redundant (SMPTE ST 2022-7), but there is no secondary network interface; receiving its primary leg only."
+        );
+        config.legs.secondary = None;
+    }
+    config
 }
 
 /// Open the sockets of all legs of the receiver.
@@ -1051,7 +1069,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn redundant_receiver_needs_a_secondary_nic() {
+    async fn redundant_stream_is_received_on_its_primary_leg_without_a_secondary_nic() {
         use crate::formats::{AudioFormat, FrameFormat, SampleFormat};
         use pnet::datalink;
 
@@ -1081,11 +1099,27 @@ mod test {
             delay_calculation_interval: None,
             rtcp: false,
         };
+        // opening both legs needs both interfaces
         assert!(matches!(
-            open_legs(&config, Legs::single(iface)),
+            open_legs(&config, Legs::single(iface.clone())),
             Err(crate::error::ReceiverInternalError::ConfigError(
                 ConfigError::NoSecondaryNic
             ))
         ));
+
+        // with both interfaces, both legs are received
+        let both = receivable_legs(
+            config.clone(),
+            &Legs::redundant(iface.clone(), iface.clone()),
+            "test",
+        );
+        assert!(both.legs.is_redundant());
+
+        // with only a primary interface, the primary leg is received on its own
+        let primary_only = receivable_legs(config.clone(), &Legs::single(iface.clone()), "test");
+        assert_eq!(primary_only.legs.primary, config.legs.primary);
+        assert!(primary_only.legs.secondary.is_none());
+        let legs = open_legs(&primary_only, Legs::single(iface)).expect("primary leg opened");
+        assert!(legs.secondary.is_none());
     }
 }
