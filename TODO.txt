@@ -16,6 +16,13 @@ Backlog:
     expose enough or are raw libspa bindings required
   - alternative if JACK2 support is needed: adaptive resampling in jack-vsc (CPU cost with many
     channels, a few samples of added latency)
+- real-time latency tuning from the web UI
+  - pin real-time threads (ALSA tick thread, sender and receiver threads) to chosen CPU cores
+    (cyclictest on a Core Ultra 7 165H laptop: most cores stall 1.7-2 ms now and then, cores
+    14, 16, 20, 21 stay under 250 µs; no SMIs, so a driver or power management)
+  - run the analysis tools through the REST API so users find good cores from the web UI:
+    cyclictest (-m -p 99 -i 1000 -t -a -d 0 --smi), rtla timerlat (-a 1000 names the cause of a stall)
+  - both need root or extra capabilities and the tools installed (rt-tests, rtla)
 - detect and dynamically react to ptime changes in receivers
 - allow dynamic link offset changes in receivers
 - make sure senders cannot be created in a way that allows MTU to be exceeded

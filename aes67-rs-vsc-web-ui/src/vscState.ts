@@ -34,4 +34,8 @@ export function VscState() {
   return null;
 }
 
-export { appName, running };
+/** The application name of the ALSA binary; only it has a tick and a send delay. */
+const ALSA_APP_NAME = "aes67-alsa-vsc";
+const alsaMode = () => appName() === ALSA_APP_NAME;
+
+export { alsaMode, appName, running };

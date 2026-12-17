@@ -1,6 +1,6 @@
 #!/bin/bash
 
-systemctl --user stop aes67-alsa-vsc.service
+sudo systemctl stop aes67-alsa-vsc.service
 . .env
 
 cd snd-aes67vsc && make && cd .. || exit $?

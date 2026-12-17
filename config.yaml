@@ -1,5 +1,4 @@
 alsa:
-  tickMicros: 2000 # how often the card moves on; rounded to whole frames
   ringMillis: 128 # the card's buffer; rounded up to whole ticks
   # cardId: AES67
   # cardName: AES67 VSC

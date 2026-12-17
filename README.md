@@ -107,7 +107,7 @@ Senders and receivers that were running are started again with the virtual sound
 
 The link offset of a receiver is the time from when audio was sampled at the sender to when it is played out. It has to cover the sender's latency, the network delay and the receiver's own processing: with JACK, at least twice the JACK period plus the packet delay; in ALSA mode, at least one tick (1 ms by default) plus the packet delay and a margin for ticks that come late, independent of the buffer size applications choose. A receiver's status shows the link offset it actually needed recently, so it can be set just above that.
 
-The other way round, in ALSA mode the card stamps outgoing audio a send delay ahead (two ticks by default, `sendDelayMicros`), so its senders send each packet on time even though a tick hands them a whole tick of audio at once, and even if a tick comes a little late. Devices receiving the VSC's streams therefore only need a link offset for the packet time and the network, whatever the tick; applications see the send delay as playback latency. A sender's transmit delay shows how late its packets actually left.
+The other way round, in ALSA mode the card stamps outgoing audio a send delay ahead (one to three ticks, two by default, set on the **Config → VSC** page), so its senders send each packet on time even though a tick hands them a whole tick of audio at once, and even if a tick comes a little late. Devices receiving the VSC's streams therefore only need a link offset for the packet time and the network, whatever the tick; applications see the send delay as playback latency. A sender's transmit delay shows how late its packets actually left.
 
 ### Clock source: PHC
 
@@ -126,7 +126,7 @@ The management agent, the routing matrix and the web UI are the same for every b
 
 The card offers 32 bit samples (`S32_LE`), interleaved, at the configured sample rate only, with mmap support. The buffer is always the card's ring (128 ms by default); applications choose the period size, in whole ticks. The card moves on in ticks, so latency between an application and the network is set by the application's period and the tick, not by a server's period. The ticks come from a real-time thread, so give the binary the capability to use real-time scheduling (`CAP_SYS_NICE`) or an `rtprio` limit; without it, ticks may come late under load. If the process stalls for longer than the ring, running streams get an xrun and continue.
 
-The card's name and timing are set in the `alsa` section of the [configuration file](#configuration-file).
+The tick (1 ms by default) and the send delay (see [Link offset](#link-offset)) are set on the **Config → VSC** page, which also shows how many ticks came late; they apply when the VSC starts. Late ticks do no harm as long as they are late by less than the send delay minus one tick. How late a machine wakes real-time threads can be measured with `cyclictest` (from `rt-tests`), e.g. `sudo cyclictest -m -p 99 -i 1000 -t -a -d 0 -D 5m -q`: choose a send delay that covers its maximum. The card's name and buffer are set in the `alsa` section of the [configuration file](#configuration-file).
 
 #### Channel groups
 
@@ -187,9 +187,7 @@ telemetry: null        # optional OpenTelemetry export
 alsa:                  # ALSA mode only, all optional
   cardId: AES67        # the card's ALSA id, as in hw:AES67
   cardName: AES67 VSC  # the card's name shown to users
-  tickMicros: 1000     # how often the card moves on
   ringMillis: 128      # the card's buffer
-  # sendDelayMicros: … # how far ahead outgoing audio is stamped, one to three ticks; default two ticks
   # aliasFile: …       # where the channel groups are written, default <data-dir>/alsa-aliases.conf
 ```
 

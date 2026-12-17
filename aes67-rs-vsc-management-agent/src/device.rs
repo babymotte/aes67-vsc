@@ -27,7 +27,7 @@
 //! Everything below `<app>/device` is removed when the device is closed.
 
 use crate::groups::ChannelGroups;
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tracing::warn;
@@ -122,6 +122,22 @@ impl DeviceMonitor {
     pub async fn stream(&self, direction: &str, stream: &DeviceStream) {
         self.publish(topic!(self.app_id, "device", "streams", direction), stream)
             .await;
+    }
+
+    /// A setting of the device from the web UI's configuration, `<app>/config/device/<name>`, if it
+    /// is set and of the expected type.
+    pub async fn setting<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+        match self
+            .wb
+            .get::<T>(topic!(self.app_id, "config", "device", name))
+            .await
+        {
+            Ok(value) => value,
+            Err(e) => {
+                warn!("Could not read the device setting '{name}': {e}");
+                None
+            }
+        }
     }
 
     pub async fn timing(&self, timing: &DeviceTiming) {

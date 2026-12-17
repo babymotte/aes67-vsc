@@ -1,15 +1,23 @@
 import Select from "../Select";
-import { appName, running } from "../../vscState";
-import { createEffect, createSignal, For } from "solid-js";
+import { alsaMode, appName, running } from "../../vscState";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import { subscribeLs } from "../../worterbuch";
 import { startVsc, stopVsc } from "../../api";
 import { showError } from "../../notifications";
 import { IoPlay, IoStop } from "solid-icons/io";
 import { createWbSignal } from "../../utils";
+import { monitoring } from "../../monitoring";
+import { Counter } from "../Status";
 
 // as in the management agent
 const DEFAULT_DEVICE_CHANNELS = 64;
 const MAX_DEVICE_CHANNELS = 512;
+// as in aes67-rs-alsa-vsc
+const DEFAULT_TICK_MICROS = 1000;
+const MIN_TICK_MICROS = 100;
+const MAX_TICK_MICROS = 10_000;
+const DEFAULT_SEND_DELAY_TICKS = 2;
+const SEND_DELAY_TICKS = [1, 2, 3];
 
 const collator = new Intl.Collator(undefined, {
   numeric: true,
@@ -255,6 +263,36 @@ export default function VSC() {
   const deviceInputs = deviceChannels("inputs");
   const deviceOutputs = deviceChannels("outputs");
 
+  // ALSA mode: how often the card moves on, and how many ticks ahead outgoing audio is stamped
+  const [tickMicros, setTickMicros] = createWbSignal<number, number>(
+    "/config/device/tickMicros",
+    DEFAULT_TICK_MICROS,
+  );
+  const [tickInput, setTickInput] = createSignal<string | undefined>();
+  const updateTick = (e: Event) => {
+    const el = e.target as HTMLInputElement;
+    const parsed = Number(el.value.trim());
+    if (
+      el.value.trim() !== "" &&
+      Number.isInteger(parsed) &&
+      parsed >= MIN_TICK_MICROS &&
+      parsed <= MAX_TICK_MICROS
+    ) {
+      setTickInput(undefined);
+      setTickMicros(parsed);
+    } else {
+      setTickInput(el.value);
+    }
+  };
+  const tickFrames = () =>
+    Math.max(1, Math.round((parseInt(sampleRate()) * tickMicros()) / 1e6));
+  const [sendDelayTicks, setSendDelayTicks] = createWbSignal<number, number>(
+    "/config/device/sendDelayTicks",
+    DEFAULT_SEND_DELAY_TICKS,
+  );
+  const millis = (micros: number) =>
+    `${(micros / 1000).toLocaleString(undefined, { maximumFractionDigits: 3 })} ms`;
+
   return (
     <div class="config-page">
       <h2>VSC Configuration</h2>
@@ -311,6 +349,59 @@ export default function VSC() {
         value={deviceOutputs.input() ?? deviceOutputs.value().toString()}
         onChange={deviceOutputs.update}
       />
+
+      <Show when={alsaMode()}>
+        <label class="key" for="device-tick">
+          Tick (µs):
+        </label>
+        <input
+          classList={{ invalid: tickInput() !== undefined }}
+          disabled={running()}
+          id="device-tick"
+          type="text"
+          inputmode="numeric"
+          title={`How often the card moves on, ${MIN_TICK_MICROS}–${MAX_TICK_MICROS} µs; applications' periods are multiples of it. Currently ${tickFrames()} frames at ${sampleRate()} Hz. Applies when the VSC starts.`}
+          value={tickInput() ?? tickMicros().toString()}
+          onChange={updateTick}
+        />
+
+        <label class="key" for="device-send-delay">
+          Send Delay:
+        </label>
+        <Select
+          disabled={running()}
+          id="device-send-delay"
+          title="How far ahead outgoing audio is stamped. One tick is needed to send packets on time; more absorbs ticks that come late. Applications see it as playback latency. Applies when the VSC starts."
+          on:change={(e: Event) =>
+            setSendDelayTicks(Number((e.target as HTMLSelectElement).value))
+          }
+          value={sendDelayTicks().toString()}
+        >
+          <For each={SEND_DELAY_TICKS}>
+            {(ticks) => (
+              <option value={ticks.toString()}>
+                {ticks} {ticks === 1 ? "tick" : "ticks"} (
+                {millis(ticks * tickMicros())})
+              </option>
+            )}
+          </For>
+        </Select>
+
+        <Show when={running() && monitoring.device.timing}>
+          {(timing) => (
+            <>
+              <span class="key">Late Ticks:</span>
+              <span
+                class="value"
+                title="Ticks that started more than a tick late, and the latest start in the last second. Late ticks are harmless while they stay within the send delay minus one tick."
+              >
+                <Counter events={timing().lateCycles} /> · latest{" "}
+                {timing().maxLateMicros ?? "–"} µs
+              </span>
+            </>
+          )}
+        </Show>
+      </Show>
 
       <h3>Audio over IP</h3>
 
