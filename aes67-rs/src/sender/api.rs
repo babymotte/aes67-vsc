@@ -229,6 +229,7 @@ mod test {
             payload_type: 98,
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
             rtcp: false,
+            multicast_ttl: crate::socket::DEFAULT_MULTICAST_TTL,
         };
         let (tx, rx) = sender_buffer_channel(config, 5);
         let (api_tx, _) = mpsc::channel(1);

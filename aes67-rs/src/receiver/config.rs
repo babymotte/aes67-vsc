@@ -23,6 +23,7 @@ use crate::{
         SampleFormat, Seconds, Session, SessionId,
     },
     legs::{Leg, Legs},
+    socket::DEFAULT_MULTICAST_TTL,
     time::{ClockIdentity, MICROS_PER_MILLI_F},
 };
 use core::fmt;
@@ -361,6 +362,13 @@ pub struct SessionInfo {
     /// `b=RS:0` and `b=RR:0` (RFC 3556). `None` if the session description says neither.
     #[serde(default)]
     pub rtcp: Option<bool>,
+    /// The TTL announced for IPv4 multicast addresses in the `c=` lines.
+    #[serde(default = "default_multicast_ttl")]
+    pub multicast_ttl: u8,
+}
+
+fn default_multicast_ttl() -> u8 {
+    DEFAULT_MULTICAST_TTL
 }
 
 /// The parts of a session description that differ between the legs of a redundant stream.
@@ -466,7 +474,7 @@ fn media_description(info: &SessionInfo, leg: &SessionLeg, mid: Option<&str>) ->
     };
     // IPv4 multicast addresses require a TTL (RFC 8866); unicast and IPv6 addresses must not have one
     let ttl = match leg.destination_ip {
-        IpAddr::V4(ip) if ip.is_multicast() => Some(MULTICAST_TTL),
+        IpAddr::V4(ip) if ip.is_multicast() => Some(isize::from(info.multicast_ttl)),
         _ => None,
     };
     media.connection_information = Some(ConnectionInformation {
@@ -564,9 +572,6 @@ fn rtcp_signalled(sd: &SessionDescription, media: &MediaDescription) -> Option<b
     (zero("RS") && zero("RR")).then_some(false)
 }
 
-/// TTL used for IPv4 multicast addresses in generated SDP.
-const MULTICAST_TTL: isize = 32;
-
 /// Look up an attribute that may be given at media level or, as a default for all media, at session level
 /// (e.g. `ts-refclk` and `mediaclk`, RFC 7273).
 fn attribute<'a>(
@@ -578,6 +583,16 @@ fn attribute<'a>(
         .attribute(key)
         .flatten()
         .or_else(|| sd.attribute(key).map(String::as_str))
+}
+
+/// The TTL of a `c=` line's IPv4 multicast address (`<address>/<ttl>[/<number of addresses>]`), if it has
+/// one.
+fn connection_ttl(address: &str) -> Option<u8> {
+    let mut parts = address.split('/');
+    match parts.next()?.parse() {
+        Ok(IpAddr::V4(ip)) if ip.is_multicast() => parts.next()?.parse().ok(),
+        _ => None,
+    }
 }
 
 /// Parse the address of a `c=` line: `<address>[/<ttl>][/<number of addresses>]` for IPv4,
@@ -800,6 +815,14 @@ impl TryFrom<&SessionDescription> for SessionInfo {
         }
         .try_map(|media| session_leg(sd, media, origin_ip))?;
 
+        let multicast_ttl = media
+            .connection_information
+            .as_ref()
+            .or(sd.connection_information.as_ref())
+            .and_then(|it| it.address.as_ref())
+            .and_then(|it| connection_ttl(&it.address))
+            .unwrap_or(DEFAULT_MULTICAST_TTL);
+
         Ok(SessionInfo {
             id: session_id,
             name,
@@ -812,6 +835,7 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             rtp_offset,
             payload_type,
             rtcp,
+            multicast_ttl,
         })
     }
 }
@@ -1211,6 +1235,7 @@ a=ptime:0.125
             rtp_offset: 12345,
             payload_type: 97,
             rtcp: None,
+            multicast_ttl: DEFAULT_MULTICAST_TTL,
         }
     }
 
@@ -1221,6 +1246,23 @@ a=ptime:0.125
             text,
             SessionInfo::try_from(&sd).expect("own SDP is accepted"),
         )
+    }
+
+    #[test]
+    fn multicast_ttl_is_announced_and_parsed() {
+        let mut info = session_info(IpAddr::from([239, 69, 1, 1]), RefClk::Traceable);
+        info.multicast_ttl = 7;
+        let (text, parsed) = round_trip(&info);
+        assert!(text.contains("c=IN IP4 239.69.1.1/7\r\n"), "{text}");
+        assert_eq!(parsed.multicast_ttl, 7);
+
+        // the TTL of the c= line, the default without one
+        assert_eq!(parse(TYPICAL).expect("valid SDP").multicast_ttl, 32);
+        let sdp = TYPICAL.replace("239.69.1.1/32", "239.69.1.1/15/2");
+        assert_eq!(parse(&sdp).expect("valid SDP").multicast_ttl, 15);
+        let sdp = TYPICAL.replace("239.69.1.1/32", "192.168.1.3");
+        let info = parse(&sdp).expect("valid SDP");
+        assert_eq!(info.multicast_ttl, DEFAULT_MULTICAST_TTL);
     }
 
     #[test]
