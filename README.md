@@ -38,7 +38,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 | [`aes67-rs-c`](aes67-rs-c) | C API and headers for `aes67-rs`. |
 | [`ptp-management`](ptp-management) | Client for `ptp4l`'s management interface, used to monitor the PTP state of PHCs. |
 | [`ptp4l-wrapper`](ptp4l-wrapper) | Starts `ptp4l` from Rust (experimental, not used by the application). |
-| [`linuxptp`](linuxptp), [`systemd`](systemd), [`udev`](udev) | Configuration files used by the install scripts. |
+| [`linuxptp`](linuxptp), [`systemd`](systemd), [`udev`](udev), [`wireplumber`](wireplumber) | Configuration files used by the install scripts. |
 
 ## Requirements
 
@@ -87,6 +87,7 @@ It
 - installs the binary to `/usr/local/bin`, the web UI to `/usr/local/share/aes67-alsa-vsc/html` and [`config.yaml`](config.yaml) to `/etc/aes67-alsa-vsc`, unless a configuration is there already,
 - installs and starts the `aes67-alsa-vsc` system service ([`systemd/aes67-alsa-vsc.service`](systemd/aes67-alsa-vsc.service)). It runs as the `aes67vsc` system user with the capabilities it needs and keeps its data in `/var/lib/aes67-alsa-vsc`,
 - links the [channel groups](#channel-groups)' alias file into `/etc/alsa/conf.d`.
+- if PipeWire is installed, adds a WirePlumber rule ([`wireplumber`](wireplumber)) that gives the card the Pro Audio profile, which passes every channel through as it is (`AUX0` = device channel 1). With other profiles, PipeWire treats the first channels as surround speakers and mixes stereo into the center and rear channels. A profile chosen by hand, e.g. in pavucontrol, still takes precedence. The script restarts WirePlumber for the current user; other users get the rule when they next log in.
 
 [`uninstall-alsa.sh`](uninstall-alsa.sh) removes all of that again, but keeps the configuration, the data and the user; with `--purge` it removes those too.
 

@@ -16,6 +16,7 @@ fi
 
 sudo rm -f /etc/systemd/system/aes67-alsa-vsc.service /usr/local/bin/aes67-rs-alsa-vsc
 sudo rm -rf /usr/local/share/aes67-alsa-vsc
+sudo rm -f /etc/wireplumber/wireplumber.conf.d/50-aes67vsc.conf /etc/wireplumber/main.lua.d/51-aes67vsc.lua
 sudo systemctl daemon-reload
 
 sudo rmmod snd_aes67vsc 2>/dev/null

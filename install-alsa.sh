@@ -85,6 +85,18 @@ fi
 sudo mkdir -p "$(dirname "$ALIAS_LINK")" || exit $?
 sudo ln -sfn "$ALIAS_FILE" "$ALIAS_LINK" || exit $?
 
+# PipeWire: the Pro Audio profile passes every channel through as it is; WirePlumber reads the rule
+# when it starts
+WP_VERSION=$(wireplumber --version 2>/dev/null | sed -n 's/^Linked with libwireplumber \([0-9]*\.[0-9]*\).*/\1/p')
+case "$WP_VERSION" in
+"") ;;
+0.4) sudo install -D -m 0644 ./wireplumber/51-aes67vsc.lua /etc/wireplumber/main.lua.d/51-aes67vsc.lua || exit $? ;;
+*) sudo install -D -m 0644 ./wireplumber/50-aes67vsc.conf /etc/wireplumber/wireplumber.conf.d/50-aes67vsc.conf || exit $? ;;
+esac
+if [ -n "$WP_VERSION" ] && systemctl --user is-active --quiet wireplumber.service; then
+	systemctl --user restart wireplumber.service
+fi
+
 # enable service
 sudo systemctl daemon-reload || exit $?
 sudo systemctl enable --now aes67-alsa-vsc.service || exit $?
