@@ -64,7 +64,8 @@ use miette::{Context, IntoDiagnostic, Result};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    io::Cursor,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     time::{Duration, Instant},
@@ -91,6 +92,14 @@ const INITIAL_PTP_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often the addresses of the audio network interfaces are checked for changes, and, while the
 /// virtual sound card should run but doesn't, whether it can be started.
 const ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How often the multicast addresses of the running senders are compared with the ones other senders
+/// announce via SAP.
+const ADDRESS_CONFLICT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Extra time to wait after SAP has listened for one announcement interval, until what was discovered is
+/// published as a session.
+const SAP_SETTLE_MARGIN: Duration = Duration::from_secs(1);
 
 enum VscApiMessage {
     StartVsc(oneshot::Sender<ManagementAgentResult<()>>),
@@ -350,6 +359,96 @@ struct VscApiActor<IOH: IoHandler> {
     groups: Option<ChannelGroups>,
     /// The channel groups in effect, for the audio device
     groups_tx: watch::Sender<ChannelGroups>,
+    /// Since when SAP discovery has been listening, while the virtual sound card runs
+    sap_listening_since: Option<Instant>,
+    /// Running senders whose multicast address another sender announces via SAP, as last reported
+    address_conflicts: BTreeMap<SessionId, Vec<AddressConflict>>,
+}
+
+/// Another sender announces (via SAP) the multicast address one of our senders sends to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressConflict {
+    /// The multicast address both send to
+    pub address: IpAddr,
+    /// Session ID of the other sender's announcement (a string, it may exceed the safe integer range
+    /// of JSON numbers)
+    pub session_id: String,
+    /// Session name of the other sender's announcement
+    pub name: String,
+    /// Unicast address of the other sender's announcement (the `o=` line)
+    pub origin: String,
+}
+
+/// A session announced via SAP, reduced to what is needed to avoid its multicast addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnnouncedSession {
+    id: u64,
+    name: String,
+    origin: String,
+    /// The connection addresses of the session and all its media
+    destinations: Vec<IpAddr>,
+}
+
+impl AnnouncedSession {
+    /// Reads a session description; `None` if it cannot be parsed.
+    fn parse(sdp: &str) -> Option<Self> {
+        let sdp = sdp::SessionDescription::unmarshal(&mut Cursor::new(sdp)).ok()?;
+        let mut destinations = Vec::new();
+        for connection in sdp.connection_information.iter().chain(
+            sdp.media_descriptions
+                .iter()
+                .filter_map(|it| it.connection_information.as_ref()),
+        ) {
+            if let Some(ip) = connection
+                .address
+                .as_ref()
+                .and_then(|it| it.address.split('/').next()?.parse::<IpAddr>().ok())
+                && !destinations.contains(&ip)
+            {
+                destinations.push(ip);
+            }
+        }
+        Some(Self {
+            id: sdp.origin.session_id,
+            name: sdp.session_name,
+            origin: sdp.origin.unicast_address,
+            destinations,
+        })
+    }
+}
+
+/// The first multicast address of the agent's range (`239.69.67.1` … `239.69.255.255`, then
+/// `239.69.0.1` … `239.69.66.255`) that is not `taken`.
+fn free_multicast_address(taken: &BTreeSet<IpAddr>) -> Option<IpAddr> {
+    (67..=255)
+        .chain(0..67)
+        .flat_map(|prefix| (1..=255).map(move |j| IpAddr::V4(Ipv4Addr::from([239, 69, prefix, j]))))
+        .find(|candidate| !taken.contains(candidate))
+}
+
+/// For each of `own` senders (ID and multicast address), the sessions announced by others that use the
+/// same address. Announcements of `own_ids` are our own.
+fn address_conflicts(
+    own: &[(SessionId, IpAddr)],
+    own_ids: &BTreeSet<SessionId>,
+    announced: &[AnnouncedSession],
+) -> BTreeMap<SessionId, Vec<AddressConflict>> {
+    let mut conflicts: BTreeMap<SessionId, Vec<AddressConflict>> = BTreeMap::new();
+    for (id, address) in own {
+        for session in announced
+            .iter()
+            .filter(|it| !own_ids.contains(&it.id) && it.destinations.contains(address))
+        {
+            conflicts.entry(*id).or_default().push(AddressConflict {
+                address: *address,
+                session_id: session.id.to_string(),
+                name: session.name.clone(),
+                origin: session.origin.clone(),
+            });
+        }
+    }
+    conflicts
 }
 
 /// A running virtual sound card: its clock, streams and monitoring run in `subsys`, so stopping it
@@ -408,6 +507,8 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             routing: Routing::default(),
             groups: None,
             groups_tx: watch::Sender::new(ChannelGroups::default()),
+            sap_listening_since: None,
+            address_conflicts: BTreeMap::new(),
         }
     }
 
@@ -415,12 +516,15 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         self.load_routing().await;
         let mut address_check = tokio::time::interval(ADDRESS_CHECK_INTERVAL);
         address_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut conflict_check = tokio::time::interval(ADDRESS_CONFLICT_CHECK_INTERVAL);
+        conflict_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             select! {
                 _ = address_check.tick() => {
                     self.check_audio_addresses().await;
                     self.check_autostart().await;
                 },
+                _ = conflict_check.tick() => self.check_address_conflicts().await,
                 recv = self.rx.recv() => if let Some(msg) = recv {
                     self.process_api_message(msg).await?;
                 },
@@ -569,6 +673,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         if let Err(e) = self.start_vsc_in(&subsys, config).await {
             // undo what has been started so far
             self.discovery.stop_sap_discovery().await;
+            self.sap_listening_since = None;
             subsys.request_local_shutdown();
             subsys.join().await.ok();
             self.ptp_status = None;
@@ -628,6 +733,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         self.discovery
             .start_sap_discovery(config.audio.nic.clone())
             .await?;
+        self.sap_listening_since = Some(Instant::now());
 
         let vsc_api = VirtualSoundCardApi::new(
             name,
@@ -768,6 +874,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             warn!("Could not stop the virtual sound card: {e}");
         }
         self.discovery.stop_sap_discovery().await;
+        self.sap_listening_since = None;
         // whatever else ran for the virtual sound card, e.g. the clock
         session.subsys.request_local_shutdown();
         session.subsys.join().await.ok();
@@ -860,6 +967,107 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         }
     }
 
+    /// Warn (log and `<app id>/tx/<id>/addressConflicts`) when another sender announces the multicast
+    /// address of one of the running senders, e.g. another instance that picked the same address while it
+    /// had not seen this one's announcement yet. The senders keep their addresses: moving a running stream
+    /// would cut off its receivers.
+    async fn check_address_conflicts(&mut self) {
+        if self.running_senders.is_empty() && self.address_conflicts.is_empty() {
+            return;
+        }
+        let (own, announced) =
+            match tokio::try_join!(self.own_sender_destinations(), self.announced_sessions()) {
+                Ok(it) => it,
+                Err(e) => {
+                    warn!("Could not check the senders' multicast addresses for conflicts: {e}");
+                    return;
+                }
+            };
+        let own_ids = own.iter().map(|(id, _)| *id).collect();
+        let running: Vec<_> = own
+            .into_iter()
+            .filter(|(id, _)| self.running_senders.contains(id))
+            .collect();
+        let conflicts = address_conflicts(&running, &own_ids, &announced);
+
+        for (id, list) in &conflicts {
+            if self.address_conflicts.get(id) == Some(list) {
+                continue;
+            }
+            for c in list {
+                warn!(
+                    "Multicast address {} of sender {id} is also announced by session '{}' ({}) from {}; \
+                     receivers that do not filter by source address will mix both streams.",
+                    c.address, c.name, c.session_id, c.origin
+                );
+            }
+            if let Err(e) = self
+                .wb
+                .set_async(topic!(self.app_id, "tx", id, "addressConflicts"), list)
+                .await
+            {
+                warn!("Could not publish the address conflict of sender {id}: {e}");
+            }
+        }
+        for id in self.address_conflicts.keys() {
+            if conflicts.contains_key(id) {
+                continue;
+            }
+            if self.running_senders.contains(id) {
+                info!("Multicast address conflict of sender {id} resolved.");
+            }
+            if let Err(e) = self
+                .wb
+                .delete_async(topic!(self.app_id, "tx", id, "addressConflicts"))
+                .await
+            {
+                warn!("Could not remove the address conflict of sender {id}: {e}");
+            }
+        }
+        self.address_conflicts = conflicts;
+    }
+
+    /// The configured multicast addresses of all senders (both legs).
+    async fn own_sender_destinations(&self) -> ManagementAgentResult<Vec<(SessionId, IpAddr)>> {
+        let prefix = format!("{}/", topic!(self.app_id, "config", "tx"));
+        Ok(self
+            .wb
+            .pget::<String>(topic!(
+                self.app_id,
+                "config",
+                "tx",
+                "?",
+                "destination",
+                "?",
+                "ip"
+            ))
+            .await?
+            .into_iter()
+            .filter_map(|kvp| {
+                let id = kvp
+                    .key
+                    .strip_prefix(&prefix)?
+                    .split('/')
+                    .next()?
+                    .parse()
+                    .ok()?;
+                Some((id, kvp.value.parse().ok()?))
+            })
+            .collect())
+    }
+
+    /// All sessions discovered via SAP, including ones that cannot be received (e.g. an unsupported
+    /// format): they occupy their multicast addresses all the same.
+    async fn announced_sessions(&self) -> ManagementAgentResult<Vec<AnnouncedSession>> {
+        Ok(self
+            .wb
+            .pget::<String>(topic!(self.app_id, "discovery", "sessions", "?"))
+            .await?
+            .into_iter()
+            .filter_map(|kvp| AnnouncedSession::parse(&kvp.value))
+            .collect())
+    }
+
     async fn reannounce_session(&mut self, id: SessionId) -> ManagementAgentResult<()> {
         let config = self.fetch_sender_config(id).await?;
         self.increment_session_version(&config).await?;
@@ -877,6 +1085,20 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
     async fn do_create_sender_config(&self) -> ManagementAgentResult<SessionId> {
         let id = self.next_id(true);
+
+        // right after SAP started, the other senders on the network have not been announced yet, so their
+        // multicast addresses would look free
+        if let Some(since) = self.sap_listening_since {
+            let settle = aes67_rs_discovery::sap::max_announcement_interval() + SAP_SETTLE_MARGIN;
+            let wait = settle.saturating_sub(since.elapsed());
+            if !wait.is_zero() {
+                info!(
+                    "Waiting {} ms for the SAP announcements of other senders before picking a multicast address …",
+                    wait.as_millis()
+                );
+                tokio::time::sleep(wait).await;
+            }
+        }
 
         let mut config = PartialSenderConfig::default();
 
@@ -1820,104 +2042,35 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
     /// Find a multicast address that is neither used by a discovered session nor assigned to another sender
     /// (or to `exclude`) and assign it to the given leg of sender `id`.
+    /// Picks a multicast address that is neither used by one of our senders nor announced via SAP by any
+    /// other sender, and stores it as the destination of `leg` of sender `id`.
     async fn get_free_multicast_address(
         &self,
         id: SessionId,
         leg: Leg,
         exclude: &[IpAddr],
     ) -> ManagementAgentResult<Option<IpAddr>> {
-        let sessions: Vec<IpAddr> = self
-            .wb
-            .pget::<SessionInfo>(topic!(self.app_id, "discovery", "sessions", "?", "config"))
-            .await?
+        let (own, announced) =
+            tokio::try_join!(self.own_sender_destinations(), self.announced_sessions())?;
+        let taken: BTreeSet<IpAddr> = announced
             .into_iter()
-            .flat_map(|kvp| {
-                let legs = kvp.value.legs;
-                [Some(legs.primary), legs.secondary]
-            })
-            .flatten()
-            .map(|leg| leg.destination_ip)
-            .collect();
-
-        let assigned_ips: Vec<IpAddr> = self
-            .wb
-            .pget::<String>(topic!(
-                self.app_id,
-                "config",
-                "tx",
-                "?",
-                "destination",
-                "?",
-                "ip"
-            ))
-            .await?
-            .into_iter()
-            .filter_map(|kvp| kvp.value.parse().ok())
+            .flat_map(|it| it.destinations)
+            .chain(own.into_iter().map(|(_, ip)| ip))
             .chain(exclude.iter().copied())
             .collect();
 
-        for prefix in 67..=255 {
-            if let Some(addr) = self
-                .find_multicast_address_in_prefix(id, leg, &sessions, &assigned_ips, prefix)
-                .await?
-            {
-                return Ok(Some(addr));
-            }
-        }
-        for prefix in 0..67 {
-            if let Some(addr) = self
-                .find_multicast_address_in_prefix(id, leg, &sessions, &assigned_ips, prefix)
-                .await?
-            {
-                return Ok(Some(addr));
-            }
-        }
-
-        Ok(None)
-    }
-
-    async fn find_multicast_address_in_prefix(
-        &self,
-        id: u64,
-        leg: Leg,
-        sessions: &[IpAddr],
-        assigned_ips: &[IpAddr],
-        prefix: u8,
-    ) -> ManagementAgentResult<Option<IpAddr>> {
-        for j in 1..=255 {
-            let candidate = IpAddr::V4(Ipv4Addr::from([239, 69, prefix, j]));
-            if let Some(addr) = self
-                .try_get_multicast_address(id, leg, candidate, sessions, assigned_ips)
-                .await?
-            {
-                return Ok(Some(addr));
-            }
-        }
-        Ok(None)
-    }
-
-    async fn try_get_multicast_address(
-        &self,
-        id: SessionId,
-        leg: Leg,
-        candidate: IpAddr,
-        sessions: &[IpAddr],
-        assigned_ips: &[IpAddr],
-    ) -> ManagementAgentResult<Option<IpAddr>> {
-        if sessions.iter().any(|it| it == &candidate)
-            || assigned_ips.iter().any(|it| it == &candidate)
-        {
+        let Some(address) = free_multicast_address(&taken) else {
             return Ok(None);
-        }
+        };
 
         self.wb
             .set(
                 topic!(self.app_id, "config", "tx", id, "destination", leg, "ip"),
-                candidate.to_string(),
+                address.to_string(),
             )
             .await?;
 
-        Ok(Some(candidate))
+        Ok(Some(address))
     }
 }
 
@@ -2273,6 +2426,258 @@ mod refclk_test {
                 }
             ),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod address_test {
+    use super::*;
+
+    fn session(id: u64, destinations: &[[u8; 4]]) -> AnnouncedSession {
+        AnnouncedSession {
+            id,
+            name: format!("session {id}"),
+            origin: "192.168.67.2".to_owned(),
+            destinations: destinations.iter().map(|it| IpAddr::from(*it)).collect(),
+        }
+    }
+
+    #[test]
+    fn announced_destinations_come_from_session_and_media_connections() {
+        let sdp = "v=0\r\no=- 1234 5 IN IP4 192.168.67.2\r\ns=Redundant\r\nc=IN IP4 239.69.1.1/32\r\nt=0 0\r\n\
+                   m=audio 5004 RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\n\
+                   m=audio 5004 RTP/AVP 98\r\nc=IN IP4 239.70.1.1/32\r\na=rtpmap:98 L24/48000/2\r\n\
+                   m=audio 5006 RTP/AVP 98\r\nc=IN IP4 239.69.1.1/32\r\na=rtpmap:98 L24/48000/2\r\n";
+        assert_eq!(
+            AnnouncedSession::parse(sdp),
+            Some(AnnouncedSession {
+                id: 1234,
+                name: "Redundant".to_owned(),
+                origin: "192.168.67.2".to_owned(),
+                destinations: vec![IpAddr::from([239, 69, 1, 1]), IpAddr::from([239, 70, 1, 1])],
+            })
+        );
+        assert_eq!(AnnouncedSession::parse("not a session description"), None);
+    }
+
+    #[test]
+    fn free_address_skips_taken_ones_and_wraps_around() {
+        let mut taken = BTreeSet::new();
+        assert_eq!(
+            free_multicast_address(&taken),
+            Some(IpAddr::from([239, 69, 67, 1]))
+        );
+        taken.extend([[239, 69, 67, 1], [239, 69, 67, 2]].map(IpAddr::from));
+        assert_eq!(
+            free_multicast_address(&taken),
+            Some(IpAddr::from([239, 69, 67, 3]))
+        );
+        taken
+            .extend((67..=255).flat_map(|p| (1..=255).map(move |j| IpAddr::from([239, 69, p, j]))));
+        assert_eq!(
+            free_multicast_address(&taken),
+            Some(IpAddr::from([239, 69, 0, 1]))
+        );
+        taken.extend((0..67).flat_map(|p| (1..=255).map(move |j| IpAddr::from([239, 69, p, j]))));
+        assert_eq!(free_multicast_address(&taken), None);
+    }
+
+    #[test]
+    fn conflicts_are_foreign_sessions_on_the_address_of_a_running_sender() {
+        let own = [
+            (1, IpAddr::from([239, 69, 67, 1])),
+            (2, IpAddr::from([239, 69, 67, 2])),
+        ];
+        let own_ids = BTreeSet::from([1, 2, 3]);
+        let announced = [
+            // our own announcements
+            session(1, &[[239, 69, 67, 1]]),
+            session(3, &[[239, 69, 67, 2]]),
+            // other senders
+            session(99, &[[239, 69, 67, 1]]),
+            session(98, &[[239, 69, 67, 5], [239, 70, 67, 1]]),
+        ];
+        let conflicts = address_conflicts(&own, &own_ids, &announced);
+        assert_eq!(
+            conflicts,
+            BTreeMap::from([(
+                1,
+                vec![AddressConflict {
+                    address: IpAddr::from([239, 69, 67, 1]),
+                    session_id: "99".to_owned(),
+                    name: "session 99".to_owned(),
+                    origin: "192.168.67.2".to_owned(),
+                }]
+            )])
+        );
+        assert!(address_conflicts(&own, &own_ids, &announced[..2]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sap_address_test {
+    use super::*;
+
+    #[derive(Clone)]
+    struct NoIo;
+
+    impl IoHandler for NoIo {
+        async fn vsc_started(
+            &self,
+            _: String,
+            _: Subsystem,
+            _: Clock,
+            _: DeviceConfig,
+            _: Routing,
+            _: DeviceMonitor,
+        ) -> IoHandlerResult<()> {
+            Ok(())
+        }
+
+        async fn vsc_stopped(&self) -> IoHandlerResult<()> {
+            Ok(())
+        }
+
+        async fn routing_changed(&self, _: Routing) -> IoHandlerResult<()> {
+            Ok(())
+        }
+
+        async fn sender_created(
+            &self,
+            _: String,
+            _: Subsystem,
+            _: SenderApi,
+            _: SenderConfig,
+            _: Clock,
+            _: Monitoring,
+        ) -> IoHandlerResult<()> {
+            Ok(())
+        }
+
+        async fn sender_updated(&self, _: SessionId) -> IoHandlerResult<()> {
+            Ok(())
+        }
+
+        async fn sender_deleted(&self, _: SessionId) -> IoHandlerResult<()> {
+            Ok(())
+        }
+
+        async fn receiver_created(
+            &self,
+            _: String,
+            _: Subsystem,
+            _: ReceiverApi,
+            _: ReceiverConfig,
+            _: Clock,
+            _: Monitoring,
+        ) -> IoHandlerResult<()> {
+            Ok(())
+        }
+
+        async fn receiver_updated(&mut self, _: SessionId) -> IoHandlerResult<()> {
+            Ok(())
+        }
+
+        async fn receiver_deleted(&mut self, _: SessionId) -> IoHandlerResult<()> {
+            Ok(())
+        }
+    }
+
+    /// A new sender gets a multicast address that no other sender announces via SAP, also when the other
+    /// session cannot be received (here: AM824, a format aes67-rs does not support).
+    #[tokio::test]
+    async fn new_sender_avoids_addresses_announced_via_sap() {
+        const APP_ID: &str = "address-test";
+        // receivable: the discovery publishes a receiver config for it
+        let receivable = "v=0\r\no=- 900 1 IN IP4 192.168.67.2\r\ns=Receivable\r\nt=0 0\r\n\
+                          m=audio 5004 RTP/AVP 98\r\nc=IN IP4 239.69.67.1/32\r\na=rtpmap:98 L24/48000/2\r\n\
+                          a=ptime:1\r\na=mediaclk:direct=0\r\na=ts-refclk:ptp=IEEE1588-2008:traceable\r\n";
+        // not receivable by aes67-rs, but its sender uses the address all the same
+        let unsupported = "v=0\r\no=- 901 1 IN IP4 192.168.67.3\r\ns=Unsupported\r\nt=0 0\r\n\
+                           m=audio 5004 RTP/AVP 97\r\nc=IN IP4 239.69.67.2/32\r\na=rtpmap:97 AM824/48000/2\r\n\
+                           a=ptime:1\r\na=mediaclk:direct=0\r\na=ts-refclk:ptp=IEEE1588-2008:traceable\r\n";
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(10))
+            .start_raw(async move |s: Subsystem| {
+                let mut config = worterbuch::Config::new(None).await.expect("config");
+                config.ws_endpoint = None;
+                config.tcp_endpoint = None;
+                config.unix_endpoint = None;
+                config.use_persistence = false;
+                let wb = worterbuch_client::local_client_wrapper(
+                    worterbuch::spawn_worterbuch(&s, config, None)
+                        .await
+                        .expect("worterbuch started"),
+                );
+                let api = ManagementAgentApi::new(&s, APP_ID.to_owned(), wb.clone(), NoIo);
+
+                // what SAP discovery stores for each received announcement
+                for (id, sdp) in [(900, receivable), (901, unsupported)] {
+                    let session = json!({
+                        "description": sdp,
+                        "timestamp": { "secs_since_epoch": 0, "nanos_since_epoch": 0 },
+                    });
+                    wb.set(
+                        topic!(APP_ID, "discovery", "sap", "primary", "192.168.67.2", id),
+                        session,
+                    )
+                    .await
+                    .expect("set");
+                }
+                // wait until the discovery has processed both announcements
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while wb
+                    .get::<SessionInfo>(topic!(APP_ID, "discovery", "sessions", 900, "config"))
+                    .await
+                    .expect("get")
+                    .is_none()
+                    || wb
+                        .get::<String>(topic!(APP_ID, "discovery", "sessions", 901))
+                        .await
+                        .expect("get")
+                        .is_none()
+                {
+                    assert!(Instant::now() < deadline, "announcements not processed");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+
+                let mut addresses = Vec::new();
+                for _ in 0..2 {
+                    let id = api.create_sender_config().await.expect("sender config");
+                    addresses.push(
+                        wb.get::<String>(topic!(
+                            APP_ID,
+                            "config",
+                            "tx",
+                            id,
+                            "destination",
+                            "primary",
+                            "ip"
+                        ))
+                        .await
+                        .expect("get"),
+                    );
+                }
+                done_tx.send(addresses).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+
+        let addresses = done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+        assert_eq!(
+            addresses,
+            [
+                Some("239.69.67.3".to_owned()),
+                Some("239.69.67.4".to_owned())
+            ]
         );
     }
 }
