@@ -174,7 +174,7 @@ impl StatsActor {
     async fn process_sender_state(&mut self, s: &SenderState) {
         match s {
             SenderState::Created { .. } => (),
-            SenderState::Renamed { .. } => (),
+            SenderState::Renamed { .. } | SenderState::Updated { .. } => (),
             SenderState::Destroyed { id } => {
                 // TODO
                 info!("sender destroyed: {id}");
@@ -193,6 +193,11 @@ impl StatsActor {
             } => {
                 self.rx_stats(id.to_owned())
                     .process(RxStats::Started((**config).clone(), address.to_owned()))
+                    .await;
+            }
+            ReceiverState::Updated { id, config, .. } => {
+                self.rx_stats(id.to_owned())
+                    .process(RxStats::Reconfigured((**config).clone()))
                     .await;
             }
             ReceiverState::Renamed { .. } => (),

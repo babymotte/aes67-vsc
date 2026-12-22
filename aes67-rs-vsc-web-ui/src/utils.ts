@@ -7,7 +7,7 @@ export function createWbSignal<T, V extends Value>(
   path: string,
   defaultValue: T,
   conversion?: [(to: T) => V, (from: V) => T],
-): [Accessor<T>, (newValue: T) => void] {
+): [Accessor<T>, (newValue: T) => Promise<void>] {
   const [value, setValue] = createSignal<T>(defaultValue);
 
   createEffect(() => {
@@ -28,11 +28,13 @@ export function createWbSignal<T, V extends Value>(
 
   return [
     value,
-    (newValue) =>
-      set(
+    // resolves once the server has stored the value
+    async (newValue) => {
+      await set(
         `${appName()}${path}`,
         conversion ? conversion[0](newValue) : (newValue as unknown as V),
-      ),
+      );
+    },
   ] as const;
 }
 

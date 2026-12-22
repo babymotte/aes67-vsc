@@ -411,6 +411,8 @@ struct VscApiActor<IOH: IoHandler> {
     groups_tx: watch::Sender<ChannelGroups>,
     /// The session descriptions of the announced senders
     announced: BTreeMap<SessionId, String>,
+    /// The announced senders with a secondary leg
+    redundant_announced: BTreeSet<SessionId>,
     /// What the NMOS node needs to know about the running virtual sound card
     nmos_runtime: watch::Sender<NmosRuntime>,
 }
@@ -473,6 +475,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             groups: None,
             groups_tx: watch::Sender::new(ChannelGroups::default()),
             announced: BTreeMap::new(),
+            redundant_announced: BTreeSet::new(),
             nmos_runtime,
         }
     }
@@ -872,6 +875,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         self.running_senders.clear();
         self.running_receivers.clear();
         self.announced.clear();
+        self.redundant_announced.clear();
 
         if let Err(e) = self.io_handler.vsc_stopped().await {
             warn!("Could not stop the audio device: {e}");
@@ -1117,6 +1121,15 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     async fn announce_session(&mut self, config: SenderConfig) -> Result<(), ManagementAgentError> {
         match self.session_info_from_sender_config(&config).await {
             Ok(info) => {
+                // a leg that went away would otherwise keep announcing the old description
+                if self.redundant_announced.contains(&config.id) && info.legs.secondary.is_none() {
+                    self.revoke_session(config.id).await?;
+                }
+                if info.legs.secondary.is_some() {
+                    self.redundant_announced.insert(config.id);
+                } else {
+                    self.redundant_announced.remove(&config.id);
+                }
                 let sdp = SessionDescription::from(&info).marshal();
                 self.discovery.announce_session(info).await?;
                 self.announced.insert(config.id, sdp);
@@ -1314,27 +1327,64 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         Ok(())
     }
 
+    /// Apply the stored configuration of sender `id` to it while it runs. Changes of its audio format
+    /// or packet time restart it. A sender that is not running picks up its configuration when it is
+    /// started.
     async fn update_sender(&mut self, id: SessionId) -> ManagementAgentResult<()> {
-        match &self.vsc_api {
-            None => return Err(VscApiError::NotRunning.into()),
-            Some(vsc_api) => {
-                let config = self.store().fetch_sender_config(id).await?;
-                vsc_api.update_sender(config).await?;
-                self.io_handler.sender_updated(id).await?;
+        let Some(vsc_api) = &self.vsc_api else {
+            return Err(VscApiError::NotRunning.into());
+        };
+        if !self.running_senders.contains(&id) {
+            return Ok(());
+        }
+        let config = self.store().fetch_sender_config(id).await?;
+        match vsc_api.update_sender(config.clone()).await {
+            Ok(()) => {
+                self.io_handler.sender_updated(config.clone()).await?;
+                // receivers learn about a change from the new version of the session description; a
+                // description that would come out the same (at the current version) is left alone
+                let unchanged = match self.session_info_from_sender_config(&config).await {
+                    Ok(info) => {
+                        self.announced.get(&id).map(String::as_str)
+                            == Some(SessionDescription::from(&info).marshal().as_str())
+                    }
+                    Err(_) => false,
+                };
+                if !unchanged {
+                    self.increment_session_version(&config).await?;
+                    self.announce_session(config).await?;
+                }
             }
+            Err(e) if e.restart_required() => {
+                info!("Restarting sender {id}: {e}");
+                self.delete_sender(id).await?;
+                self.create_sender(id).await?;
+            }
+            Err(e) => return Err(e.into()),
         }
 
         Ok(())
     }
 
+    /// Apply the stored configuration of receiver `id` to it while it runs. Changes of its audio
+    /// format restart it. A receiver that is not running picks up its configuration when it is
+    /// started.
     async fn update_receiver(&mut self, id: SessionId) -> ManagementAgentResult<()> {
-        match &self.vsc_api {
-            None => return Err(VscApiError::NotRunning.into()),
-            Some(vsc_api) => {
-                let config = self.store().fetch_receiver_config(id).await?;
-                vsc_api.update_receiver(config).await?;
-                self.io_handler.receiver_updated(id).await?;
+        let Some(vsc_api) = &self.vsc_api else {
+            return Err(VscApiError::NotRunning.into());
+        };
+        if !self.running_receivers.contains(&id) {
+            return Ok(());
+        }
+        let config = self.store().fetch_receiver_config(id).await?;
+        match vsc_api.update_receiver(config).await {
+            Ok(applied) => self.io_handler.receiver_updated(applied).await?,
+            Err(e) if e.restart_required() => {
+                info!("Restarting receiver {id}: {e}");
+                self.delete_receiver(id).await?;
+                self.create_receiver(id).await?;
             }
+            Err(e) => return Err(e.into()),
         }
 
         Ok(())
@@ -1351,6 +1401,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 self.running_senders.remove(&id);
                 info!("Revoking session {} …", id);
                 self.announced.remove(&id);
+                self.redundant_announced.remove(&id);
                 // TODO this needs to happen automatically whenever the sender stops, no matter what caused it (e.g. vsc shutdown)
                 self.revoke_session(id).await?;
                 info!("Destroying sender {} …", id);
@@ -1466,16 +1517,16 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         .await
         .map_err(text)?;
 
-        // senders cannot be changed while they run, so an activation restarts them
         let running = self.running_senders.contains(&id);
         if request.master_enable {
             if self.vsc_api.is_none() {
                 return Err("The VSC is not running".to_owned());
             }
             if running {
-                self.delete_sender(id).await.map_err(text)?;
+                self.update_sender(id).await.map_err(text)?;
+            } else {
+                self.create_sender(id).await.map_err(text)?;
             }
-            self.create_sender(id).await.map_err(text)?;
         } else if running {
             self.delete_sender(id).await.map_err(text)?;
         }
@@ -1629,16 +1680,18 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         .await
         .map_err(text)?;
 
-        // receivers cannot be changed while they run, so an activation restarts them
+        // a running receiver follows the new stream without interruption, unless its audio format
+        // changes, which restarts it
         let running = self.running_receivers.contains(&id);
         if request.master_enable {
             if self.vsc_api.is_none() {
                 return Err("The VSC is not running".to_owned());
             }
             if running {
-                self.delete_receiver(id).await.map_err(text)?;
+                self.update_receiver(id).await.map_err(text)?;
+            } else {
+                self.create_receiver(id).await.map_err(text)?;
             }
-            self.create_receiver(id).await.map_err(text)?;
         } else if running {
             self.delete_receiver(id).await.map_err(text)?;
         }
@@ -1926,7 +1979,11 @@ pub trait IoHandler: Clone + Send + Sync + 'static {
         monitoring: Monitoring,
     ) -> impl Future<Output = IoHandlerResult<()>> + Send;
 
-    fn sender_updated(&self, id: SessionId) -> impl Future<Output = IoHandlerResult<()>> + Send;
+    /// A running sender has a new configuration, with the same audio format and packet time.
+    fn sender_updated(
+        &self,
+        config: SenderConfig,
+    ) -> impl Future<Output = IoHandlerResult<()>> + Send;
 
     fn sender_deleted(&self, id: SessionId) -> impl Future<Output = IoHandlerResult<()>> + Send;
 
@@ -1940,9 +1997,12 @@ pub trait IoHandler: Clone + Send + Sync + 'static {
         monitoring: Monitoring,
     ) -> impl Future<Output = IoHandlerResult<()>> + Send;
 
+    /// A running receiver has a new configuration, with the same audio format. Its link offset is
+    /// shared with the configuration the receiver was created with, so a handler reading with that
+    /// follows the new link offset without doing anything.
     fn receiver_updated(
         &mut self,
-        id: SessionId,
+        config: ReceiverConfig,
     ) -> impl Future<Output = IoHandlerResult<()>> + Send;
 
     fn receiver_deleted(

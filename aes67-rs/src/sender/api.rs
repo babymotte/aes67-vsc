@@ -26,6 +26,8 @@ use tracing::{error, instrument};
 #[derive(Debug)]
 pub enum SenderApiMessage {
     Stop,
+    /// Apply a new configuration to the running sender, see [`super::SenderControl::update`].
+    Update(Box<super::SenderUpdate>),
 }
 
 #[derive(Debug, Clone)]

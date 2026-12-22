@@ -343,6 +343,9 @@ impl ObservabilityActor {
                 address,
             } => self.sender_created(id, label, config, address).await,
             SenderState::Renamed { id, label } => self.sender_renamed(id, label).await,
+            SenderState::Updated { id, config, label } => {
+                self.sender_updated(id, label, config).await
+            }
             SenderState::Destroyed { id } => self.sender_destroyed(id).await,
         }
     }
@@ -356,6 +359,9 @@ impl ObservabilityActor {
                 address,
             } => self.receiver_created(name, label, *config, address).await,
             ReceiverState::Renamed { id, label } => self.receiver_renamed(id, label).await,
+            ReceiverState::Updated { id, config, label } => {
+                self.receiver_updated(id, label, *config).await
+            }
             ReceiverState::Destroyed { id: name } => self.receiver_destroyed(name).await,
         }
     }
@@ -415,6 +421,29 @@ impl ObservabilityActor {
         self.publish_sender_label(&qualified_id, label).await;
     }
 
+    async fn sender_updated(&mut self, qualified_id: String, label: String, config: SenderConfig) {
+        let Some(data) = self.senders.get_mut(&qualified_id) else {
+            return;
+        };
+        if data.config.legs.is_redundant() != config.legs.is_redundant() {
+            data.stats.legs = config.legs.as_ref().map(|_| SenderLegStats {
+                up: true,
+                ..Default::default()
+            });
+        }
+        data.config = config.clone();
+        data.label = label.clone();
+        // legs that went away must not linger
+        self.wb
+            .pdelete_async(topic!(qualified_id, "config", "#"), true)
+            .await
+            .ok();
+        let prefix = topic!(qualified_id, "config", "");
+        self.published.retain(|key, _| !key.starts_with(&prefix));
+        self.publish_sender_config(&qualified_id, config).await;
+        self.publish_sender_label(&qualified_id, label).await;
+    }
+
     async fn sender_destroyed(&mut self, name: String) {
         self.senders.remove(&name);
         self.unpublish_sender(&name).await;
@@ -451,6 +480,30 @@ impl ObservabilityActor {
             return;
         };
         data.label = label.clone();
+        self.publish_receiver_label(&qualified_id, label).await;
+    }
+
+    async fn receiver_updated(
+        &mut self,
+        qualified_id: String,
+        label: String,
+        config: ReceiverConfig,
+    ) {
+        let Some(data) = self.receivers.get_mut(&qualified_id) else {
+            return;
+        };
+        if data.config.legs != config.legs {
+            // a different stream, its stats start over
+            data.stats.legs = config.legs.as_ref().map(|_| LegStats::default());
+        }
+        data.config = config.clone();
+        data.label = label.clone();
+        // legs that went away must not linger
+        self.wb
+            .pdelete_async(topic!(qualified_id, "config", "#"), true)
+            .await
+            .ok();
+        self.publish_receiver_config(&qualified_id, config).await;
         self.publish_receiver_label(&qualified_id, label).await;
     }
 
