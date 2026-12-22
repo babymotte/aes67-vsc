@@ -21,6 +21,7 @@ use aes67_rs::utils::prevent_deep_c_state;
 use aes67_rs_alsa_vsc::{aliases, config::AlsaOptions, device::AlsaBackend};
 use aes67_rs_vsc_io::handler::MatrixIoHandler;
 use aes67_rs_vsc_management_agent::{
+    ManagementAgentOptions,
     config::{AppConfig, Args},
     init_management_agent,
 };
@@ -86,6 +87,7 @@ async fn run(
         config.web_ui.port,
         args.data_dir,
         io_handler,
+        ManagementAgentOptions { nmos: true },
     )
     .await?;
 

@@ -1,0 +1,516 @@
+/*
+ *  Copyright (C) 2026 Michael Bachmann
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU Affero General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU Affero General Public License for more details.
+ *
+ *  You should have received a copy of the GNU Affero General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+//! The virtual sound card as an NMOS node (IS-04, IS-05), peer-to-peer without a registry.
+//!
+//! The node's description is built from the configuration in worterbuch and from what the API actor
+//! reports about running streams ([`NmosRuntime`]). It is rebuilt whenever either changes, and every few
+//! seconds to pick up new interface addresses. Activations go to the API actor, so they are serialized
+//! with requests from the web UI.
+//!
+//! Configuration, set on the web UI's Config page:
+//! - `config/nmos/enabled`: whether the node is published
+//! - `config/nmos/label`: its label, the host name by default
+//! - `config/nmos/interfaces`: the network interfaces it is advertised on, the audio interfaces by default
+//! - `config/nmos/seed`: the random seed resource ids are derived from, created on first use
+
+use crate::{ManagementAgentApi, config_store::ConfigStore, configured_streams, current_ipv4};
+use aes67_rs::{
+    formats::{SampleFormat, SessionId},
+    legs::Leg,
+    nic::find_nic_with_name,
+    receiver::config::PartialReceiverConfig,
+};
+use aes67_rs_nmos::{
+    BoxFuture, ConnectionBackend, NodeDescription,
+    connection::{AutoOr, ReceiverSetup, ReceiverTransportParams, SenderSetup},
+    description::{
+        ClockDescription, InterfaceDescription, LegDescription, ReceiverDescription,
+        ReceiverSource, SenderDescription,
+    },
+    ids,
+};
+use axum::Router;
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{select, sync::watch};
+use tosub::Subsystem;
+use tracing::{info, warn};
+use uuid::Uuid;
+use worterbuch_client::{Worterbuch, topic};
+
+/// How often the description is rebuilt even if nothing reported a change, e.g. to pick up new
+/// interface addresses.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// Changes arriving within this time are taken over together.
+const DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// What the API actor knows about the running virtual sound card that the configuration doesn't say.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct NmosRuntime {
+    pub running_senders: BTreeSet<SessionId>,
+    pub running_receivers: BTreeSet<SessionId>,
+    /// The session descriptions of the announced senders.
+    pub sdps: BTreeMap<SessionId, String>,
+    pub ptp: Option<PtpClock>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PtpClock {
+    pub gmid: [u8; 8],
+    pub locked: bool,
+}
+
+/// Start the NMOS node of application `app_id`, whose APIs are served on `http_port`. Returns the router
+/// serving them.
+pub(crate) fn start(
+    subsys: &Subsystem,
+    app_id: String,
+    wb: Worterbuch,
+    api: ManagementAgentApi,
+    http_port: u16,
+) -> Router {
+    let (tx, rx) = watch::channel(None);
+    let runtime = api.nmos_runtime();
+    let router = aes67_rs_nmos::start(subsys, rx, Arc::new(Backend { api }));
+    subsys.spawn("nmos-model", move |s: Subsystem| async move {
+        run(s, app_id, wb, runtime, http_port, tx).await
+    });
+    router
+}
+
+async fn run(
+    subsys: Subsystem,
+    app_id: String,
+    wb: Worterbuch,
+    mut runtime: watch::Receiver<NmosRuntime>,
+    http_port: u16,
+    tx: watch::Sender<Option<NodeDescription>>,
+) {
+    let seed = match seed(&wb, &app_id).await {
+        Ok(seed) => seed,
+        Err(e) => {
+            warn!("Could not load the NMOS node's seed, NMOS is not available: {e}");
+            return;
+        }
+    };
+    wb.set_async(topic!(app_id, "nmos", "supported"), true)
+        .await
+        .ok();
+    wb.set_async(topic!(app_id, "nmos", "nodeId"), ids::node_id(&seed))
+        .await
+        .ok();
+
+    let mut config_changes = match wb
+        .psubscribe_generic(
+            topic!(app_id, "config", "#"),
+            false,
+            true,
+            false,
+            Some(DEBOUNCE),
+        )
+        .await
+    {
+        Ok((rx, _)) => rx,
+        Err(e) => {
+            warn!("Could not follow configuration changes, NMOS is not available: {e}");
+            return;
+        }
+    };
+    let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        let rt = runtime.borrow_and_update().clone();
+        let description = describe(&wb, &app_id, seed, &rt, http_port).await;
+        let url = description
+            .as_ref()
+            .and_then(aes67_rs_nmos::model::base_url);
+        tx.send_if_modified(|current| {
+            if *current == description {
+                return false;
+            }
+            *current = description;
+            true
+        });
+        wb.set_async(topic!(app_id, "nmos", "url"), url).await.ok();
+
+        select! {
+            event = config_changes.recv() => if event.is_none() { break },
+            changed = runtime.changed() => if changed.is_err() { break },
+            _ = refresh.tick() => {},
+            _ = subsys.shutdown_requested() => break,
+        }
+        // take over changes that belong together, e.g. a sender's configuration written key by key
+        tokio::time::sleep(DEBOUNCE).await;
+        while config_changes.try_recv().is_ok() {}
+    }
+}
+
+/// The seed resource ids are derived from, created on first use.
+async fn seed(
+    wb: &Worterbuch,
+    app_id: &str,
+) -> Result<Uuid, worterbuch_client::error::ConnectionError> {
+    let key = topic!(app_id, "config", "nmos", "seed");
+    if let Some(seed) = wb
+        .get::<String>(key.clone())
+        .await?
+        .and_then(|it| Uuid::parse_str(&it).ok())
+    {
+        return Ok(seed);
+    }
+    let seed = Uuid::new_v4();
+    wb.set(key, seed.to_string()).await?;
+    info!("Created the NMOS node's seed {seed}.");
+    Ok(seed)
+}
+
+fn hostname() -> String {
+    let hostname = gethostname::gethostname().to_string_lossy().into_owned();
+    // the first label of a fully qualified name
+    hostname.split('.').next().unwrap_or("aes67-vsc").to_owned()
+}
+
+/// A non-empty string from worterbuch.
+async fn string(wb: &Worterbuch, key: String) -> Option<String> {
+    wb.get::<String>(key)
+        .await
+        .ok()
+        .flatten()
+        .filter(|it| !it.trim().is_empty())
+}
+
+/// The audio network interfaces, one per leg.
+async fn audio_nics(wb: &Worterbuch, app_id: &str) -> Vec<String> {
+    let mut nics = Vec::new();
+    if let Some(primary) = string(wb, topic!(app_id, "config", "audio", "nic", Leg::Primary)).await
+    {
+        nics.push(primary);
+        if let Some(secondary) =
+            string(wb, topic!(app_id, "config", "audio", "nic", Leg::Secondary)).await
+        {
+            nics.push(secondary);
+        }
+    }
+    nics
+}
+
+pub(crate) fn leg(index: usize) -> Leg {
+    if index == 0 {
+        Leg::Primary
+    } else {
+        Leg::Secondary
+    }
+}
+
+fn mac(nic: &str) -> Option<[u8; 6]> {
+    let mac = find_nic_with_name(nic).ok()?.mac?;
+    Some(mac.octets())
+}
+
+fn uuid_value(value: Option<String>) -> Option<Uuid> {
+    value.and_then(|it| Uuid::parse_str(&it).ok())
+}
+
+/// The node as it should be published, `None` if NMOS is disabled.
+async fn describe(
+    wb: &Worterbuch,
+    app_id: &str,
+    seed: Uuid,
+    runtime: &NmosRuntime,
+    http_port: u16,
+) -> Option<NodeDescription> {
+    let enabled = wb
+        .get::<bool>(topic!(app_id, "config", "nmos", "enabled"))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let hostname = hostname();
+    let label = string(wb, topic!(app_id, "config", "nmos", "label"))
+        .await
+        .unwrap_or_else(|| hostname.clone());
+
+    let audio_nics = audio_nics(wb, app_id).await;
+    let api_interfaces = wb
+        .get::<Vec<String>>(topic!(app_id, "config", "nmos", "interfaces"))
+        .await
+        .ok()
+        .flatten()
+        .map(|it| {
+            it.into_iter()
+                .filter(|nic| !nic.trim().is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|it| !it.is_empty())
+        .unwrap_or_else(|| audio_nics.clone());
+    let api_addresses = api_interfaces
+        .iter()
+        .filter_map(|nic| current_ipv4(nic))
+        .map(IpAddr::V4)
+        .collect();
+    let mut interface_names: Vec<&String> = audio_nics.iter().chain(&api_interfaces).collect();
+    interface_names.sort();
+    interface_names.dedup();
+    let interfaces = interface_names
+        .into_iter()
+        .map(|name| InterfaceDescription {
+            name: name.clone(),
+            mac: mac(name),
+        })
+        .collect();
+    let legs: Vec<LegDescription> = audio_nics
+        .iter()
+        .map(|nic| LegDescription {
+            interface: nic.clone(),
+            address: current_ipv4(nic).map(IpAddr::V4),
+        })
+        .collect();
+    let clock = match runtime.ptp {
+        Some(PtpClock { gmid, locked }) => ClockDescription::Ptp {
+            traceable: false,
+            gmid,
+            locked,
+        },
+        None => ClockDescription::Internal,
+    };
+
+    let store = ConfigStore::new(wb, app_id);
+    let mut senders = Vec::new();
+    for id in configured_streams(wb, topic!(app_id, "config", "tx"))
+        .await
+        .unwrap_or_default()
+    {
+        let Ok(config) = store.fetch_sender_config(id).await else {
+            continue;
+        };
+        let destinations = (0..legs.len())
+            .map(|i| {
+                config
+                    .legs
+                    .get(leg(i))
+                    .map(|it| (it.target.ip(), it.target.port()))
+            })
+            .collect();
+        senders.push(SenderDescription {
+            key: id,
+            label: config.label,
+            channel_labels: config.channel_labels,
+            sample_rate: config.audio_format.sample_rate,
+            bit_depth: bit_depth(config.audio_format.frame_format.sample_format),
+            destinations,
+            running: runtime.running_senders.contains(&id),
+            sdp: runtime.sdps.get(&id).cloned(),
+            receiver_id: uuid_value(
+                string(wb, topic!(app_id, "config", "tx", id, "nmos", "receiverId")).await,
+            ),
+        });
+    }
+
+    let mut receivers = Vec::new();
+    for id in configured_streams(wb, topic!(app_id, "config", "rx"))
+        .await
+        .unwrap_or_default()
+    {
+        let (label, channels, sources) = match store.fetch_receiver_config(id).await {
+            Ok(config) => {
+                let sources = (0..legs.len())
+                    .map(|i| {
+                        config.legs.get(leg(i)).map(|it| ReceiverSource {
+                            source_ip: Some(it.origin_ip),
+                            destination_ip: it.source.ip(),
+                            destination_port: it.source.port(),
+                        })
+                    })
+                    .collect();
+                (
+                    config.label,
+                    config.audio_format.frame_format.channels,
+                    sources,
+                )
+            }
+            // not configured completely yet, e.g. created without a session description: still a
+            // receiver a controller can connect
+            Err(_) => {
+                let label = string(wb, topic!(app_id, "config", "rx", id, "name"))
+                    .await
+                    .unwrap_or_else(|| id.to_string());
+                let channels = wb
+                    .get::<usize>(topic!(app_id, "config", "rx", id, "channels"))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(2);
+                (label, channels, vec![None; legs.len()])
+            }
+        };
+        receivers.push(ReceiverDescription {
+            key: id,
+            label,
+            channels,
+            sources,
+            running: runtime.running_receivers.contains(&id),
+            sender_id: uuid_value(
+                string(wb, topic!(app_id, "config", "rx", id, "nmos", "senderId")).await,
+            ),
+            sdp: string(
+                wb,
+                topic!(app_id, "config", "rx", id, "nmos", "transportFile"),
+            )
+            .await,
+        });
+    }
+
+    Some(NodeDescription {
+        seed,
+        label,
+        description: format!("AES67 virtual sound card ({app_id})"),
+        hostname,
+        http_port,
+        api_addresses,
+        api_interfaces,
+        clock,
+        interfaces,
+        legs,
+        senders,
+        receivers,
+    })
+}
+
+fn bit_depth(format: SampleFormat) -> u8 {
+    match format {
+        SampleFormat::L16 => 16,
+        SampleFormat::L24 => 24,
+    }
+}
+
+/// The transport parameters a session description gives each leg.
+pub(crate) fn sdp_transport_params(
+    sdp: &str,
+    legs: usize,
+) -> Result<Vec<ReceiverTransportParams>, String> {
+    let config = PartialReceiverConfig::from_sdp_content(sdp).map_err(|e| e.to_string())?;
+    let described = config
+        .legs
+        .ok_or_else(|| "the session description describes no stream".to_owned())?;
+    Ok((0..legs)
+        .filter_map(|i| described.get(leg(i)))
+        .map(|it| ReceiverTransportParams {
+            source_ip: Some(it.origin_ip),
+            multicast_ip: Some(it.source.ip()).filter(IpAddr::is_multicast),
+            interface_ip: AutoOr::Auto,
+            destination_port: AutoOr::Value(it.source.port()),
+            rtp_enabled: true,
+        })
+        .collect())
+}
+
+struct Backend {
+    api: ManagementAgentApi,
+}
+
+impl ConnectionBackend for Backend {
+    fn activate_sender(
+        &self,
+        key: SessionId,
+        request: SenderSetup,
+    ) -> BoxFuture<'_, Result<SenderSetup, String>> {
+        Box::pin(self.api.nmos_activate_sender(key, request))
+    }
+
+    fn activate_receiver(
+        &self,
+        key: SessionId,
+        request: ReceiverSetup,
+    ) -> BoxFuture<'_, Result<ReceiverSetup, String>> {
+        Box::pin(self.api.nmos_activate_receiver(key, request))
+    }
+
+    fn parse_receiver_sdp(
+        &self,
+        sdp: &str,
+        legs: usize,
+    ) -> Result<Vec<ReceiverTransportParams>, String> {
+        sdp_transport_params(sdp, legs)
+    }
+}
+
+/// Store which peer a stream was connected to through IS-05, or forget it.
+pub(crate) async fn store_peer(
+    wb: &Worterbuch,
+    key: String,
+    value: Option<impl ToString>,
+) -> Result<(), worterbuch_client::error::ConnectionError> {
+    match value {
+        Some(value) => wb.set(key, json!(value.to_string())).await,
+        None => wb.delete::<serde_json::Value>(key).await.map(|_| ()),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    const REDUNDANT: &str = "v=0
+o=- 345678 345979 IN IP4 10.0.1.2
+s=redundant
+t=0 0
+a=recvonly
+a=group:DUP primary secondary
+m=audio 5004 RTP/AVP 98
+c=IN IP4 239.69.22.33/32
+a=rtpmap:98 L24/48000/2
+a=ptime:1
+a=ts-refclk:ptp=IEEE1588-2008:00-11-22-FF-FE-33-44-55:0
+a=mediaclk:direct=0
+a=mid:primary
+m=audio 5006 RTP/AVP 98
+c=IN IP4 239.69.44.55/32
+a=rtpmap:98 L24/48000/2
+a=ptime:1
+a=ts-refclk:ptp=IEEE1588-2008:00-11-22-FF-FE-33-44-55:0
+a=mediaclk:direct=0
+a=mid:secondary
+";
+    const SINGLE: &str = include_str!("../../test/single.sdp");
+
+    #[test]
+    fn sdp_gives_transport_params_per_leg() {
+        let params = sdp_transport_params(SINGLE, 2).unwrap();
+        assert_eq!(params.len(), 1);
+        assert!(params[0].rtp_enabled);
+        assert!(params[0].source_ip.is_some());
+
+        let params = sdp_transport_params(REDUNDANT, 2).unwrap();
+        assert_eq!(params.len(), 2);
+        assert_ne!(params[0].multicast_ip, params[1].multicast_ip);
+
+        let params = sdp_transport_params(REDUNDANT, 1).unwrap();
+        assert_eq!(params.len(), 1);
+
+        assert!(sdp_transport_params("garbage", 1).is_err());
+    }
+}

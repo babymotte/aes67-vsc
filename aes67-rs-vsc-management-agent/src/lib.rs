@@ -17,16 +17,19 @@
 
 mod autostart;
 pub mod config;
+mod config_store;
 pub mod device;
 pub mod error;
 pub mod groups;
 pub mod multicast_addr_pool;
 mod netinf_watcher;
+mod nmos;
 mod rest;
 pub mod routing;
 
 use crate::{
     autostart::{Autostart, Decision},
+    config_store::ConfigStore,
     device::DeviceMonitor,
     error::{IoHandlerResult, ManagementAgentError, ManagementAgentResult},
     groups::ChannelGroups,
@@ -38,9 +41,9 @@ use crate::{
     routing::{DeviceConfig, ReceiverChannel, Routing},
 };
 use aes67_rs::{
-    config::{Config, PtpMode, adjust_labels_for_channel_count},
-    error::{ConfigError, VscApiError, VscApiResult},
-    formats::{AudioFormat, FrameFormat, Seconds, Session, SessionId},
+    config::{Config, PtpMode},
+    error::{ConfigError, VscApiError},
+    formats::{Session, SessionId},
     legs::{Leg, Legs},
     monitoring::{Monitoring, MonitoringBackend},
     nic::find_nic_with_name,
@@ -58,13 +61,15 @@ use aes67_rs::{
     vsc::VirtualSoundCardApi,
 };
 use aes67_rs_discovery::{DiscoveryApi, start_discovery};
+use aes67_rs_nmos::connection::{AUTO_PORT, AutoOr, ReceiverSetup, SenderSetup};
 use axum::routing::{get, post};
 use axum_server::Handle;
 use miette::{Context, IntoDiagnostic, Result};
-use serde::de::DeserializeOwned;
+use nmos::{NmosRuntime, PtpClock};
+use sdp::SessionDescription;
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     time::{Duration, Instant},
@@ -121,6 +126,23 @@ enum VscApiMessage {
         Option<ChannelGroups>,
         oneshot::Sender<ManagementAgentResult<()>>,
     ),
+    NmosActivateSender(
+        SessionId,
+        SenderSetup,
+        oneshot::Sender<Result<SenderSetup, String>>,
+    ),
+    NmosActivateReceiver(
+        SessionId,
+        ReceiverSetup,
+        oneshot::Sender<Result<ReceiverSetup, String>>,
+    ),
+}
+
+/// Optional features of the management agent, which an application turns on.
+#[derive(Debug, Clone, Default)]
+pub struct ManagementAgentOptions {
+    /// Publish the virtual sound card as an NMOS node (IS-04, IS-05), see the web UI's Config page.
+    pub nmos: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -139,6 +161,7 @@ pub enum SdpSource {
 #[derive(Clone)]
 pub struct ManagementAgentApi {
     api_tx: mpsc::Sender<VscApiMessage>,
+    nmos_runtime: watch::Receiver<NmosRuntime>,
 }
 
 impl ManagementAgentApi {
@@ -149,6 +172,7 @@ impl ManagementAgentApi {
         io_handler: impl IoHandler + 'static,
     ) -> Self {
         let (api_tx, api_rx) = mpsc::channel(1);
+        let (nmos_tx, nmos_runtime) = watch::channel(NmosRuntime::default());
 
         let discovery = start_discovery(subsys, app_id.clone(), wb.clone());
 
@@ -156,11 +180,46 @@ impl ManagementAgentApi {
         let wbc = wb.clone();
         let discc = discovery.clone();
         subsys.spawn("api", |s| async move {
-            let api_actor = VscApiActor::new(s, app_idc, api_rx, wbc, io_handler, discc);
+            let api_actor = VscApiActor::new(s, app_idc, api_rx, wbc, io_handler, discc, nmos_tx);
             api_actor.run().await
         });
 
-        Self { api_tx }
+        Self {
+            api_tx,
+            nmos_runtime,
+        }
+    }
+
+    pub(crate) fn nmos_runtime(&self) -> watch::Receiver<NmosRuntime> {
+        self.nmos_runtime.clone()
+    }
+
+    /// Carry out an IS-05 activation of sender `id`.
+    pub(crate) async fn nmos_activate_sender(
+        &self,
+        id: SessionId,
+        request: SenderSetup,
+    ) -> Result<SenderSetup, String> {
+        let (tx, rx) = oneshot::channel();
+        self.api_tx
+            .send(VscApiMessage::NmosActivateSender(id, request, tx))
+            .await
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())?
+    }
+
+    /// Carry out an IS-05 activation of receiver `id`.
+    pub(crate) async fn nmos_activate_receiver(
+        &self,
+        id: SessionId,
+        request: ReceiverSetup,
+    ) -> Result<ReceiverSetup, String> {
+        let (tx, rx) = oneshot::channel();
+        self.api_tx
+            .send(VscApiMessage::NmosActivateReceiver(id, request, tx))
+            .await
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())?
     }
 
     pub async fn start_vsc(&self) -> ManagementAgentResult<()> {
@@ -350,6 +409,10 @@ struct VscApiActor<IOH: IoHandler> {
     groups: Option<ChannelGroups>,
     /// The channel groups in effect, for the audio device
     groups_tx: watch::Sender<ChannelGroups>,
+    /// The session descriptions of the announced senders
+    announced: BTreeMap<SessionId, String>,
+    /// What the NMOS node needs to know about the running virtual sound card
+    nmos_runtime: watch::Sender<NmosRuntime>,
 }
 
 /// A running virtual sound card: its clock, streams and monitoring run in `subsys`, so stopping it
@@ -388,6 +451,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         wb: Worterbuch,
         io_handler: IOH,
         discovery: DiscoveryApi,
+        nmos_runtime: watch::Sender<NmosRuntime>,
     ) -> Self {
         Self {
             subsys,
@@ -408,7 +472,13 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             routing: Routing::default(),
             groups: None,
             groups_tx: watch::Sender::new(ChannelGroups::default()),
+            announced: BTreeMap::new(),
+            nmos_runtime,
         }
+    }
+
+    fn store(&self) -> ConfigStore<'_> {
+        ConfigStore::new(&self.wb, &self.app_id)
     }
 
     async fn run(mut self) -> Result<()> {
@@ -431,9 +501,37 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 },
                 _ = self.subsys.shutdown_requested() => break,
             }
+            self.publish_nmos_runtime();
         }
 
         Ok(())
+    }
+
+    /// Tell the NMOS node about running streams and the clock, if anything changed.
+    fn publish_nmos_runtime(&self) {
+        let ptp = self
+            .ptp_status
+            .as_ref()
+            .and_then(|status| match &*status.borrow() {
+                PtpStatus::Available(info) => Some(PtpClock {
+                    gmid: info.grandmaster_identity.0,
+                    locked: info.gm_present,
+                }),
+                _ => None,
+            });
+        let runtime = NmosRuntime {
+            running_senders: self.running_senders.clone(),
+            running_receivers: self.running_receivers.clone(),
+            sdps: self.announced.clone(),
+            ptp,
+        };
+        self.nmos_runtime.send_if_modified(|current| {
+            if *current == runtime {
+                return false;
+            }
+            *current = runtime;
+            true
+        });
     }
 
     async fn process_api_message(&mut self, msg: VscApiMessage) -> Result<()> {
@@ -482,6 +580,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             }
             VscApiMessage::SetGroups(groups, tx) => {
                 let _ = tx.send(self.set_groups(groups).await);
+            }
+            VscApiMessage::NmosActivateSender(id, request, tx) => {
+                let _ = tx.send(self.nmos_activate_sender(id, request).await);
+            }
+            VscApiMessage::NmosActivateReceiver(id, request, tx) => {
+                let _ = tx.send(self.nmos_activate_receiver(id, request).await);
             }
         };
 
@@ -756,6 +860,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         }
         self.running_senders.clear();
         self.running_receivers.clear();
+        self.announced.clear();
 
         if let Err(e) = self.io_handler.vsc_stopped().await {
             warn!("Could not stop the audio device: {e}");
@@ -861,7 +966,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     }
 
     async fn reannounce_session(&mut self, id: SessionId) -> ManagementAgentResult<()> {
-        let config = self.fetch_sender_config(id).await?;
+        let config = self.store().fetch_sender_config(id).await?;
         self.increment_session_version(&config).await?;
         self.announce_session(config).await?;
         Ok(())
@@ -903,7 +1008,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             config.legs = Some(legs);
         }
 
-        self.publish_sender_config(id, &config).await?;
+        self.store().publish_sender_config(id, &config).await?;
 
         Ok(id)
     }
@@ -939,7 +1044,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         let id = self.next_id(false);
 
-        self.publish_receiver_config(id, &config).await?;
+        self.store().publish_receiver_config(id, &config).await?;
 
         Ok(id)
     }
@@ -968,7 +1073,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         match &self.vsc_api {
             None => return Err(VscApiError::NotRunning.into()),
             Some(vsc_api) => {
-                let config = self.fetch_sender_config(id).await?;
+                let config = self.store().fetch_sender_config(id).await?;
                 let channels = config.audio_format.frame_format.channels;
                 self.increment_session_version(&config).await?;
                 let (api, monitoring, clock) = vsc_api.create_sender(config.clone()).await?;
@@ -1001,7 +1106,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     async fn announce_session(&mut self, config: SenderConfig) -> Result<(), ManagementAgentError> {
         match self.session_info_from_sender_config(&config).await {
             Ok(info) => {
+                let sdp = SessionDescription::from(&info).marshal();
                 self.discovery.announce_session(info).await?;
+                self.announced.insert(config.id, sdp);
             }
             Err(e) => {
                 warn!("Could not create session info from sender config: {}", e);
@@ -1019,7 +1126,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         match &self.vsc_api {
             None => return Err(VscApiError::NotRunning.into()),
             Some(vsc_api) => {
-                let config = self.fetch_receiver_config(id).await?;
+                let config = self.store().fetch_receiver_config(id).await?;
                 let channels = config.audio_format.frame_format.channels;
                 let (api, monitoring, clock) = vsc_api.create_receiver(config.clone()).await?;
                 if let Err(e) = self
@@ -1200,7 +1307,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         match &self.vsc_api {
             None => return Err(VscApiError::NotRunning.into()),
             Some(vsc_api) => {
-                let config = self.fetch_sender_config(id).await?;
+                let config = self.store().fetch_sender_config(id).await?;
                 vsc_api.update_sender(config).await?;
                 self.io_handler.sender_updated(id).await?;
             }
@@ -1213,7 +1320,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         match &self.vsc_api {
             None => return Err(VscApiError::NotRunning.into()),
             Some(vsc_api) => {
-                let config = self.fetch_receiver_config(id).await?;
+                let config = self.store().fetch_receiver_config(id).await?;
                 vsc_api.update_receiver(config).await?;
                 self.io_handler.receiver_updated(id).await?;
             }
@@ -1232,6 +1339,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 self.io_handler.sender_deleted(id).await?;
                 self.running_senders.remove(&id);
                 info!("Revoking session {} …", id);
+                self.announced.remove(&id);
                 // TODO this needs to happen automatically whenever the sender stops, no matter what caused it (e.g. vsc shutdown)
                 self.revoke_session(id).await?;
                 info!("Destroying sender {} …", id);
@@ -1276,446 +1384,261 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         Ok(())
     }
 
-    async fn publish_sender_config(
-        &self,
+    /// Carry out an IS-05 activation of sender `id`: store its destinations, then start, restart or stop
+    /// it. Returns the setup it has afterwards.
+    async fn nmos_activate_sender(
+        &mut self,
         id: SessionId,
-        config: &PartialSenderConfig,
-    ) -> VscApiResult<()> {
-        self.wb
-            .set_async(topic!(self.app_id, "config", "tx", id, "autostart"), false)
-            .await?;
-
-        if let Some(label) = &config.label {
-            self.wb
-                .set_async(topic!(self.app_id, "config", "tx", id, "name"), label)
-                .await?;
+        request: SenderSetup,
+    ) -> Result<SenderSetup, String> {
+        let result = self.do_nmos_activate_sender(id, request).await;
+        if let Err(e) = &result {
+            warn!("IS-05 activation of sender {id} failed: {e}");
         }
+        result
+    }
 
-        if let Some(audio_format) = &config.audio_format {
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "tx", id, "channels"),
-                    audio_format.frame_format.channels,
-                )
-                .await?;
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "tx", id, "sampleFormat"),
-                    audio_format.frame_format.sample_format,
-                )
-                .await?;
-        }
-        if let Some(legs) = &config.legs {
-            for (leg, SenderLeg { target }) in legs.iter() {
-                // IP was already set while finding a free multicast address
-                self.wb
-                    .set_async(
-                        topic!(self.app_id, "config", "tx", id, "destination", leg, "port"),
-                        target.port(),
-                    )
-                    .await?;
+    async fn do_nmos_activate_sender(
+        &mut self,
+        id: SessionId,
+        mut request: SenderSetup,
+    ) -> Result<SenderSetup, String> {
+        let mut assigned: Vec<IpAddr> = Vec::new();
+        for (i, params) in request.transport_params.iter_mut().enumerate() {
+            let leg = nmos::leg(i);
+            let nic = self.audio_nic_name(leg).await.map_err(text)?;
+            params.source_ip = nic.as_deref().and_then(current_ipv4).map(IpAddr::V4).into();
+            params.source_port = AutoOr::Value(AUTO_PORT);
+            let ip_key = topic!(self.app_id, "config", "tx", id, "destination", leg, "ip");
+            if !params.rtp_enabled {
+                match leg {
+                    // without a destination on the primary network there is no sender
+                    Leg::Primary if request.master_enable => {
+                        return Err("VSC senders always send on their primary network".to_owned());
+                    }
+                    Leg::Primary => {}
+                    Leg::Secondary => self.wb.set(ip_key, "").await.map_err(text)?,
+                }
+                continue;
             }
-        }
-        if let Some(packet_time) = &config.packet_time {
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "tx", id, "packetTime"),
-                    packet_time,
-                )
-                .await?;
-        }
-        if let Some(payload_type) = &config.payload_type {
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "tx", id, "payloadType"),
-                    payload_type,
-                )
-                .await?;
-        }
-        self.wb
-            .set_async(
-                topic!(self.app_id, "config", "tx", id, "channelLabels"),
-                &config.channel_labels,
-            )
-            .await?;
-        self.wb
-            .set_async(
-                topic!(self.app_id, "config", "tx", id, "session", "version"),
-                &config.version,
-            )
-            .await?;
-        if let Some(rtcp) = config.rtcp {
-            self.wb
-                .set_async(topic!(self.app_id, "config", "tx", id, "rtcp"), rtcp)
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn fetch_sender_config(&self, id: SessionId) -> VscApiResult<SenderConfig> {
-        let label = self
-            .config_param(
-                topic!(self.app_id, "config", "tx", id, "name"),
-                "sender name not configured",
-            )
-            .await
-            .unwrap_or_else(|_| id.to_string());
-
-        let channels = self
-            .config_param(
-                topic!(self.app_id, "config", "tx", id, "channels"),
-                "sender channels not configured",
-            )
-            .await?;
-
-        let mut channel_labels = self
-            .wb
-            .get(topic!(self.app_id, "config", "tx", id, "channelLabels"))
-            .await?
-            .unwrap_or_else(|| Vec::with_capacity(channels));
-        adjust_labels_for_channel_count(channels, &mut channel_labels);
-
-        let sample_rate = self
-            .config_param(
-                topic!(self.app_id, "config", "audio", "sampleRate"),
-                "audio sample rate not configured",
-            )
-            .await?;
-        let sample_format = self
-            .config_param(
-                topic!(self.app_id, "config", "tx", id, "sampleFormat"),
-                "sender sample format not configured",
-            )
-            .await?;
-
-        let frame_format = FrameFormat {
-            channels,
-            sample_format,
-        };
-        let audio_format = AudioFormat {
-            sample_rate,
-            frame_format,
-        };
-        let legs = Legs {
-            primary: self.fetch_sender_leg(id, Leg::Primary).await?.ok_or(
-                VscApiError::SenderConfigIncomplete("sender destination not configured"),
-            )?,
-            secondary: self.fetch_sender_leg(id, Leg::Secondary).await?,
-        };
-        let payload_type = self
-            .config_param(
-                topic!(self.app_id, "config", "tx", id, "payloadType"),
-                "sender payload type not configured",
-            )
-            .await?;
-        let packet_time = self
-            .config_param(
-                topic!(self.app_id, "config", "tx", id, "packetTime"),
-                "sender packet time not configured",
-            )
-            .await?;
-
-        let rtcp = self
-            .wb
-            .get(topic!(self.app_id, "config", "tx", id, "rtcp"))
-            .await?
-            .unwrap_or(false);
-
-        Ok(SenderConfig {
-            id,
-            label,
-            audio_format,
-            legs,
-            payload_type,
-            channel_labels,
-            packet_time,
-            rtcp,
-        })
-    }
-
-    async fn publish_receiver_config(
-        &self,
-        id: SessionId,
-        config: &PartialReceiverConfig,
-    ) -> VscApiResult<()> {
-        self.wb
-            .set_async(topic!(self.app_id, "config", "rx", id, "autostart"), false)
-            .await?;
-
-        if let Some(label) = &config.label {
-            self.wb
-                .set_async(topic!(self.app_id, "config", "rx", id, "name"), label)
-                .await?;
-        }
-
-        if let Some(audio_format) = &config.audio_format {
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "sampleRate"),
-                    audio_format.sample_rate,
-                )
-                .await?;
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "channels"),
-                    audio_format.frame_format.channels,
-                )
-                .await?;
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "sampleFormat"),
-                    audio_format.frame_format.sample_format,
-                )
-                .await?;
-        }
-        if let Some(legs) = &config.legs {
-            for (
-                leg,
-                ReceiverLeg {
-                    source,
-                    origin_ip,
-                    rtcp_port,
+            let ip = match params.destination_ip {
+                AutoOr::Value(ip) => {
+                    self.wb.set(ip_key, ip.to_string()).await.map_err(text)?;
+                    ip
+                }
+                AutoOr::Auto => match self.store().fetch_sender_leg(id, leg).await.map_err(text)? {
+                    Some(current) => current.target.ip(),
+                    None => self
+                        .get_free_multicast_address(id, leg, &assigned)
+                        .await
+                        .map_err(text)?
+                        .ok_or_else(|| "No multicast address is free".to_owned())?,
                 },
-            ) in legs.iter()
-            {
-                self.wb
-                    .set_async(
-                        topic!(self.app_id, "config", "rx", id, "source", leg, "ip"),
-                        source.ip().to_string(),
-                    )
-                    .await?;
-                self.wb
-                    .set_async(
-                        topic!(self.app_id, "config", "rx", id, "source", leg, "port"),
-                        source.port(),
-                    )
-                    .await?;
-                self.wb
-                    .set_async(
-                        topic!(self.app_id, "config", "rx", id, "source", leg, "origin"),
-                        origin_ip.to_string(),
-                    )
-                    .await?;
-                let rtcp_port_key =
-                    topic!(self.app_id, "config", "rx", id, "source", leg, "rtcpPort");
-                match rtcp_port {
-                    Some(port) => self.wb.set_async(rtcp_port_key, port).await?,
-                    None => self.wb.delete_async(rtcp_port_key).await?,
-                };
+            };
+            assigned.push(ip);
+            let port = params.destination_port.or(AUTO_PORT);
+            self.wb
+                .set(
+                    topic!(self.app_id, "config", "tx", id, "destination", leg, "port"),
+                    port,
+                )
+                .await
+                .map_err(text)?;
+            params.destination_ip = AutoOr::Value(ip);
+            params.destination_port = AutoOr::Value(port);
+        }
+        nmos::store_peer(
+            &self.wb,
+            topic!(self.app_id, "config", "tx", id, "nmos", "receiverId"),
+            request.receiver_id,
+        )
+        .await
+        .map_err(text)?;
+
+        // senders cannot be changed while they run, so an activation restarts them
+        let running = self.running_senders.contains(&id);
+        if request.master_enable {
+            if self.vsc_api.is_none() {
+                return Err("The VSC is not running".to_owned());
             }
-        }
-        if let Some(link_offset) = &config.link_offset {
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "linkOffset"),
-                    link_offset,
-                )
-                .await?;
-        }
-        if let Some(rtp_offset) = &config.rtp_offset {
-            self.wb
-                .set_async(
-                    topic!(self.app_id, "config", "rx", id, "rtpOffset"),
-                    rtp_offset,
-                )
-                .await?;
+            if running {
+                self.delete_sender(id).await.map_err(text)?;
+            }
+            self.create_sender(id).await.map_err(text)?;
+        } else if running {
+            self.delete_sender(id).await.map_err(text)?;
         }
         self.wb
-            .set_async(
-                topic!(self.app_id, "config", "rx", id, "channelLabels"),
-                &config.channel_labels,
-            )
-            .await?;
-        if let Some(rtcp) = config.rtcp {
-            self.wb
-                .set_async(topic!(self.app_id, "config", "rx", id, "rtcp"), rtcp)
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn fetch_receiver_config(&self, id: SessionId) -> VscApiResult<ReceiverConfig> {
-        let label = self
-            .config_param(
-                topic!(self.app_id, "config", "rx", id, "name"),
-                "receiver name not configured",
+            .set(
+                topic!(self.app_id, "config", "tx", id, "autostart"),
+                request.master_enable,
             )
             .await
-            .unwrap_or_else(|_| id.to_string());
+            .map_err(text)?;
+        Ok(request)
+    }
 
-        let channels = self
-            .config_param(
-                topic!(self.app_id, "config", "rx", id, "channels"),
-                "receiver channels not configured",
-            )
-            .await?;
-        // receivers configured by hand have no sample rate of their own and run at the VSC's
-        let sample_rate = match self
-            .wb
-            .get(topic!(self.app_id, "config", "rx", id, "sampleRate"))
-            .await?
-        {
-            Some(sample_rate) => sample_rate,
-            None => {
-                self.config_param(
-                    topic!(self.app_id, "config", "audio", "sampleRate"),
-                    "audio sample rate not configured",
-                )
-                .await?
+    /// Carry out an IS-05 activation of receiver `id`: configure it from the session description and the
+    /// transport parameters, then start, restart or stop it. Returns the setup it has afterwards.
+    async fn nmos_activate_receiver(
+        &mut self,
+        id: SessionId,
+        request: ReceiverSetup,
+    ) -> Result<ReceiverSetup, String> {
+        let result = self.do_nmos_activate_receiver(id, request).await;
+        if let Err(e) = &result {
+            warn!("IS-05 activation of receiver {id} failed: {e}");
+        }
+        result
+    }
+
+    async fn do_nmos_activate_receiver(
+        &mut self,
+        id: SessionId,
+        mut request: ReceiverSetup,
+    ) -> Result<ReceiverSetup, String> {
+        let sdp = request.transport_file.data.clone();
+        let mut config = match &sdp {
+            Some(sdp) => {
+                let mut config = PartialReceiverConfig::from_sdp_content(sdp).map_err(text)?;
+                // the receiver's name and link offset are the user's
+                config.label = None;
+                config.link_offset = None;
+                config
             }
-        };
-        let sample_format = self
-            .config_param(
-                topic!(self.app_id, "config", "rx", id, "sampleFormat"),
-                "receiver sample format not configured",
-            )
-            .await?;
-
-        let frame_format = FrameFormat {
-            channels,
-            sample_format,
-        };
-        let audio_format = AudioFormat {
-            sample_rate,
-            frame_format,
-        };
-        let channel_labels = self
-            .config_param(
-                topic!(self.app_id, "config", "rx", id, "channelLabels"),
-                "receiver channel labels not configured",
-            )
-            .await?;
-
-        let delay_calculation_interval = self
-            .wb
-            .get::<Seconds>(topic!(self.app_id, "config", "delayCalculationInterval"))
-            .await?;
-
-        let link_offset = self
-            .config_param(
-                topic!(self.app_id, "config", "rx", id, "linkOffset"),
-                "receiver link offset not configured",
-            )
-            .await?;
-
-        let rtp_offset = self
-            .config_param(
-                topic!(self.app_id, "config", "rx", id, "rtpOffset"),
-                "receiver rtp offset not configured",
-            )
-            .await?;
-
-        let rtcp = self
-            .wb
-            .get(topic!(self.app_id, "config", "rx", id, "rtcp"))
-            .await?
-            .unwrap_or(false);
-
-        let config = ReceiverConfig {
-            id,
-            audio_format,
-            channel_labels,
-            delay_calculation_interval,
-            label,
-            link_offset,
-            rtp_offset,
-            rtcp,
-            legs: Legs {
-                primary: self.fetch_receiver_leg(id, Leg::Primary).await?.ok_or(
-                    VscApiError::ReceiverConfigIncomplete("receiver source not configured"),
-                )?,
-                secondary: self.fetch_receiver_leg(id, Leg::Secondary).await?,
+            None => PartialReceiverConfig {
+                label: None,
+                audio_format: None,
+                legs: None,
+                link_offset: None,
+                rtp_offset: None,
+                channel_labels: self
+                    .wb
+                    .get(topic!(self.app_id, "config", "rx", id, "channelLabels"))
+                    .await
+                    .map_err(text)?
+                    .unwrap_or_default(),
+                rtcp: None,
             },
         };
-        Ok(config)
-    }
+        let described = config.legs.take();
 
-    /// One leg of a sender, `None` if no destination IP is configured for it.
-    async fn fetch_sender_leg(&self, id: SessionId, leg: Leg) -> VscApiResult<Option<SenderLeg>> {
-        let Some(ip) = self
-            .wb
-            .get::<String>(topic!(
-                self.app_id,
-                "config",
-                "tx",
-                id,
-                "destination",
-                leg,
-                "ip"
-            ))
-            .await?
-            .filter(|it| !it.trim().is_empty())
-        else {
-            return Ok(None);
-        };
-        let port = self
-            .config_param(
-                topic!(self.app_id, "config", "tx", id, "destination", leg, "port"),
-                "sender destination port not configured",
-            )
-            .await?;
-        Ok(Some(SenderLeg {
-            target: SocketAddr::new(ip.parse()?, port),
-        }))
-    }
+        let mut legs: [Option<ReceiverLeg>; 2] = [None, None];
+        for (i, params) in request.transport_params.iter_mut().enumerate().take(2) {
+            let leg = nmos::leg(i);
+            let own = self
+                .audio_nic_name(leg)
+                .await
+                .map_err(text)?
+                .as_deref()
+                .and_then(current_ipv4)
+                .map(IpAddr::V4);
+            if let Some(own) = own {
+                params.interface_ip = AutoOr::Value(own);
+            }
+            if !params.rtp_enabled {
+                continue;
+            }
+            let current = self
+                .store()
+                .fetch_receiver_leg(id, leg)
+                .await
+                .ok()
+                .flatten();
+            let from_sdp = described.as_ref().and_then(|it| it.get(leg)).cloned();
+            let destination = params
+                .multicast_ip
+                .or(own)
+                .ok_or_else(|| format!("There is no address to receive on on the {leg} network"))?;
+            let port = params.destination_port.or(AUTO_PORT);
+            let origin_ip = params
+                .source_ip
+                .or(from_sdp.as_ref().map(|it| it.origin_ip))
+                .or(current.as_ref().map(|it| it.origin_ip))
+                .ok_or_else(|| {
+                    "source_ip is needed: VSC receivers only accept packets from their sender"
+                        .to_owned()
+                })?;
+            let rtcp_port = match &from_sdp {
+                Some(it) => it.rtcp_port,
+                None => current.and_then(|it| it.rtcp_port),
+            };
+            legs[i] = Some(ReceiverLeg {
+                source: SocketAddr::new(destination, port),
+                origin_ip,
+                rtcp_port,
+            });
+            params.source_ip = Some(origin_ip);
+            params.destination_port = AutoOr::Value(port);
+        }
+        let [primary, secondary] = legs;
+        match primary {
+            Some(primary) => {
+                if secondary.is_none() {
+                    self.wb
+                        .set(
+                            topic!(
+                                self.app_id,
+                                "config",
+                                "rx",
+                                id,
+                                "source",
+                                Leg::Secondary,
+                                "ip"
+                            ),
+                            "",
+                        )
+                        .await
+                        .map_err(text)?;
+                }
+                config.legs = Some(Legs { primary, secondary });
+            }
+            None if request.master_enable => {
+                return Err("VSC receivers always receive on their primary network".to_owned());
+            }
+            None => {}
+        }
 
-    /// One leg of a receiver, `None` if no source IP is configured for it.
-    async fn fetch_receiver_leg(
-        &self,
-        id: SessionId,
-        leg: Leg,
-    ) -> VscApiResult<Option<ReceiverLeg>> {
-        let Some(ip) = self
-            .wb
-            .get::<String>(topic!(self.app_id, "config", "rx", id, "source", leg, "ip"))
-            .await?
-            .filter(|it| !it.trim().is_empty())
-        else {
-            return Ok(None);
-        };
-        let port = self
-            .config_param(
-                topic!(self.app_id, "config", "rx", id, "source", leg, "port"),
-                "receiver source port not configured",
-            )
-            .await?;
-        let origin_ip = self
-            .config_param::<String>(
-                topic!(self.app_id, "config", "rx", id, "source", leg, "origin"),
-                "receiver origin IP not configured",
-            )
-            .await?
-            .parse()?;
-        let rtcp_port = self
-            .wb
-            .get(topic!(
-                self.app_id,
-                "config",
-                "rx",
-                id,
-                "source",
-                leg,
-                "rtcpPort"
-            ))
-            .await?;
-        Ok(Some(ReceiverLeg {
-            source: SocketAddr::new(ip.parse()?, port),
-            origin_ip,
-            rtcp_port,
-        }))
-    }
+        self.store()
+            .publish_receiver_config(id, &config)
+            .await
+            .map_err(text)?;
+        nmos::store_peer(
+            &self.wb,
+            topic!(self.app_id, "config", "rx", id, "nmos", "senderId"),
+            request.sender_id,
+        )
+        .await
+        .map_err(text)?;
+        nmos::store_peer(
+            &self.wb,
+            topic!(self.app_id, "config", "rx", id, "nmos", "transportFile"),
+            sdp,
+        )
+        .await
+        .map_err(text)?;
 
-    async fn config_param<T: DeserializeOwned>(
-        &self,
-        key: Key,
-        msg: &'static str,
-    ) -> VscApiResult<T> {
-        let value = self
-            .wb
-            .get(key)
-            .await?
-            .ok_or(VscApiError::SenderConfigIncomplete(msg))?;
-        Ok(value)
+        // receivers cannot be changed while they run, so an activation restarts them
+        let running = self.running_receivers.contains(&id);
+        if request.master_enable {
+            if self.vsc_api.is_none() {
+                return Err("The VSC is not running".to_owned());
+            }
+            if running {
+                self.delete_receiver(id).await.map_err(text)?;
+            }
+            self.create_receiver(id).await.map_err(text)?;
+        } else if running {
+            self.delete_receiver(id).await.map_err(text)?;
+        }
+        self.wb
+            .set(
+                topic!(self.app_id, "config", "rx", id, "autostart"),
+                request.master_enable,
+            )
+            .await
+            .map_err(text)?;
+        Ok(request)
     }
 
     async fn session_info_from_sender_config(
@@ -1921,6 +1844,11 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     }
 }
 
+/// An error as text, e.g. for an IS-05 response.
+fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
 /// A configured number of device channels.
 async fn device_channels(wb: &Worterbuch, key: Key) -> Option<usize> {
     wb.get::<usize>(key)
@@ -2031,6 +1959,7 @@ pub async fn init_management_agent(
     port: u16,
     data_dir: impl AsRef<Path>,
     io_handler: impl IoHandler,
+    options: ManagementAgentOptions,
 ) -> Result<()> {
     let mut wb_config = worterbuch::Config::new(None).await?;
     wb_config.load_env_with_prefix("AES67_VSC")?;
@@ -2052,6 +1981,7 @@ pub async fn init_management_agent(
         &topic!(app_id, "rx", "#"),
         &topic!(app_id, "device", "#"),
         &topic!(app_id, "networkInterfaces", "#"),
+        &topic!(app_id, "nmos", "#"),
     ])
     .await
     .ok();
@@ -2062,7 +1992,16 @@ pub async fn init_management_agent(
     .await
     .ok();
 
-    Aes67VscRestApi::create(subsys, app_id, bind_address, port, worterbuch, io_handler).await?;
+    Aes67VscRestApi::create(
+        subsys,
+        app_id,
+        bind_address,
+        port,
+        worterbuch,
+        io_handler,
+        options,
+    )
+    .await?;
 
     Ok(())
 }
@@ -2079,6 +2018,7 @@ impl Aes67VscRestApi {
         port: u16,
         worterbuch: CloneableWbApi,
         io_handler: impl IoHandler,
+        options: ManagementAgentOptions,
     ) -> Result<()> {
         let wb = worterbuch_client::local_client_wrapper(worterbuch.clone());
 
@@ -2086,13 +2026,18 @@ impl Aes67VscRestApi {
 
         info!("Starting VSC management agent …");
         // starts the virtual sound card right away if it is set to start automatically
-        let api = ManagementAgentApi::new(subsys, app_id.clone(), wb, io_handler);
+        let api = ManagementAgentApi::new(subsys, app_id.clone(), wb.clone(), io_handler);
+
+        let nmos = options
+            .nmos
+            .then(|| nmos::start(subsys, app_id.clone(), wb, api.clone(), port));
 
         let name = "aes67-rs-vsc-management-agent".to_owned();
 
         info!("Starting VSC management agent REST API …");
         subsys.spawn(name, async move |s: Subsystem| {
-            run_rest_api(s, app_id, bind_address, port, worterbuch, wbc, api).await
+            let address = SocketAddr::new(bind_address, port);
+            run_rest_api(s, app_id, address, worterbuch, wbc, api, nmos).await
         });
 
         Ok(())
@@ -2102,18 +2047,19 @@ impl Aes67VscRestApi {
 async fn run_rest_api(
     subsys: Subsystem,
     app_id: String,
-    bind_address: IpAddr,
-    port: u16,
+    address: SocketAddr,
     worterbuch: CloneableWbApi,
     wb: Worterbuch,
     api: ManagementAgentApi,
+    nmos: Option<axum::Router>,
 ) -> ManagementAgentResult<()> {
     info!("Starting AES67-VSC REST API …");
+    let port = address.port();
 
     let netinf_watcher =
         netinf_watcher::start(&subsys, app_id.clone(), Duration::from_secs(3), wb).await;
 
-    let listener = TcpListener::bind(SocketAddr::new(bind_address, port)).await?;
+    let listener = TcpListener::bind(address).await?;
 
     let app = build_worterbuch_router(
         &subsys,
@@ -2180,6 +2126,11 @@ async fn run_rest_api(
             "/api/v1/vsc/device/groups",
             post(vsc_device_groups).with_state(api.clone()),
         );
+    // the NMOS APIs below /x-nmos, ahead of the web UI, which serves every other path
+    let app = match nmos {
+        Some(nmos) => app.merge(nmos),
+        None => app,
+    };
 
     info!("REST API is listening on {}", listener.local_addr()?);
     info!("Web UI is available at http://127.0.0.1:{port}",);

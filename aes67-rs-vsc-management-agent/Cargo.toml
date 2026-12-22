@@ -7,9 +7,11 @@ publish = false
 [dependencies]
 aes67-rs = { workspace = true }
 aes67-rs-discovery = { workspace = true }
+aes67-rs-nmos = { workspace = true }
 axum = { workspace = true }
 axum-server = { workspace = true }
 clap = { workspace = true }
+gethostname = { workspace = true }
 libc = { workspace = true }
 miette = { workspace = true }
 pnet = { workspace = true }
@@ -24,6 +26,7 @@ tokio = { workspace = true }
 tosub = { workspace = true }
 totils = { version = "1.0.0", features = ["while_select"] }
 tracing = { workspace = true }
+uuid = { workspace = true }
 worterbuch = { workspace = true }
 worterbuch-client = { workspace = true }
 

@@ -1,0 +1,22 @@
+[package]
+name = "aes67-rs-nmos"
+version = "2.1.3"
+edition = "2024"
+publish = false
+description = "A peer-to-peer AMWA NMOS node: IS-04 Node API, IS-05 Connection API and DNS-SD over mDNS"
+
+[dependencies]
+axum = { workspace = true }
+mdns-sd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
+tosub = { workspace = true }
+tower-http = { workspace = true, features = ["cors"] }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v5", "serde"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }
+tower = { version = "0.5", features = ["util"] }
