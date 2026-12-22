@@ -82,8 +82,6 @@ pub enum VscApiError {
     ReceiverConfigIncomplete(&'static str),
     #[error("Invalid IP address: {0}")]
     AddrParseError(#[from] AddrParseError),
-    #[error("Not implemented yet.")]
-    NotImplemented,
 }
 
 #[derive(Error, Debug, Diagnostic)]
@@ -180,6 +178,8 @@ pub enum ReceiverInternalError {
     ChildAppError(#[from] ChildAppError),
     #[error("Receiver with ID {0} does not exist.")]
     NoSuchReceiver(SessionId),
+    #[error("Receiver has stopped.")]
+    ReceiverStopped,
 }
 
 #[derive(Error, Debug, Diagnostic)]
@@ -223,6 +223,8 @@ pub enum ConfigError {
         stream: FramesPerSecond,
         vsc: FramesPerSecond,
     },
+    #[error("Changing the {0} of a running stream needs it to be restarted")]
+    RestartRequired(&'static str),
 }
 
 #[derive(Error, Debug, Diagnostic, Clone)]
@@ -326,6 +328,32 @@ impl<T, E: ToBoxed + std::error::Error> ToBoxedResult<T, E> for std::result::Res
     }
 }
 
+impl VscApiError {
+    /// Whether a stream could not be updated because the change needs it to be restarted, see
+    /// [`ConfigError::RestartRequired`].
+    pub fn restart_required(&self) -> bool {
+        let config = match self {
+            VscApiError::ConfigError(e) => Some(e),
+            VscApiError::Sender(e) => match &**e {
+                SenderApiError::Internal(e) => match &**e {
+                    SenderInternalError::ConfigError(e) => Some(e),
+                    _ => None,
+                },
+                _ => None,
+            },
+            VscApiError::Receiver(e) => match &**e {
+                ReceiverApiError::Internal(e) => match &**e {
+                    ReceiverInternalError::ConfigError(e) => Some(e),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        matches!(config, Some(ConfigError::RestartRequired(_)))
+    }
+}
+
 impl From<SenderInternalError> for VscApiError {
     fn from(value: SenderInternalError) -> Self {
         VscApiError::Sender(SenderApiError::Internal(value.boxed()).boxed())
@@ -425,7 +453,6 @@ impl GetErrorCode for VscApiError {
             VscApiError::SenderConfigIncomplete(_) => error!("{:?}", self),
             VscApiError::ReceiverConfigIncomplete(_) => error!("{:?}", self),
             VscApiError::AddrParseError(e) => error!("{:?}", e),
-            VscApiError::NotImplemented => error!("{:?}", self),
         }
         // TODO
         3

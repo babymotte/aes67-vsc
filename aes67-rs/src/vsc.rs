@@ -22,13 +22,14 @@ use crate::legs::Legs;
 use crate::monitoring::{
     Monitoring, MonitoringBackend, VscState, VscStatsReport, start_monitoring_service,
 };
+use crate::receiver::ReceiverControl;
 use crate::sender::config::SenderConfig;
-use crate::sender::start_sender;
+use crate::sender::{SenderControl, start_sender};
 use crate::time::{Clock, PhcStatus};
 use crate::{
     error::{
-        ConfigError, ReceiverInternalError, ReceiverInternalResult, ToBoxedResult, VscApiError,
-        VscApiResult, VscInternalError, VscInternalResult,
+        ConfigError, ReceiverInternalError, ReceiverInternalResult, ToBoxedResult, VscApiResult,
+        VscInternalError, VscInternalResult,
     },
     receiver::{api::ReceiverApi, config::ReceiverConfig, start_receiver},
     sender::api::SenderApi,
@@ -47,10 +48,15 @@ enum VscApiMessage {
         SenderConfig,
         oneshot::Sender<SenderInternalResult<(SenderApi, Monitoring, Clock)>>,
     ),
+    UpdateSender(SenderConfig, oneshot::Sender<SenderInternalResult<()>>),
     DestroySenderById(SessionId, oneshot::Sender<SenderInternalResult<()>>),
     CreateReceiver(
         ReceiverConfig,
         oneshot::Sender<ReceiverInternalResult<(ReceiverApi, Monitoring, Clock)>>,
+    ),
+    UpdateReceiver(
+        ReceiverConfig,
+        oneshot::Sender<ReceiverInternalResult<ReceiverConfig>>,
     ),
     DestroyReceiverById(SessionId, oneshot::Sender<ReceiverInternalResult<()>>),
     Stop(oneshot::Sender<()>),
@@ -136,10 +142,17 @@ impl VirtualSoundCardApi {
         Ok(rx.await.map_err(SenderInternalError::from)??)
     }
 
-    /// Not implemented yet: changing a running sender's configuration. Stop the sender and create a
-    /// new one instead.
-    pub async fn update_sender(&self, _config: SenderConfig) -> VscApiResult<SenderApi> {
-        Err(VscApiError::NotImplemented)
+    /// Change the configuration of a running sender without interrupting it. The audio format and the
+    /// packet time cannot be changed this way: that fails with an error for which
+    /// [`VscApiError::restart_required`] is true, and the sender then needs to be destroyed and created
+    /// again. The sender keeps running unchanged whenever the update fails.
+    pub async fn update_sender(&self, config: SenderConfig) -> VscApiResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.api_tx
+            .send(VscApiMessage::UpdateSender(config, tx))
+            .await
+            .ok();
+        Ok(rx.await.map_err(SenderInternalError::from)??)
     }
 
     pub async fn destroy_sender(&self, id: SessionId) -> VscApiResult<()> {
@@ -163,10 +176,21 @@ impl VirtualSoundCardApi {
         Ok(rx.await.map_err(ReceiverInternalError::from)??)
     }
 
-    /// Not implemented yet: changing a running receiver's configuration. Stop the receiver and create a
-    /// new one instead.
-    pub async fn update_receiver(&self, _config: ReceiverConfig) -> VscApiResult<ReceiverApi> {
-        Err(VscApiError::NotImplemented)
+    /// Change the configuration of a running receiver without interrupting it. The audio format cannot
+    /// be changed this way: that fails with an error for which [`VscApiError::restart_required`] is
+    /// true, and the receiver then needs to be destroyed and created again. The receiver keeps running
+    /// unchanged whenever the update fails.
+    ///
+    /// Returns the configuration the receiver runs with now. Its link offset is shared with the
+    /// configuration the receiver was created with, so whoever reads the receiver's buffer with a copy
+    /// of that follows the new link offset right away.
+    pub async fn update_receiver(&self, config: ReceiverConfig) -> VscApiResult<ReceiverConfig> {
+        let (tx, rx) = oneshot::channel();
+        self.api_tx
+            .send(VscApiMessage::UpdateReceiver(config, tx))
+            .await
+            .ok();
+        Ok(rx.await.map_err(ReceiverInternalError::from)??)
     }
 
     pub async fn destroy_receiver(&self, id: SessionId) -> VscApiResult<()> {
@@ -192,8 +216,8 @@ struct VirtualSoundCard {
     /// The class sent RTP packets are marked with.
     dscp: Dscp,
     api_rx: mpsc::Receiver<VscApiMessage>,
-    txs: HashMap<SessionId, SenderApi>,
-    rxs: HashMap<SessionId, ReceiverApi>,
+    txs: HashMap<SessionId, (SenderApi, SenderControl)>,
+    rxs: HashMap<SessionId, (ReceiverApi, ReceiverControl)>,
     // tx_names: HashMap<u32, String>,
     // rx_names: HashMap<u32, String>,
     monitoring: Monitoring,
@@ -240,6 +264,12 @@ impl VirtualSoundCard {
                         VscApiMessage::CreateSender(config, tx) => {
                             tx.send(self.create_sender(config).await).ok();
                         }
+                        VscApiMessage::UpdateSender(config, tx) => {
+                            tx.send(self.update_sender(config).await).ok();
+                        }
+                        VscApiMessage::UpdateReceiver(config, tx) => {
+                            tx.send(self.update_receiver(config).await).ok();
+                        }
                         VscApiMessage::DestroySenderById(id, tx) => {
                             tx.send(self.destroy_sender(id).await).ok();
                         }
@@ -283,7 +313,7 @@ impl VirtualSoundCard {
         self.check_sample_rate(config.audio_format.sample_rate)?;
 
         let monitoring = self.monitoring.child(qualified_id.clone());
-        let sender_api = start_sender(
+        let (sender_api, control) = start_sender(
             self.name.clone(),
             qualified_id.clone(),
             label,
@@ -297,16 +327,45 @@ impl VirtualSoundCard {
         .await?;
 
         // self.tx_names.insert(id, name.clone());
-        self.txs.insert(id, sender_api.clone());
+        self.txs.insert(id, (sender_api.clone(), control));
 
         info!("Sender {qualified_id} successfully created.");
         Ok((sender_api, monitoring, self.clock.clone()))
     }
 
+    async fn update_sender(&mut self, config: SenderConfig) -> SenderInternalResult<()> {
+        let id = config.id;
+        info!("Updating sender '{id}' …");
+        let Some((_, control)) = self.txs.get(&id) else {
+            return Err(SenderInternalError::NoSuchSender(id));
+        };
+        self.check_sample_rate(config.audio_format.sample_rate)?;
+        let label = config.label.clone();
+        control.update(config, label).await?;
+        info!("Sender '{id}' successfully updated.");
+        Ok(())
+    }
+
+    async fn update_receiver(
+        &mut self,
+        config: ReceiverConfig,
+    ) -> ReceiverInternalResult<ReceiverConfig> {
+        let id = config.id;
+        info!("Updating receiver '{id}' …");
+        let Some((_, control)) = self.rxs.get(&id) else {
+            return Err(ReceiverInternalError::NoSuchReceiver(id));
+        };
+        self.check_sample_rate(config.audio_format.sample_rate)?;
+        let label = config.label.clone();
+        let config = control.update(config, label).await?;
+        info!("Receiver '{id}' successfully updated.");
+        Ok(config)
+    }
+
     async fn destroy_sender(&mut self, id: SessionId) -> SenderInternalResult<()> {
         info!("Destroying sender '{id}' …");
 
-        let Some(api) = self.txs.remove(&id) else {
+        let Some((api, _)) = self.txs.remove(&id) else {
             return Err(SenderInternalError::NoSuchSender(id));
         };
 
@@ -329,7 +388,7 @@ impl VirtualSoundCard {
 
         let clock = self.clock.clone();
         let monitoring = self.monitoring.child(qualified_id.clone());
-        let receiver_api = start_receiver(
+        let (receiver_api, control) = start_receiver(
             self.name.clone(),
             qualified_id.clone(),
             label,
@@ -342,7 +401,7 @@ impl VirtualSoundCard {
         .await?;
 
         // self.rx_names.insert(id, name.clone());
-        self.rxs.insert(id, receiver_api.clone());
+        self.rxs.insert(id, (receiver_api.clone(), control));
 
         info!("Receiver {qualified_id} successfully created.");
         Ok((receiver_api, monitoring, clock))
@@ -351,7 +410,7 @@ impl VirtualSoundCard {
     async fn destroy_receiver(&mut self, id: SessionId) -> ReceiverInternalResult<()> {
         info!("Destroying receiver '{id}' …");
 
-        let Some(api) = self.rxs.remove(&id) else {
+        let Some((api, _)) = self.rxs.remove(&id) else {
             return Err(ReceiverInternalError::NoSuchReceiver(id));
         };
 

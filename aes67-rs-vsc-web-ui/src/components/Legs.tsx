@@ -7,7 +7,8 @@ import { pDelete } from "../worterbuch";
 /** The legs of a stream; the secondary one is only used for redundant (SMPTE ST 2022-7) streams. */
 export type Leg = "primary" | "secondary";
 
-type Field = [Accessor<string>, (value: string) => void];
+/** A field's value and its setter, which resolves once the value is stored. */
+type Field = [Accessor<string>, (value: string) => Promise<void>];
 
 function portSignal(path: string): Field {
   return createWbSignal<string, number>(path, "0", [
@@ -90,6 +91,7 @@ function FieldInput(props: {
   invalid: boolean;
   disabled: boolean;
   placeholder?: string;
+  onChanged?: () => void;
 }) {
   const [value, setValue] = props.field;
   return (
@@ -104,7 +106,11 @@ function FieldInput(props: {
         inputmode="numeric"
         value={value()}
         placeholder={props.placeholder}
-        onChange={(e) => setValue((e.target as HTMLInputElement).value)}
+        onChange={(e) =>
+          setValue((e.target as HTMLInputElement).value).then(() =>
+            props.onChanged?.(),
+          )
+        }
         disabled={props.disabled}
       />
     </>
@@ -116,6 +122,8 @@ export function LegEditor(props: {
   fields: LegFields;
   prefix: string;
   disabled: boolean;
+  /** Called once a changed value is stored. */
+  onChanged?: () => void;
 }) {
   const leg = props.fields.leg;
   const configured = () => legConfigured(props.fields);
@@ -128,6 +136,7 @@ export function LegEditor(props: {
         field={props.fields.ip}
         invalid={configured() && invalidIP(props.fields.ip[0]())}
         disabled={props.disabled}
+        onChanged={props.onChanged}
       />
       <FieldInput
         id={`${leg}-port`}
@@ -135,6 +144,7 @@ export function LegEditor(props: {
         field={props.fields.port}
         invalid={configured() && invalidPort(props.fields.port[0]())}
         disabled={props.disabled}
+        onChanged={props.onChanged}
       />
       <Show when={props.fields.origin}>
         {(origin) => (
@@ -144,6 +154,7 @@ export function LegEditor(props: {
             field={origin()}
             invalid={configured() && invalidIP(origin()[0]())}
             disabled={props.disabled}
+            onChanged={props.onChanged}
           />
         )}
       </Show>
@@ -156,6 +167,7 @@ export function LegEditor(props: {
             invalid={configured() && invalidOptionalPort(rtcpPort()[0]())}
             disabled={props.disabled}
             placeholder="RTP port + 1"
+            onChanged={props.onChanged}
           />
         )}
       </Show>

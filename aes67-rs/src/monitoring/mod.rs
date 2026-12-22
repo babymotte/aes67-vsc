@@ -81,6 +81,12 @@ pub enum SenderState {
         id: String,
         label: String,
     },
+    /// The running sender has a new configuration; its audio format is the same.
+    Updated {
+        id: String,
+        config: SenderConfig,
+        label: String,
+    },
     Destroyed {
         id: String,
     },
@@ -96,6 +102,12 @@ pub enum ReceiverState {
     },
     Renamed {
         id: String,
+        label: String,
+    },
+    /// The running receiver has a new configuration; its audio format is the same.
+    Updated {
+        id: String,
+        config: Box<ReceiverConfig>,
         label: String,
     },
     Destroyed {
@@ -363,6 +375,8 @@ pub enum SendOutcome {
 #[derive(Debug, Clone)]
 pub enum RxStats {
     Started(ReceiverConfig, AudioBufferPointer),
+    /// The receiver has a new configuration, e.g. a different source.
+    Reconfigured(ReceiverConfig),
     BufferUnderrun,
     InconsistentTimestamp(Leg),
     PacketReceived {

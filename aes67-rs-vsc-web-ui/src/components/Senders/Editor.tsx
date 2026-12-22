@@ -12,7 +12,7 @@ import { createEffect, createSignal } from "solid-js";
 import { IoPlay } from "solid-icons/io";
 import { IoStop } from "solid-icons/io";
 import { IoTrash } from "solid-icons/io";
-import { createSender, deleteSender } from "../../api";
+import { createSender, deleteSender, updateSender } from "../../api";
 import { showError } from "../../notifications";
 import { LegEditor, legInvalid, senderLegFields } from "../Legs";
 
@@ -54,7 +54,7 @@ export default function Editor(props: { id: string }) {
     [(s) => s === "on", (b) => (b ? "on" : "off")],
   );
   const updateRtcp = (e: Event) =>
-    setRtcp((e.target as HTMLSelectElement).value);
+    setRtcp((e.target as HTMLSelectElement).value).then(applyLive);
 
   const [vscRunning] = createWbSignal<boolean, boolean>(`/running`, false);
 
@@ -72,7 +72,7 @@ export default function Editor(props: { id: string }) {
   const updateName = (e: Event) => {
     const input = e.target as HTMLInputElement;
     const newName = input.value;
-    setName(newName);
+    setName(newName).then(applyLive);
   };
 
   const updateChannels = (e: Event) => {
@@ -96,13 +96,23 @@ export default function Editor(props: { id: string }) {
   const updateChannelLabels = (e: Event) => {
     const input = e.target as HTMLInputElement;
     const newSource = input.value;
-    setChannelLabels(newSource);
+    setChannelLabels(newSource).then(applyLive);
   };
 
   const [running] = createWbSignal<boolean, boolean>(
     `/tx/${props.id}/running`,
     false,
   );
+
+  // a running sender takes on everything but its audio format and packet time right away; those
+  // fields are locked while it runs
+  const applyLive = () => {
+    if (running() && vscRunning() && !configInvalid()) {
+      updateSender(parseInt(props.id, 10)).catch((err) =>
+        showError(`Could not update sender ${props.id}`, err),
+      );
+    }
+  };
 
   const start = () => {
     set(`${appName()}/config/tx/${props.id}/autostart`, true);
@@ -147,13 +157,7 @@ export default function Editor(props: { id: string }) {
           <label class="key" for="name">
             Name:
           </label>
-          <input
-            id="name"
-            type="text"
-            value={name()}
-            onChange={updateName}
-            // disabled={running()}
-          />
+          <input id="name" type="text" value={name()} onChange={updateName} />
 
           <label class="key" for="channels">
             Channels:
@@ -177,7 +181,6 @@ export default function Editor(props: { id: string }) {
             type="text"
             value={channelLabels() || ""}
             onChange={updateChannelLabels}
-            disabled={running()}
           />
 
           <label class="key" for="sampleFormat">
@@ -201,7 +204,7 @@ export default function Editor(props: { id: string }) {
             id="ptime"
             value={packetTime() || "1"}
             onChange={updatePacketTime}
-            // disabled={running()}
+            disabled={running()}
           >
             <option value="4">4.0</option>
             <option value="2">2.0</option>
@@ -213,12 +216,7 @@ export default function Editor(props: { id: string }) {
           <label class="key" for="rtcp">
             RTCP:
           </label>
-          <Select
-            id="rtcp"
-            value={rtcp()}
-            onChange={updateRtcp}
-            disabled={running()}
-          >
+          <Select id="rtcp" value={rtcp()} onChange={updateRtcp}>
             <option value="off">Off</option>
             <option value="on">On</option>
           </Select>
@@ -227,14 +225,16 @@ export default function Editor(props: { id: string }) {
           <LegEditor
             fields={primary}
             prefix="Destination"
-            disabled={running()}
+            disabled={false}
+            onChanged={applyLive}
           />
         </div>
         <div class="config-section">
           <LegEditor
             fields={secondary}
             prefix="Destination"
-            disabled={running()}
+            disabled={false}
+            onChanged={applyLive}
           />
         </div>
       </div>

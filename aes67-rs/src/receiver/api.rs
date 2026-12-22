@@ -26,6 +26,8 @@ use tracing::instrument;
 #[derive(Debug)]
 pub enum ReceiverApiMessage {
     Stop(oneshot::Sender<()>),
+    /// Apply a new configuration to the running receiver, see [`super::ReceiverControl::update`].
+    Update(Box<super::ReceiverUpdate>),
 }
 
 #[derive(Clone)]

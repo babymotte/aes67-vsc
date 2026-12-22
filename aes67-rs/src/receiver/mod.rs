@@ -32,7 +32,10 @@ use crate::{
         api::{ReceiverApi, ReceiverApiMessage},
         config::{ReceiverConfig, ReceiverLeg},
     },
-    rtcp::{self, ReceiverParticipant, RtcpLeg, cname, stats::SourceTracker},
+    rtcp::{
+        self, ReceiverParticipant, RtcpLeg, cname,
+        stats::{SourceStats, SourceTracker},
+    },
     seq_window::{Reception, SeqWindow, packet_index},
     socket::{create_rx_socket, rejoin_multicast, wait_readable},
     time::{Clock, MediaClock},
@@ -41,7 +44,7 @@ use crate::{
 use pnet::datalink::NetworkInterface;
 use rtp_rs::{RtpReader, Seq};
 use std::{
-    io,
+    fmt, io,
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::{
         Arc,
@@ -68,33 +71,38 @@ pub(crate) async fn start_receiver(
     clock: Clock,
     monitoring: Monitoring,
     subsys: &Subsystem,
-) -> ReceiverInternalResult<ReceiverApi> {
+) -> ReceiverInternalResult<(ReceiverApi, ReceiverControl)> {
     let config = receivable_legs(config, &nics, &id);
     let receiver_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
+    let (update_tx, mut update_rx) = mpsc::channel::<ReceiverUpdateRequest>(16);
     let (tx, rx) = receiver_buffer_channel(config.clone(), monitoring.clone());
     let rtcp_legs = if config.rtcp {
         Some(open_rtcp_legs(&config, nics.clone())?)
     } else {
         None
     };
-    let legs = open_legs(&config, nics)?;
+    let legs = open_legs(&config, nics.clone())?;
     let sources = legs.as_ref().map(|leg| leg.source.stats());
+    // a weak sender, so the receiver thread still notices when everyone else has let go of its API
+    let thread_tx = api_tx.downgrade();
 
     let subsystem_name = id.clone();
     let subsystem = async move |s: Subsystem| {
-        if let Some(rtcp_legs) = rtcp_legs {
-            let participant = ReceiverParticipant::new(
-                rand::random(),
-                cname(&app_id),
-                sources,
-                monitoring.clone(),
-            );
-            s.spawn("rtcp", async move |s: Subsystem| {
-                rtcp::run(s, rtcp_legs, participant).await;
-                Ok::<(), ReceiverInternalError>(())
-            });
-        }
+        let rtcp = ReceiverRtcp {
+            ssrc: rand::random(),
+            cname: cname(&app_id),
+            monitoring: monitoring.clone(),
+        };
+        let mut updater = ReceiverUpdater {
+            id: receiver_id.clone(),
+            nics,
+            config: config.clone(),
+            thread_tx,
+            rtcp_session: rtcp_legs.and_then(|legs| rtcp.spawn(&s, legs, sources.clone())),
+            rtcp,
+            sources,
+        };
 
         let receiver = Receiver {
             id,
@@ -109,7 +117,7 @@ pub(crate) async fn start_receiver(
             tx,
         };
 
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         let exit = Arc::new(AtomicBool::new(false));
         let exit_clone = exit.clone();
         let rid = receiver_id.clone();
@@ -123,15 +131,24 @@ pub(crate) async fn start_receiver(
                 info!("Receiver thread for '{}' stopped.", rid);
             })?;
 
-        select! {
-            _ = s.shutdown_requested() => {
-                info!("Shutdown of receiver '{}' requested via subsystem shutdown.", receiver_id);
-                exit.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-            res = rx => {
-                s.request_local_shutdown();
-                res?
+        loop {
+            select! {
+                _ = s.shutdown_requested() => {
+                    info!("Shutdown of receiver '{}' requested via subsystem shutdown.", receiver_id);
+                    exit.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                res = &mut rx => {
+                    s.request_local_shutdown();
+                    return res?;
+                }
+                Some(request) = update_rx.recv() => {
+                    let res = updater.update(&s, request.config, request.label).await;
+                    if let Err(e) = &res {
+                        warn!("Could not update receiver '{}': {e}", receiver_id);
+                    }
+                    request.done.send(res).ok();
+                }
             }
         }
     };
@@ -140,7 +157,194 @@ pub(crate) async fn start_receiver(
 
     info!("Receiver '{subsystem_name}' started successfully.");
 
-    Ok(ReceiverApi::new(api_tx, rx))
+    Ok((
+        ReceiverApi::new(api_tx, rx),
+        ReceiverControl { tx: update_tx },
+    ))
+}
+
+/// Changes the configuration of a running receiver.
+#[derive(Debug, Clone)]
+pub(crate) struct ReceiverControl {
+    tx: mpsc::Sender<ReceiverUpdateRequest>,
+}
+
+impl ReceiverControl {
+    /// Apply a new configuration to the running receiver without interrupting the reading side.
+    /// Everything but the audio format can be changed; changing it fails with
+    /// [`ConfigError::RestartRequired`] and leaves the receiver as it is. So does any other error.
+    /// Returns the configuration the receiver runs with now. Its link offset is the one the receiver
+    /// was started with, set to the new value, so whoever reads the receiver's buffer with a copy of the
+    /// original configuration follows the change.
+    pub(crate) async fn update(
+        &self,
+        config: ReceiverConfig,
+        label: String,
+    ) -> ReceiverInternalResult<ReceiverConfig> {
+        let (done, rx) = oneshot::channel();
+        self.tx
+            .send(ReceiverUpdateRequest {
+                config,
+                label,
+                done,
+            })
+            .await
+            .map_err(|_| ReceiverInternalError::ReceiverStopped)?;
+        rx.await
+            .map_err(|_| ReceiverInternalError::ReceiverStopped)?
+    }
+}
+
+struct ReceiverUpdateRequest {
+    config: ReceiverConfig,
+    label: String,
+    done: oneshot::Sender<ReceiverInternalResult<ReceiverConfig>>,
+}
+
+/// What the receiver thread changes when the receiver is updated.
+pub struct ReceiverUpdate {
+    config: ReceiverConfig,
+    label: String,
+    /// The sockets of the new sources, `None` if they did not change.
+    legs: Option<Legs<ReceiverLegState>>,
+    done: oneshot::Sender<()>,
+}
+
+impl fmt::Debug for ReceiverUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReceiverUpdate")
+            .field("config", &self.config)
+            .field("label", &self.label)
+            .field("new_legs", &self.legs.is_some())
+            .finish()
+    }
+}
+
+/// The RTCP session of a receiver. Its identity stays the same when the session is restarted for a new
+/// configuration.
+struct ReceiverRtcp {
+    ssrc: u32,
+    cname: String,
+    monitoring: Monitoring,
+}
+
+impl ReceiverRtcp {
+    fn spawn(
+        &self,
+        s: &Subsystem,
+        legs: Legs<RtcpLeg>,
+        sources: Legs<Arc<SourceStats>>,
+    ) -> Option<Subsystem> {
+        let participant = ReceiverParticipant::new(
+            self.ssrc,
+            self.cname.clone(),
+            sources,
+            self.monitoring.clone(),
+        );
+        s.spawn("rtcp", async move |s: Subsystem| {
+            rtcp::run(s, legs, participant).await;
+            Ok::<(), ReceiverInternalError>(())
+        })
+    }
+}
+
+/// Carries out updates of a running receiver: prepares everything that can fail, then hands it to the
+/// receiver thread.
+struct ReceiverUpdater {
+    id: String,
+    nics: Legs<NetworkInterface>,
+    /// The configuration the receiver currently runs with.
+    config: ReceiverConfig,
+    thread_tx: mpsc::WeakSender<ReceiverApiMessage>,
+    rtcp: ReceiverRtcp,
+    rtcp_session: Option<Subsystem>,
+    /// The reception statistics of the legs' sockets, for RTCP.
+    sources: Legs<Arc<SourceStats>>,
+}
+
+impl ReceiverUpdater {
+    async fn update(
+        &mut self,
+        s: &Subsystem,
+        config: ReceiverConfig,
+        label: String,
+    ) -> ReceiverInternalResult<ReceiverConfig> {
+        let mut config = receivable_legs(config, &self.nics, &self.id);
+        check_restartless_change(&self.config, &config)?;
+
+        let sources_changed =
+            config.legs.map(|leg| leg.source) != self.config.legs.map(|leg| leg.source);
+        let legs = if sources_changed {
+            Some(open_legs(&config, self.nics.clone())?)
+        } else {
+            None
+        };
+        let sources = legs
+            .as_ref()
+            .map(|legs| legs.as_ref().map(|leg| leg.source.stats()));
+
+        // nothing can fail from here on, so the link offset can be changed for everyone sharing it
+        self.config.link_offset.set(config.link_offset.get());
+        config.link_offset = self.config.link_offset.clone();
+
+        let thread_tx = self
+            .thread_tx
+            .upgrade()
+            .ok_or(ReceiverInternalError::ReceiverStopped)?;
+        let (done, applied) = oneshot::channel();
+        thread_tx
+            .send(ReceiverApiMessage::Update(Box::new(ReceiverUpdate {
+                config: config.clone(),
+                label,
+                legs,
+                done,
+            })))
+            .await
+            .map_err(|_| ReceiverInternalError::ReceiverStopped)?;
+        applied
+            .await
+            .map_err(|_| ReceiverInternalError::ReceiverStopped)?;
+
+        let restart_rtcp =
+            config.rtcp != self.config.rtcp || (config.rtcp && config.legs != self.config.legs);
+        if let Some(sources) = sources {
+            self.sources = sources;
+        }
+        self.config = config;
+        if restart_rtcp {
+            self.restart_rtcp(s).await;
+        }
+
+        Ok(self.config.clone())
+    }
+
+    /// Stop the RTCP session (which says goodbye to the old sender) and start a new one if RTCP is
+    /// enabled. The old session's sockets must be closed first, the new ones may need the same ports.
+    async fn restart_rtcp(&mut self, s: &Subsystem) {
+        if let Some(session) = self.rtcp_session.take() {
+            session.request_local_shutdown();
+            session.join().await.ok();
+        }
+        if !self.config.rtcp {
+            return;
+        }
+        // RTCP is auxiliary: the stream itself is received with its new configuration either way
+        match open_rtcp_legs(&self.config, self.nics.clone()) {
+            Ok(legs) => self.rtcp_session = self.rtcp.spawn(s, legs, self.sources.clone()),
+            Err(e) => warn!("Could not restart RTCP of receiver '{}': {e}", self.id),
+        }
+    }
+}
+
+/// A change of the audio format needs a new buffer, which only a restart provides.
+fn check_restartless_change(
+    current: &ReceiverConfig,
+    new: &ReceiverConfig,
+) -> Result<(), ConfigError> {
+    if current.audio_format != new.audio_format {
+        return Err(ConfigError::RestartRequired("audio format"));
+    }
+    Ok(())
 }
 
 /// The configuration with only the legs this receiver can receive. Each leg of a redundant (SMPTE ST
@@ -380,6 +584,7 @@ impl Receiver {
                     stopped = Some(done);
                     break;
                 }
+                Ok(ReceiverApiMessage::Update(update)) => self.apply(*update, &mut legs),
                 Err(mpsc::error::TryRecvError::Empty) => {
                     // no API message, continue
                 }
@@ -400,6 +605,53 @@ impl Receiver {
         }
 
         Ok(())
+    }
+
+    /// Switch to a new configuration. A new source is picked up like a restarted stream: the buffer and
+    /// all timing derived from the old stream are reset.
+    fn apply(&mut self, update: ReceiverUpdate, legs: &mut Legs<ReceiverLegState>) {
+        let ReceiverUpdate {
+            config,
+            label,
+            legs: new_legs,
+            done,
+        } = update;
+        info!("Updating receiver '{}' …", self.id);
+
+        let new_stream = new_legs.is_some()
+            || config.legs != self.config.legs
+            || config.rtp_offset != self.config.rtp_offset;
+        match new_legs {
+            // the old sockets are closed here
+            Some(new_legs) => *legs = new_legs,
+            None => {
+                for leg in [Some(&mut legs.primary), legs.secondary.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(leg_config) = config.legs.get(leg.leg) {
+                        leg.origin_ip = leg_config.origin_ip;
+                    }
+                }
+            }
+        }
+        if new_stream {
+            for leg in [Some(&mut legs.primary), legs.secondary.as_mut()]
+                .into_iter()
+                .flatten()
+            {
+                leg.reset_sequence_tracking();
+            }
+            self.timestamp_offset = None;
+            self.written.reset();
+            self.leg_seq_mismatch_reported = false;
+            self.tx.reset();
+        }
+
+        self.config = config;
+        self.label = label;
+        self.report_receiver_updated();
+        done.send(()).ok();
     }
 
     /// Receive and process one packet on the given leg, if there is one.
@@ -683,6 +935,14 @@ mod monitoring {
             });
         }
 
+        pub(crate) fn report_receiver_updated(&mut self) {
+            self.monitoring.receiver_state(ReceiverState::Updated {
+                id: self.id.clone(),
+                label: self.label.clone(),
+                config: Box::new(self.config.clone()),
+            });
+        }
+
         pub(crate) fn report_packet_received(
             &mut self,
             leg: Leg,
@@ -835,7 +1095,8 @@ mod test {
                     &s,
                 )
                 .await
-                .expect("receiver started");
+                .expect("receiver started")
+                .0;
 
                 // let the receiver thread start up
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -999,7 +1260,8 @@ mod test {
                     &s,
                 )
                 .await
-                .expect("receiver started");
+                .expect("receiver started")
+                .0;
 
                 // the value of a frame's first channel, never 0 so that gaps are noticed
                 let value = |frame: u64| ((frame + 1) * 1000) as f32 / (1 << 23) as f32;
@@ -1051,6 +1313,154 @@ mod test {
                 }
 
                 for (frame, sample) in left.iter().enumerate() {
+                    let mut expected = [0u8; 3];
+                    sample_format.write_sample(value(frame as u64), &mut expected);
+                    let expected: f32 = sample_format.read_sample(&expected);
+                    assert_eq!(*sample, expected, "frame {frame}");
+                }
+
+                api.stop().await;
+                done_tx.send(()).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+    }
+
+    /// A running receiver switches to a new source, shares its new link offset with copies of its
+    /// original configuration, and refuses changes that need a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receiver_is_updated_live() {
+        use crate::{
+            buffer::receiver::ReadResult,
+            formats::{AudioFormat, FrameFormat, SampleFormat, SampleReader, SampleWriter},
+            time::UnixMediaClock,
+        };
+        use pnet::datalink;
+        use rtp_rs::RtpPacketBuilder;
+
+        const FRAMES_PER_PACKET: u64 = 48;
+        const PACKETS: u64 = 20;
+        let sample_format = SampleFormat::L24;
+
+        let iface = datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let free_port = || {
+            std::net::UdpSocket::bind("127.0.0.1:0")
+                .expect("bound")
+                .local_addr()
+                .expect("address")
+        };
+        let (old_source, new_source) = (free_port(), free_port());
+        let leg = |source| ReceiverLeg {
+            source,
+            origin_ip: [127, 0, 0, 1].into(),
+            rtcp_port: None,
+        };
+        let config = ReceiverConfig {
+            id: 1,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 1,
+                    sample_format,
+                },
+            },
+            legs: Legs::single(leg(old_source)),
+            rtp_offset: 0,
+            channel_labels: vec![],
+            link_offset: "4".parse().expect("valid link offset"),
+            delay_calculation_interval: None,
+            rtcp: false,
+        };
+        // what the reading side holds on to
+        let reader_config = config.clone();
+
+        let mut clock = Clock::System(UnixMediaClock::system_clock(48_000));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(1))
+            .start_raw(async move |s: Subsystem| {
+                let (mut api, control) = start_receiver(
+                    "app".to_owned(),
+                    "app/rx/1".to_owned(),
+                    "test".to_owned(),
+                    Legs::single(iface),
+                    config.clone(),
+                    clock.clone(),
+                    Monitoring::disconnected(),
+                    &s,
+                )
+                .await
+                .expect("receiver started");
+
+                let mut format = config.clone();
+                format.audio_format.frame_format.channels = 2;
+                let refused = control.update(format, "test".to_owned()).await;
+                assert!(
+                    matches!(
+                        refused,
+                        Err(ReceiverInternalError::ConfigError(
+                            ConfigError::RestartRequired(_)
+                        ))
+                    ),
+                    "{refused:?}"
+                );
+                assert_eq!(reader_config.link_offset.get(), 4.0);
+
+                let mut updated = config.clone();
+                updated.legs = Legs::single(leg(new_source));
+                updated.link_offset = "8".parse().expect("valid link offset");
+                let applied = control
+                    .update(updated, "renamed".to_owned())
+                    .await
+                    .expect("receiver updated");
+                assert_eq!(applied.legs.primary.source, new_source);
+                assert_eq!(reader_config.link_offset.get(), 8.0);
+
+                let value = |frame: u64| ((frame + 1) * 1000) as f32 / (1 << 23) as f32;
+                let start = clock.current_time().expect("time").media_time
+                    - (PACKETS + 10) * FRAMES_PER_PACKET;
+                let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bound");
+                let mut payload = vec![0u8; FRAMES_PER_PACKET as usize * 3];
+                let mut packet = [0u8; 2048];
+                for i in 0..PACKETS {
+                    for (frame, sample) in payload.chunks_mut(3).enumerate() {
+                        sample_format
+                            .write_sample(value(i * FRAMES_PER_PACKET + frame as u64), sample);
+                    }
+                    let len = RtpPacketBuilder::new()
+                        .payload_type(98)
+                        .sequence(Seq::from(i as u16))
+                        .timestamp(((start + i * FRAMES_PER_PACKET) % U32_WRAP) as u32)
+                        .payload(&payload)
+                        .build_into(&mut packet)
+                        .expect("packet built");
+                    sender.send_to(&packet[..len], new_source).expect("sent");
+                }
+
+                let frames = (PACKETS * FRAMES_PER_PACKET) as usize;
+                let mut samples = vec![0.0f32; frames];
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    let buffers = [Some(samples.as_mut_slice())].into_iter();
+                    match api.receive(buffers, start, frames).expect("read") {
+                        ReadResult::Ok(_) => break,
+                        ReadResult::NotReady(_) if Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(10)).await
+                        }
+                        _ => panic!("data from the new source not received"),
+                    }
+                }
+                for (frame, sample) in samples.iter().enumerate() {
                     let mut expected = [0u8; 3];
                     sample_format.write_sample(value(frame as u64), &mut expected);
                     let expected: f32 = sample_format.read_sample(&expected);

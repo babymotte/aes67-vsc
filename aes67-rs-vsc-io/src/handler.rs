@@ -302,8 +302,9 @@ impl IoHandler for MatrixIoHandler {
             .await
     }
 
-    async fn sender_updated(&self, _id: SessionId) -> IoHandlerResult<()> {
-        Err(miette!("not implemented").into())
+    async fn sender_updated(&self, _config: SenderConfig) -> IoHandlerResult<()> {
+        // the channels and the packet time, all the engine knows of a sender, stay the same
+        Ok(())
     }
 
     async fn sender_deleted(&self, id: SessionId) -> IoHandlerResult<()> {
@@ -323,8 +324,10 @@ impl IoHandler for MatrixIoHandler {
             .await
     }
 
-    async fn receiver_updated(&mut self, _id: SessionId) -> IoHandlerResult<()> {
-        Err(miette!("not implemented").into())
+    async fn receiver_updated(&mut self, _config: ReceiverConfig) -> IoHandlerResult<()> {
+        // the channels stay the same, and the engine reads with the receiver's original configuration,
+        // which shares the link offset with the new one
+        Ok(())
     }
 
     async fn receiver_deleted(&mut self, id: SessionId) -> IoHandlerResult<()> {

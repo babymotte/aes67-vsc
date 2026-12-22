@@ -147,6 +147,19 @@ impl ReceiverStats {
                 self.config = Some(rx_descriptor);
                 self.buffer_address = Some(buffer_address);
             }
+            RxStats::Reconfigured(config) => {
+                let sources_changed = self
+                    .config
+                    .as_ref()
+                    .is_none_or(|current| current.legs != config.legs);
+                if sources_changed {
+                    // a different stream: what was tracked of the old one says nothing about it
+                    self.timestamp_offset = None;
+                    self.legs = [LegStats::new(), LegStats::new()];
+                    self.stream = SeqWindow::new();
+                }
+                self.config = Some(config);
+            }
             RxStats::BufferUnderrun => {
                 // TODO: no ReceiverStatsReport variant exists yet
             }

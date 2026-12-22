@@ -69,6 +69,11 @@ impl MutableDuration {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Change the duration for everyone sharing it.
+    pub fn set(&self, value: f32) {
+        self.0.store(value, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn frames(&self, sample_rate: FramesPerSecond) -> Frames {
         frames_in_buffer(self.get(), sample_rate)
     }

@@ -112,10 +112,11 @@ export async function locked<T>(
   }
 }
 
-export function pDelete(pattern: string) {
+/** Resolves once the server has deleted the values. */
+export async function pDelete(pattern: string) {
   const wb = wbClient();
   if (wb) {
-    wb.pDelete(pattern);
+    await wb.pDelete(pattern);
   }
 }
 

@@ -180,6 +180,12 @@ fn receiver_state(receivers: &mut HashMap<String, ReceiverLog>, state: ReceiverS
                 },
             );
         }
+        ReceiverState::Updated { id, config, label } => {
+            if let Some(receiver) = receivers.get_mut(&id) {
+                receiver.label = label;
+                receiver.link_offset = config.link_offset.get();
+            }
+        }
         ReceiverState::Renamed { id, label } => {
             if let Some(receiver) = receivers.get_mut(&id) {
                 receiver.label = label;
