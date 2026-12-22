@@ -134,6 +134,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes67-rs-nmos"
+version = "2.1.3"
+dependencies = [
+ "axum",
+ "mdns-sd",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tosub",
+ "tower",
+ "tower-http 0.6.11",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "aes67-rs-sdp"
 version = "2.1.3"
 dependencies = [
@@ -161,10 +178,12 @@ version = "2.1.3"
 dependencies = [
  "aes67-rs",
  "aes67-rs-discovery",
+ "aes67-rs-nmos",
  "axum",
  "axum-server",
  "clap",
  "dotenvy",
+ "gethostname",
  "libc",
  "miette",
  "pnet",
@@ -180,6 +199,7 @@ dependencies = [
  "totils",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "worterbuch",
  "worterbuch-client",
 ]
@@ -3332,6 +3352,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4318,6 +4344,7 @@ dependencies = [
  "getrandom 0.4.4",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

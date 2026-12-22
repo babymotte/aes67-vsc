@@ -21,6 +21,7 @@ use aes67_rs::utils::prevent_deep_c_state;
 use aes67_rs_jack_vsc::device::JackBackend;
 use aes67_rs_vsc_io::handler::MatrixIoHandler;
 use aes67_rs_vsc_management_agent::{
+    ManagementAgentOptions,
     config::{AppConfig, Args},
     init_management_agent,
 };
@@ -70,6 +71,7 @@ async fn run(subsys: Subsystem, id: String, args: Args, config: AppConfig) -> mi
         config.web_ui.port,
         args.data_dir,
         io_handler,
+        ManagementAgentOptions::default(),
     )
     .await?;
 

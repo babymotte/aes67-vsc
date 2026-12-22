@@ -7,6 +7,7 @@ members = [
     "aes67-rs-vsc-management-agent",
     "aes67-rs-discovery",
     "aes67-rs-sdp",
+    "aes67-rs-nmos",
     "aes67-rs-c",
     "ptp4l-wrapper",
     "ptp-management",
@@ -18,6 +19,7 @@ resolver = "3"
 aes67-rs = { version = "2.1.3", path = "aes67-rs" }
 aes67-rs-discovery = { version = "2.1.3", path = "aes67-rs-discovery" }
 aes67-rs-sdp = { version = "2.1.3", path = "aes67-rs-sdp" }
+aes67-rs-nmos = { version = "2.1.3", path = "aes67-rs-nmos" }
 aes67-rs-vsc-management-agent = { version = "2.1.3", path = "aes67-rs-vsc-management-agent" }
 aes67-rs-vsc-io = { version = "2.1.3", path = "aes67-rs-vsc-io" }
 ptp-management = { version = "2.1.3", path = "ptp-management" }
@@ -33,8 +35,10 @@ dotenvy = "0.15"
 futures-lite = "2"
 hex = "0.4"
 jack = "0.14"
+gethostname = "1"
 lazy_static = "1"
 libc = "0.2"
+mdns-sd = "0.22"
 miette = "7"
 pin-project-lite = "0.2"
 pnet = "0.35"
@@ -61,8 +65,10 @@ timestamped-socket = "0.2"
 tokio = "1"
 tokio-metrics = "0.5"
 tosub = "4"
+tower-http = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = "1"
 worterbuch = { version = "1.7.0-rc.21", default-features = false, features = [
     "sqlite",
 ] }

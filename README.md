@@ -16,6 +16,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
   - a built-in PTP client (based on [statime](https://github.com/pendulum-project/statime)), for network interfaces without hardware timestamping.
   - the system clock, e.g. when it is already synchronized to PTP by other means.
 - **Discovery**: sessions are announced and discovered with SAP. Receivers can be created from a discovered session, from an SDP file on a URL or from pasted SDP content.
+- **NMOS** (ALSA mode): the virtual sound card is an NMOS node with the IS-04 Node API and the IS-05 Connection API, found by controllers via mDNS without a registry (see [NMOS](#nmos)).
 - **Robust against network changes**: the sound card starts with network cables unplugged, and streams start working as soon as a link comes up.
 - **Monitoring**: per-stream status in the web UI: link state per network, lost and late packets, packet and network delay, the link offset a receiver actually needs, transmit timing of senders and the state of the PTP clocks. In ALSA mode also how applications use the card (state, period and buffer size, xruns) and how punctual its ticks are.
 - **RTCP** (optional, per stream): senders send sender reports and list the receivers that report back, with their packet loss, jitter and round trip time; receivers report their reception and show when a sender ended its stream (RTCP BYE).
@@ -29,6 +30,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 | [`aes67-rs`](aes67-rs) | The core library: senders, receivers, buffers, clocks (PHC, PTP, system), monitoring. Independent of any audio system. |
 | [`aes67-rs-sdp`](aes67-rs-sdp) | Serialization helpers for session descriptions (SDP). |
 | [`aes67-rs-discovery`](aes67-rs-discovery) | Session announcement and discovery (SAP). |
+| [`aes67-rs-nmos`](aes67-rs-nmos) | A peer-to-peer NMOS node: IS-04 Node API, IS-05 Connection API (RTP) and mDNS advertisement. Independent of the virtual sound card, which describes itself to it. |
 | [`aes67-rs-vsc-management-agent`](aes67-rs-vsc-management-agent) | Runs a virtual sound card in-process: its REST API, configuration storage and the state the web UI shows. |
 | [`aes67-rs-vsc-web-ui`](aes67-rs-vsc-web-ui) | The web UI (SolidJS). |
 | [`aes67-rs-vsc-io`](aes67-rs-vsc-io) | The audio engine shared by all audio backends: moves audio between the device channels and the streams according to the routing matrix, in the backend's real-time thread. |
@@ -142,6 +144,19 @@ Changed groups apply to devices that applications open afterwards. While the car
 
 When PipeWire uses the card (e.g. with its "Pro Audio" profile), the group devices cannot open it; split the channels in PipeWire instead.
 
+#### NMOS
+
+In ALSA mode the virtual sound card can be published as an [AMWA NMOS](https://specs.amwa.tv/nmos/) node, so that broadcast controllers find it and connect its streams. It is switched on and configured on the **Config → NMOS** page; changes apply right away, also while the VSC runs.
+
+- **Discovery** is peer-to-peer: the node advertises itself as `_nmos-node._tcp` via mDNS (DNS-SD) on the interfaces chosen on the NMOS page, the audio interfaces by default. Registries (IS-04 registration, unicast DNS-SD) are not supported yet.
+- **IS-04 v1.3** Node API at `http://<address>:<web UI port>/x-nmos/node/v1.3/`: one device; for every configured sender a source, a flow and a sender; every configured receiver is a receiver, also while it is stopped. The node's clock is the PTP grandmaster while the clock is synchronized by PTP.
+- **IS-05 v1.1** Connection API at `/x-nmos/connection/v1.1/`, for the RTP transport with one leg per audio interface (two for ST 2022-7). Immediate and scheduled activations are supported, single and bulk. Activating a receiver configures it from the staged SDP (`transport_file`) and transport parameters, and starts it (`master_enable: true`) or stops it; its name and link offset are kept. Activating a sender sets its destinations (`auto` keeps the current ones or picks a free multicast address) and starts or stops it. Streams cannot be changed while they run, so an activation restarts them, which interrupts their audio briefly. Starting a stream needs the VSC to be running; otherwise the activation fails.
+- Resource ids are derived from a random seed kept in the data directory, so they stay the same across restarts.
+
+Limitations: senders send from an ephemeral UDP port, so their `source_port` is reported as 5004, the value IS-05 gives `auto`. VSC receivers only accept packets from their sender, so a receiver needs `source_ip`, from the SDP or the transport parameters. FEC and RTCP transport parameters are not offered.
+
+The mDNS responder runs inside the VSC, next to Avahi if that runs too. It announces a host name of its own (`<hostname>-nmos.local`) so the two never claim the same records, and only uses the chosen interfaces. Avahi and the VSC both answer multicast queries, which is how controllers look for nodes.
+
 ## Comparison with Merging's RAVENNA ALSA driver
 
 [Merging Technologies' RAVENNA/AES67 ALSA driver](https://bitbucket.org/MergingTechnologies/ravenna-alsa-lkm) is the best-known other way to get AES67 into ALSA on Linux. It is a kernel module (GPLv2, about 20,000 lines of C) controlled by a userspace daemon, the "Butler", which Merging ships as a closed-source x86-64 binary under its own EULA; the open-source [AES67 Linux daemon](https://github.com/bondagit/aes67-linux-daemon) can replace the Butler. The two projects divide the work between kernel and userspace very differently:
@@ -153,7 +168,7 @@ When PipeWire uses the card (e.g. with its "Pro Audio" profile), the group devic
 | Audio clock / period timing | Userspace thread, woken by PTP time, drives the card with ticks | `hrtimer` in the kernel |
 | Kernel ↔ userspace interface | A character device: `ioctl`s to create and drive the card, shared `mmap` buffers | Netlink messages between the module and the daemon |
 | Kernel module size | Small: the ALSA card, its buffers and the character device | Large: packet handling, RTP streams and PTP in kernel code |
-| Stream management | Web UI and REST API of the management agent, SAP discovery | Butler web UI, RAVENNA/AES67 sessions, mDNS (RAVENNA) and SAP |
+| Stream management | Web UI and REST API of the management agent, SAP discovery, NMOS IS-04/IS-05 (peer-to-peer, mDNS) | Butler web UI, RAVENNA/AES67 sessions, mDNS (RAVENNA) and SAP |
 | Channels | Configurable (64/64 by default), streams patched to channels with a routing matrix | Up to 64 I/O, the public build is limited to 8 I/O without Merging hardware on the network |
 | Formats | L16/L24 at 44.1, 48 and 96 kHz | PCM up to 384 kHz, DSD 64/128/256 (playback) |
 | Redundancy | ST 2022-7 on two networks | ST 2022-7 on two networks (in the kernel module) |

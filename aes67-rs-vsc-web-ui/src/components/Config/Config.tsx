@@ -1,10 +1,24 @@
-import { createSignal, Match, Suspense, Switch, useTransition } from "solid-js";
+import {
+  createSignal,
+  Match,
+  Show,
+  Suspense,
+  Switch,
+  useTransition,
+} from "solid-js";
 import VSC from "./VSC";
 import Groups from "./Groups";
+import Nmos from "./Nmos";
 import { running } from "../../vscState";
+import { createWbSignal } from "../../utils";
 
 export default function Config() {
   const [tab, setTab] = createSignal(0);
+  // only applications that publish an NMOS node have the tab
+  const [nmosSupported] = createWbSignal<boolean, boolean>(
+    "/nmos/supported",
+    false,
+  );
   const [pending, start] = useTransition();
   const updateTab = (index: number, disableWhenRunning: boolean) => () => {
     if (disableWhenRunning && running()) {
@@ -29,6 +43,14 @@ export default function Config() {
           >
             Channel groups
           </li>
+          <Show when={nmosSupported()}>
+            <li
+              classList={{ selected: tab() === 2 }}
+              onClick={updateTab(2, false)}
+            >
+              NMOS
+            </li>
+          </Show>
         </ul>
       </div>
       <div class="main-view" classList={{ pending: pending() }}>
@@ -39,6 +61,9 @@ export default function Config() {
             </Match>
             <Match when={tab() === 1}>
               <Groups />
+            </Match>
+            <Match when={tab() === 2 && nmosSupported()}>
+              <Nmos />
             </Match>
           </Switch>
         </Suspense>

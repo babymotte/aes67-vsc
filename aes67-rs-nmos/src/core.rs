@@ -1,0 +1,725 @@
+/*
+ *  Copyright (C) 2026 Michael Bachmann
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU Affero General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU Affero General Public License for more details.
+ *
+ *  You should have received a copy of the GNU Affero General Public License
+ *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+//! The state of the node: its published resources, and the staged and active parameters of its senders
+//! and receivers, which IS-05 changes through the [`ConnectionBackend`].
+
+use crate::{
+    connection::{
+        Activation, ActivationMode, ActivationPatch, InvalidPatch, ReceiverPatch, ReceiverSetup,
+        ReceiverTransportParams, SenderPatch, SenderSetup,
+    },
+    description::{LegDescription, NodeDescription},
+    ids::{self, StreamKey},
+    model::{self, Registry},
+    tai::TaiTime,
+};
+use axum::http::StatusCode;
+use serde::{Serialize, de::DeserializeOwned};
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, RwLock, RwLockReadGuard},
+    time::SystemTime,
+};
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Carries out IS-05 activations.
+pub trait ConnectionBackend: Send + Sync + 'static {
+    /// Make the sender `key` send as `request` says, and return the setup it has afterwards, with
+    /// everything that was `auto` resolved. The activation in the request and in the result is ignored.
+    fn activate_sender(
+        &self,
+        key: StreamKey,
+        request: SenderSetup,
+    ) -> BoxFuture<'_, Result<SenderSetup, String>>;
+
+    /// Make the receiver `key` receive as `request` says, and return the setup it has afterwards, see
+    /// [`activate_sender`](Self::activate_sender).
+    fn activate_receiver(
+        &self,
+        key: StreamKey,
+        request: ReceiverSetup,
+    ) -> BoxFuture<'_, Result<ReceiverSetup, String>>;
+
+    /// The transport parameters a session description gives each of `legs` legs. Legs it doesn't
+    /// describe are left out.
+    fn parse_receiver_sdp(
+        &self,
+        sdp: &str,
+        legs: usize,
+    ) -> Result<Vec<ReceiverTransportParams>, String>;
+}
+
+/// An error response of the APIs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "No such resource")
+    }
+
+    pub fn disabled() -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "NMOS is disabled")
+    }
+}
+
+impl From<InvalidPatch> for ApiError {
+    fn from(value: InvalidPatch) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, value.0)
+    }
+}
+
+/// A sender or a receiver as IS-05 sees it.
+pub(crate) struct Connection<E> {
+    pub key: StreamKey,
+    pub staged: E,
+    pub active: E,
+    /// The setup last derived from the description, to notice changes made elsewhere, e.g. in the
+    /// backend's own user interface.
+    derived: E,
+    /// The scheduled activation, if one is pending.
+    pending: Option<JoinHandle<()>>,
+}
+
+pub(crate) trait Endpoint: Clone + Serialize + PartialEq + Send + Sync + 'static {
+    type Patch: DeserializeOwned + Send + 'static;
+
+    fn activation(&self) -> &Activation;
+    fn activation_mut(&mut self) -> &mut Activation;
+    fn requested_activation(patch: &Self::Patch) -> Option<&ActivationPatch>;
+    fn stage(
+        &mut self,
+        patch: Self::Patch,
+        legs: &[LegDescription],
+        backend: &dyn ConnectionBackend,
+    ) -> Result<Option<ActivationPatch>, InvalidPatch>;
+    fn activate(
+        backend: &dyn ConnectionBackend,
+        key: StreamKey,
+        request: Self,
+    ) -> BoxFuture<'_, Result<Self, String>>;
+    fn connections(core: &Core) -> &Mutex<HashMap<Uuid, Connection<Self>>>;
+    /// The resources of this kind in `description`, with their ids and setups.
+    fn derive_all(description: &NodeDescription) -> Vec<(Uuid, StreamKey, Self)>;
+}
+
+impl Endpoint for SenderSetup {
+    type Patch = SenderPatch;
+
+    fn activation(&self) -> &Activation {
+        &self.activation
+    }
+
+    fn activation_mut(&mut self) -> &mut Activation {
+        &mut self.activation
+    }
+
+    fn requested_activation(patch: &Self::Patch) -> Option<&ActivationPatch> {
+        patch.activation.as_ref()
+    }
+
+    fn stage(
+        &mut self,
+        patch: Self::Patch,
+        legs: &[LegDescription],
+        _backend: &dyn ConnectionBackend,
+    ) -> Result<Option<ActivationPatch>, InvalidPatch> {
+        self.apply(patch, legs)
+    }
+
+    fn activate(
+        backend: &dyn ConnectionBackend,
+        key: StreamKey,
+        request: Self,
+    ) -> BoxFuture<'_, Result<Self, String>> {
+        backend.activate_sender(key, request)
+    }
+
+    fn connections(core: &Core) -> &Mutex<HashMap<Uuid, Connection<Self>>> {
+        &core.senders
+    }
+
+    fn derive_all(description: &NodeDescription) -> Vec<(Uuid, StreamKey, Self)> {
+        description
+            .senders
+            .iter()
+            .map(|s| {
+                (
+                    ids::sender_id(&description.seed, s.key),
+                    s.key,
+                    SenderSetup::derive(description, s),
+                )
+            })
+            .collect()
+    }
+}
+
+impl Endpoint for ReceiverSetup {
+    type Patch = ReceiverPatch;
+
+    fn activation(&self) -> &Activation {
+        &self.activation
+    }
+
+    fn activation_mut(&mut self) -> &mut Activation {
+        &mut self.activation
+    }
+
+    fn requested_activation(patch: &Self::Patch) -> Option<&ActivationPatch> {
+        patch.activation.as_ref()
+    }
+
+    fn stage(
+        &mut self,
+        patch: Self::Patch,
+        legs: &[LegDescription],
+        backend: &dyn ConnectionBackend,
+    ) -> Result<Option<ActivationPatch>, InvalidPatch> {
+        self.apply(patch, legs, |sdp| {
+            backend.parse_receiver_sdp(sdp, legs.len())
+        })
+    }
+
+    fn activate(
+        backend: &dyn ConnectionBackend,
+        key: StreamKey,
+        request: Self,
+    ) -> BoxFuture<'_, Result<Self, String>> {
+        backend.activate_receiver(key, request)
+    }
+
+    fn connections(core: &Core) -> &Mutex<HashMap<Uuid, Connection<Self>>> {
+        &core.receivers
+    }
+
+    fn derive_all(description: &NodeDescription) -> Vec<(Uuid, StreamKey, Self)> {
+        description
+            .receivers
+            .iter()
+            .map(|r| {
+                (
+                    ids::receiver_id(&description.seed, r.key),
+                    r.key,
+                    ReceiverSetup::derive(description, r),
+                )
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Published {
+    /// `None` while NMOS is disabled
+    pub description: Option<NodeDescription>,
+    pub registry: Registry,
+}
+
+pub(crate) struct Core {
+    published: RwLock<Published>,
+    senders: Mutex<HashMap<Uuid, Connection<SenderSetup>>>,
+    receivers: Mutex<HashMap<Uuid, Connection<ReceiverSetup>>>,
+    backend: Arc<dyn ConnectionBackend>,
+    /// Counts changes of the published resources or the description.
+    changes: watch::Sender<u64>,
+}
+
+impl Core {
+    pub fn new(backend: Arc<dyn ConnectionBackend>) -> Self {
+        Self {
+            published: RwLock::default(),
+            senders: Mutex::default(),
+            receivers: Mutex::default(),
+            backend,
+            changes: watch::Sender::new(0),
+        }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub fn published(&self) -> RwLockReadGuard<'_, Published> {
+        self.published.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Read the published state, failing while NMOS is disabled.
+    pub fn read<R>(&self, f: impl FnOnce(&NodeDescription, &Registry) -> R) -> Result<R, ApiError> {
+        let published = self.published();
+        let description = published
+            .description
+            .as_ref()
+            .ok_or_else(ApiError::disabled)?;
+        Ok(f(description, &published.registry))
+    }
+
+    fn legs(&self) -> Result<Vec<LegDescription>, ApiError> {
+        self.read(|d, _| d.legs.clone())
+    }
+
+    /// Publish a new description, or stop publishing with `None`.
+    pub async fn set_description(&self, description: Option<NodeDescription>) {
+        let legs_changed = {
+            let mut published = self.published.write().unwrap_or_else(|e| e.into_inner());
+            if published.description == description {
+                return;
+            }
+            let legs_changed = published.description.as_ref().map(|d| d.legs.len())
+                != description.as_ref().map(|d| d.legs.len());
+            match &description {
+                Some(d) => {
+                    published.registry.update(model::build(d));
+                }
+                None => published.registry.clear(),
+            }
+            published.description = description.clone();
+            legs_changed
+        };
+        self.sync::<SenderSetup>(description.as_ref(), legs_changed)
+            .await;
+        self.sync::<ReceiverSetup>(description.as_ref(), legs_changed)
+            .await;
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Follow the senders or receivers of the description: add new ones, forget removed ones, and take
+    /// over changes made elsewhere into what is active.
+    async fn sync<E: Endpoint>(&self, description: Option<&NodeDescription>, legs_changed: bool) {
+        let wanted = description.map(E::derive_all).unwrap_or_default();
+        let mut connections = E::connections(self).lock().await;
+        connections.retain(|id, connection| {
+            let keep = wanted.iter().any(|(it, _, _)| it == id);
+            if !keep && let Some(pending) = connection.pending.take() {
+                pending.abort();
+            }
+            keep
+        });
+        for (id, key, derived) in wanted {
+            match connections.get_mut(&id) {
+                Some(connection) if legs_changed => {
+                    if let Some(pending) = connection.pending.take() {
+                        pending.abort();
+                    }
+                    connection.staged = derived.clone();
+                    connection.active = derived.clone();
+                    connection.derived = derived;
+                }
+                Some(connection) => {
+                    if connection.derived != derived {
+                        let activation = connection.active.activation().clone();
+                        connection.active = derived.clone();
+                        *connection.active.activation_mut() = activation;
+                        connection.derived = derived;
+                    }
+                }
+                None => {
+                    connections.insert(
+                        id,
+                        Connection {
+                            key,
+                            staged: derived.clone(),
+                            active: derived.clone(),
+                            derived,
+                            pending: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// The ids of the senders or receivers.
+    pub async fn ids<E: Endpoint>(&self) -> Result<Vec<Uuid>, ApiError> {
+        self.legs()?;
+        let mut ids: Vec<Uuid> = E::connections(self).lock().await.keys().copied().collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub async fn staged<E: Endpoint>(&self, id: &Uuid) -> Result<E, ApiError> {
+        self.legs()?;
+        let connections = E::connections(self).lock().await;
+        let connection = connections.get(id).ok_or_else(ApiError::not_found)?;
+        Ok(connection.staged.clone())
+    }
+
+    pub async fn active<E: Endpoint>(&self, id: &Uuid) -> Result<E, ApiError> {
+        self.legs()?;
+        let connections = E::connections(self).lock().await;
+        let connection = connections.get(id).ok_or_else(ApiError::not_found)?;
+        Ok(connection.active.clone())
+    }
+
+    /// The stream key of a sender or receiver.
+    pub async fn key<E: Endpoint>(&self, id: &Uuid) -> Result<StreamKey, ApiError> {
+        self.legs()?;
+        let connections = E::connections(self).lock().await;
+        let connection = connections.get(id).ok_or_else(ApiError::not_found)?;
+        Ok(connection.key)
+    }
+
+    /// Stage a PATCH and carry out the activation it requests. Responds with the status and the body.
+    pub async fn patch<E: Endpoint>(
+        self: &Arc<Self>,
+        id: Uuid,
+        patch: E::Patch,
+    ) -> Result<(StatusCode, E), ApiError> {
+        let legs = self.legs()?;
+        let mut connections = E::connections(self).lock().await;
+        let connection = connections.get_mut(&id).ok_or_else(ApiError::not_found)?;
+
+        let cancels = matches!(E::requested_activation(&patch), Some(a) if a.mode.is_none());
+        if connection.pending.is_some() && !cancels {
+            return Err(ApiError::new(
+                StatusCode::LOCKED,
+                "A scheduled activation is pending; cancel it first by setting activation.mode to null",
+            ));
+        }
+
+        let Some(activation) = connection.staged.stage(patch, &legs, &*self.backend)? else {
+            return Ok((StatusCode::OK, connection.staged.clone()));
+        };
+
+        match activation.mode {
+            None => {
+                if let Some(pending) = connection.pending.take() {
+                    pending.abort();
+                }
+                *connection.staged.activation_mut() = Activation::default();
+                Ok((StatusCode::OK, connection.staged.clone()))
+            }
+            Some(ActivationMode::ActivateImmediate) => {
+                let mut request = connection.staged.clone();
+                *request.activation_mut() = Activation::default();
+                let result = E::activate(&*self.backend, connection.key, request).await;
+                *connection.staged.activation_mut() = Activation::default();
+                let applied = Activation {
+                    mode: Some(ActivationMode::ActivateImmediate),
+                    requested_time: None,
+                    activation_time: Some(TaiTime::now()),
+                };
+                match result {
+                    Ok(mut active) => {
+                        *active.activation_mut() = applied.clone();
+                        connection.active = active;
+                        let mut response = connection.staged.clone();
+                        *response.activation_mut() = applied;
+                        Ok((StatusCode::OK, response))
+                    }
+                    Err(e) => Err(ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Activation failed: {e}"),
+                    )),
+                }
+            }
+            Some(mode) => {
+                let requested = activation.requested_time.ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "A scheduled activation needs a requested_time",
+                    )
+                })?;
+                let at = match mode {
+                    ActivationMode::ActivateScheduledRelative => {
+                        TaiTime::now().plus(requested.as_duration())
+                    }
+                    _ => requested,
+                };
+                *connection.staged.activation_mut() = Activation {
+                    mode: Some(mode),
+                    requested_time: Some(requested),
+                    activation_time: Some(at),
+                };
+                let core = self.clone();
+                connection.pending = Some(tokio::spawn(async move {
+                    let delay = at
+                        .to_system()
+                        .duration_since(SystemTime::now())
+                        .unwrap_or_default();
+                    tokio::time::sleep(delay).await;
+                    core.run_scheduled::<E>(id).await;
+                }));
+                Ok((StatusCode::ACCEPTED, connection.staged.clone()))
+            }
+        }
+    }
+
+    async fn run_scheduled<E: Endpoint>(&self, id: Uuid) {
+        let mut connections = E::connections(self).lock().await;
+        let Some(connection) = connections.get_mut(&id) else {
+            return;
+        };
+        connection.pending = None;
+        let scheduled = std::mem::take(connection.staged.activation_mut());
+        let request = connection.staged.clone();
+        info!("Carrying out the scheduled activation of {id} …");
+        match E::activate(&*self.backend, connection.key, request).await {
+            Ok(mut active) => {
+                *active.activation_mut() = Activation {
+                    activation_time: Some(TaiTime::now()),
+                    ..scheduled
+                };
+                connection.active = active;
+            }
+            Err(e) => warn!("The scheduled activation of {id} failed: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test {
+    use super::*;
+    use crate::{connection::AutoOr, model::test::description};
+    use serde_json::json;
+    use std::{net::IpAddr, sync::Mutex as StdMutex, time::Duration};
+
+    /// Records activations and resolves `auto` destinations to a fixed address.
+    #[derive(Default)]
+    pub struct TestBackend {
+        pub sender_activations: StdMutex<Vec<(StreamKey, SenderSetup)>>,
+        pub fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl ConnectionBackend for TestBackend {
+        fn activate_sender(
+            &self,
+            key: StreamKey,
+            mut request: SenderSetup,
+        ) -> BoxFuture<'_, Result<SenderSetup, String>> {
+            Box::pin(async move {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("nope".to_owned());
+                }
+                self.sender_activations
+                    .lock()
+                    .unwrap()
+                    .push((key, request.clone()));
+                for params in &mut request.transport_params {
+                    if params.destination_ip == AutoOr::Auto {
+                        params.destination_ip = AutoOr::Value("239.9.9.9".parse().unwrap());
+                    }
+                }
+                Ok(request)
+            })
+        }
+
+        fn activate_receiver(
+            &self,
+            _key: StreamKey,
+            request: ReceiverSetup,
+        ) -> BoxFuture<'_, Result<ReceiverSetup, String>> {
+            Box::pin(async move { Ok(request) })
+        }
+
+        fn parse_receiver_sdp(
+            &self,
+            _sdp: &str,
+            _legs: usize,
+        ) -> Result<Vec<ReceiverTransportParams>, String> {
+            Ok(vec![])
+        }
+    }
+
+    pub async fn core() -> (Arc<Core>, Arc<TestBackend>) {
+        let backend = Arc::new(TestBackend::default());
+        let core = Arc::new(Core::new(backend.clone()));
+        core.set_description(Some(description())).await;
+        (core, backend)
+    }
+
+    fn patch(value: serde_json::Value) -> SenderPatch {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn immediate_activation() {
+        let (core, backend) = core().await;
+        let id = ids::sender_id(&description().seed, 1);
+        let (status, response) = core
+            .patch::<SenderSetup>(
+                id,
+                patch(json!({
+                    "transport_params": [{ "destination_ip": "auto" }],
+                    "activation": { "mode": "activate_immediate" },
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            response.activation.mode,
+            Some(ActivationMode::ActivateImmediate)
+        );
+        assert!(response.activation.activation_time.is_some());
+        assert_eq!(backend.sender_activations.lock().unwrap().len(), 1);
+
+        let staged = core.staged::<SenderSetup>(&id).await.unwrap();
+        assert_eq!(staged.activation, Activation::default());
+        let active = core.active::<SenderSetup>(&id).await.unwrap();
+        assert_eq!(
+            active.transport_params[0].destination_ip,
+            AutoOr::Value("239.9.9.9".parse::<IpAddr>().unwrap())
+        );
+        assert_eq!(
+            active.activation.mode,
+            Some(ActivationMode::ActivateImmediate)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_activation_keeps_active() {
+        let (core, backend) = core().await;
+        backend
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let id = ids::sender_id(&description().seed, 1);
+        let before = core.active::<SenderSetup>(&id).await.unwrap();
+        let err = core
+            .patch::<SenderSetup>(
+                id,
+                patch(json!({
+                    "master_enable": false,
+                    "activation": { "mode": "activate_immediate" },
+                })),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(core.active::<SenderSetup>(&id).await.unwrap(), before);
+        // what was staged is kept
+        assert!(!core.staged::<SenderSetup>(&id).await.unwrap().master_enable);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_activation_locks_until_done_or_cancelled() {
+        let (core, backend) = core().await;
+        let id = ids::sender_id(&description().seed, 1);
+        let (status, response) = core
+            .patch::<SenderSetup>(
+                id,
+                patch(json!({
+                    "master_enable": false,
+                    "activation": { "mode": "activate_scheduled_relative", "requested_time": "1:0" },
+                })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(response.activation.activation_time.is_some());
+
+        let err = core
+            .patch::<SenderSetup>(id, patch(json!({ "master_enable": true })))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::LOCKED);
+        assert!(backend.sender_activations.lock().unwrap().is_empty());
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // let the activation task run
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(backend.sender_activations.lock().unwrap().len(), 1);
+        let active = core.active::<SenderSetup>(&id).await.unwrap();
+        assert!(!active.master_enable);
+        assert_eq!(
+            active.activation.mode,
+            Some(ActivationMode::ActivateScheduledRelative)
+        );
+        let staged = core.staged::<SenderSetup>(&id).await.unwrap();
+        assert_eq!(staged.activation, Activation::default());
+
+        // cancelling
+        core.patch::<SenderSetup>(
+            id,
+            patch(json!({
+                "activation": { "mode": "activate_scheduled_relative", "requested_time": "1:0" },
+            })),
+        )
+        .await
+        .unwrap();
+        let (status, response) = core
+            .patch::<SenderSetup>(id, patch(json!({ "activation": { "mode": null } })))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response.activation, Activation::default());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(backend.sender_activations.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn changes_made_elsewhere_become_active() {
+        let (core, _) = core().await;
+        let mut description = description();
+        let id = ids::receiver_id(&description.seed, 2);
+        assert!(
+            !core
+                .active::<ReceiverSetup>(&id)
+                .await
+                .unwrap()
+                .master_enable
+        );
+        description.receivers[0].running = true;
+        core.set_description(Some(description.clone())).await;
+        assert!(
+            core.active::<ReceiverSetup>(&id)
+                .await
+                .unwrap()
+                .master_enable
+        );
+        // staged stays what the controller staged
+        assert!(
+            !core
+                .staged::<ReceiverSetup>(&id)
+                .await
+                .unwrap()
+                .master_enable
+        );
+
+        description.receivers.clear();
+        core.set_description(Some(description)).await;
+        assert_eq!(
+            core.active::<ReceiverSetup>(&id).await.unwrap_err(),
+            ApiError::not_found()
+        );
+        core.set_description(None).await;
+        assert_eq!(
+            core.ids::<ReceiverSetup>().await.unwrap_err(),
+            ApiError::disabled()
+        );
+    }
+}
