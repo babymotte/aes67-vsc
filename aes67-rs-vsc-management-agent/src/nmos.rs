@@ -74,10 +74,13 @@ pub(crate) struct NmosRuntime {
     pub ptp: Option<PtpClock>,
 }
 
+/// The PTP clock the senders reference, as their session descriptions announce it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PtpClock {
+    /// The grandmaster, or zeros for a traceable clock whose grandmaster is unknown.
     pub gmid: [u8; 8],
     pub locked: bool,
+    pub traceable: bool,
 }
 
 /// Start the NMOS node of application `app_id`, whose APIs are served on `http_port`. Returns the router
@@ -290,8 +293,12 @@ async fn describe(
         })
         .collect();
     let clock = match runtime.ptp {
-        Some(PtpClock { gmid, locked }) => ClockDescription::Ptp {
-            traceable: false,
+        Some(PtpClock {
+            gmid,
+            locked,
+            traceable,
+        }) => ClockDescription::Ptp {
+            traceable,
             gmid,
             locked,
         },

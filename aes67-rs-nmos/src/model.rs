@@ -109,16 +109,6 @@ fn sender_transport(sender: &SenderDescription) -> &'static str {
     }
 }
 
-/// The transport of a sender, as IS-04 and the IS-05 `transporttype` endpoint name it.
-pub fn sender_transport_of(description: &NodeDescription, key: ids::StreamKey) -> &'static str {
-    description
-        .senders
-        .iter()
-        .find(|it| it.key == key)
-        .map(sender_transport)
-        .unwrap_or(TRANSPORT_RTP_MCAST)
-}
-
 /// The resources of the node, without their versions.
 pub fn build(description: &NodeDescription) -> BTreeMap<Kind, BTreeMap<Uuid, Value>> {
     let seed = &description.seed;
@@ -380,6 +370,18 @@ impl Registry {
             }
         }
         changed_any
+    }
+
+    /// Give resource `id` a new version although its content is the same, e.g. because it was activated.
+    /// Returns whether it exists.
+    pub fn touch(&mut self, kind: Kind, id: &Uuid) -> bool {
+        let Some(versioned) = self.resources.get_mut(&kind).and_then(|it| it.get_mut(id)) else {
+            return false;
+        };
+        versioned.version = self.clock.next();
+        let counter = self.counters.entry(kind).or_default();
+        *counter = counter.wrapping_add(1);
+        true
     }
 
     pub fn clear(&mut self) {

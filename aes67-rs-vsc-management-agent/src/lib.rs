@@ -509,16 +509,27 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
     /// Tell the NMOS node about running streams and the clock, if anything changed.
     fn publish_nmos_runtime(&self) {
-        let ptp = self
+        // the clock as the senders' session descriptions reference it
+        let status = self
             .ptp_status
             .as_ref()
             .and_then(|status| match &*status.borrow() {
-                PtpStatus::Available(info) => Some(PtpClock {
-                    gmid: info.grandmaster_identity.0,
-                    locked: info.gm_present,
-                }),
+                PtpStatus::Available(info) => Some((info.grandmaster_identity.0, info.gm_present)),
                 _ => None,
             });
+        let ptp = match &self.refclk {
+            RefClk::Traceable => Some(PtpClock {
+                gmid: status.map(|(gmid, _)| gmid).unwrap_or_default(),
+                locked: status.is_none_or(|(_, locked)| locked),
+                traceable: true,
+            }),
+            RefClk::Master { mac, .. } => parse_eui64(mac).map(|gmid| PtpClock {
+                gmid,
+                locked: status.is_none_or(|(_, locked)| locked),
+                traceable: false,
+            }),
+            RefClk::Other(_) => None,
+        };
         let runtime = NmosRuntime {
             running_senders: self.running_senders.clone(),
             running_receivers: self.running_receivers.clone(),
@@ -1844,6 +1855,16 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     }
 }
 
+/// An EUI-64 as `ts-refclk` writes it, e.g. `00-1D-C1-FF-FE-0F-FA-D0`.
+fn parse_eui64(value: &str) -> Option<[u8; 8]> {
+    let mut bytes = [0; 8];
+    let mut parts = value.split('-');
+    for byte in &mut bytes {
+        *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(bytes)
+}
+
 /// An error as text, e.g. for an IS-05 response.
 fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -2182,6 +2203,16 @@ mod refclk_test {
             offset_from_master_ns: 0,
             mean_path_delay_ns: 0.0,
         })
+    }
+
+    #[test]
+    fn eui64_as_refclk_writes_it() {
+        let RefClk::Master { mac, .. } = RefClk::ptp_grandmaster(GM, 0) else {
+            panic!("not a grandmaster");
+        };
+        assert_eq!(parse_eui64(&mac), Some(GM.0));
+        assert_eq!(parse_eui64("00-1D-C1"), None);
+        assert_eq!(parse_eui64("00-1D-C1-FF-FE-0F-FA-D0-00"), None);
     }
 
     #[test]

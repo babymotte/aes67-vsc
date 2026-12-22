@@ -20,12 +20,12 @@
 
 use crate::{
     connection::{
-        Activation, ActivationMode, ActivationPatch, InvalidPatch, ReceiverPatch, ReceiverSetup,
-        ReceiverTransportParams, SenderPatch, SenderSetup,
+        Activation, ActivationMode, ActivationPatch, AutoOr, InvalidPatch, ReceiverPatch,
+        ReceiverSetup, ReceiverTransportParams, SenderPatch, SenderSetup,
     },
     description::{LegDescription, NodeDescription},
     ids::{self, StreamKey},
-    model::{self, Registry},
+    model::{self, Kind, Registry},
     tai::TaiTime,
 };
 use axum::http::StatusCode;
@@ -35,13 +35,13 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, RwLock, RwLockReadGuard},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     sync::{Mutex, watch},
     task::JoinHandle,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -117,6 +117,8 @@ pub(crate) struct Connection<E> {
 
 pub(crate) trait Endpoint: Clone + Serialize + PartialEq + Send + Sync + 'static {
     type Patch: DeserializeOwned + Send + 'static;
+    /// The kind of the IS-04 resource.
+    const KIND: Kind;
 
     fn activation(&self) -> &Activation;
     fn activation_mut(&mut self) -> &mut Activation;
@@ -135,10 +137,14 @@ pub(crate) trait Endpoint: Clone + Serialize + PartialEq + Send + Sync + 'static
     fn connections(core: &Core) -> &Mutex<HashMap<Uuid, Connection<Self>>>;
     /// The resources of this kind in `description`, with their ids and setups.
     fn derive_all(description: &NodeDescription) -> Vec<(Uuid, StreamKey, Self)>;
+    /// The setup without what the backend cannot report: the activation, and the parameters of legs
+    /// that are not enabled. Two setups that agree here describe the same state of the stream.
+    fn settled(&self) -> Self;
 }
 
 impl Endpoint for SenderSetup {
     type Patch = SenderPatch;
+    const KIND: Kind = Kind::Sender;
 
     fn activation(&self) -> &Activation {
         &self.activation
@@ -186,10 +192,21 @@ impl Endpoint for SenderSetup {
             })
             .collect()
     }
+
+    fn settled(&self) -> Self {
+        let mut it = self.clone();
+        it.activation = Activation::default();
+        for params in it.transport_params.iter_mut().filter(|p| !p.rtp_enabled) {
+            params.destination_ip = AutoOr::Auto;
+            params.destination_port = AutoOr::Auto;
+        }
+        it
+    }
 }
 
 impl Endpoint for ReceiverSetup {
     type Patch = ReceiverPatch;
+    const KIND: Kind = Kind::Receiver;
 
     fn activation(&self) -> &Activation {
         &self.activation
@@ -239,6 +256,20 @@ impl Endpoint for ReceiverSetup {
             })
             .collect()
     }
+
+    fn settled(&self) -> Self {
+        let mut it = self.clone();
+        it.activation = Activation::default();
+        if it.transport_file.data.is_none() {
+            it.transport_file.kind = None;
+        }
+        for params in it.transport_params.iter_mut().filter(|p| !p.rtp_enabled) {
+            params.source_ip = None;
+            params.multicast_ip = None;
+            params.destination_port = AutoOr::Auto;
+        }
+        it
+    }
 }
 
 #[derive(Default)]
@@ -255,7 +286,12 @@ pub(crate) struct Core {
     backend: Arc<dyn ConnectionBackend>,
     /// Counts changes of the published resources or the description.
     changes: watch::Sender<u64>,
+    /// How long an activation waits for the description to show its result, see [`Core::settle`].
+    settle_timeout: Duration,
 }
+
+/// How long an activation waits at most for the backend's description to show it.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Core {
     pub fn new(backend: Arc<dyn ConnectionBackend>) -> Self {
@@ -265,6 +301,7 @@ impl Core {
             receivers: Mutex::default(),
             backend,
             changes: watch::Sender::new(0),
+            settle_timeout: SETTLE_TIMEOUT,
         }
     }
 
@@ -308,11 +345,54 @@ impl Core {
             published.description = description.clone();
             legs_changed
         };
+        // before the connections are synced, which waits for activations that wait for this, see
+        // `settle`
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
         self.sync::<SenderSetup>(description.as_ref(), legs_changed)
             .await;
         self.sync::<ReceiverSetup>(description.as_ref(), legs_changed)
             .await;
-        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// An activation changes the IS-04 resource, even if it leaves everything as it was.
+    fn activated<E: Endpoint>(&self, id: &Uuid) {
+        let touched = self
+            .published
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .registry
+            .touch(E::KIND, id);
+        if touched {
+            self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    /// Wait until the published description shows the result of an activation of stream `key`, so that
+    /// everything derived from it (IS-04 resources, the transport file) agrees with what is active
+    /// once the activation is reported. Gives up after `settle_timeout`.
+    async fn settle<E: Endpoint>(&self, key: StreamKey, result: &E) {
+        let expected = result.settled();
+        let mut changes = self.changes.subscribe();
+        let deadline = tokio::time::Instant::now() + self.settle_timeout;
+        loop {
+            let settled = match &self.published().description {
+                Some(description) => E::derive_all(description)
+                    .into_iter()
+                    .any(|(_, k, setup)| k == key && setup.settled() == expected),
+                // disabled meanwhile
+                None => true,
+            };
+            if settled {
+                return;
+            }
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    debug!("The description does not show the activation of {key} yet.");
+                    return;
+                }
+            }
+        }
     }
 
     /// Follow the senders or receivers of the description: add new ones, forget removed ones, and take
@@ -433,6 +513,8 @@ impl Core {
                 };
                 match result {
                     Ok(mut active) => {
+                        self.settle(connection.key, &active).await;
+                        self.activated::<E>(&id);
                         *active.activation_mut() = applied.clone();
                         connection.active = active;
                         let mut response = connection.staged.clone();
@@ -488,6 +570,8 @@ impl Core {
         info!("Carrying out the scheduled activation of {id} …");
         match E::activate(&*self.backend, connection.key, request).await {
             Ok(mut active) => {
+                self.settle(connection.key, &active).await;
+                self.activated::<E>(&id);
                 *active.activation_mut() = Activation {
                     activation_time: Some(TaiTime::now()),
                     ..scheduled
@@ -555,7 +639,10 @@ pub(crate) mod test {
 
     pub async fn core() -> (Arc<Core>, Arc<TestBackend>) {
         let backend = Arc::new(TestBackend::default());
-        let core = Arc::new(Core::new(backend.clone()));
+        let mut core = Core::new(backend.clone());
+        // the test description never shows activations
+        core.settle_timeout = Duration::ZERO;
+        let core = Arc::new(core);
         core.set_description(Some(description())).await;
         (core, backend)
     }
@@ -588,6 +675,21 @@ pub(crate) mod test {
 
         let staged = core.staged::<SenderSetup>(&id).await.unwrap();
         assert_eq!(staged.activation, Activation::default());
+
+        // activating again changes nothing but the version
+        let version = |core: &Core| {
+            core.read(|_, r| r.get(Kind::Sender, &id).unwrap()["version"].clone())
+                .unwrap()
+        };
+        let before = version(&core);
+        core.patch::<SenderSetup>(
+            id,
+            patch(json!({ "activation": { "mode": "activate_immediate" } })),
+        )
+        .await
+        .unwrap();
+        assert_ne!(version(&core), before);
+
         let active = core.active::<SenderSetup>(&id).await.unwrap();
         assert_eq!(
             active.transport_params[0].destination_ip,
@@ -597,6 +699,39 @@ pub(crate) mod test {
             active.activation.mode,
             Some(ActivationMode::ActivateImmediate)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activation_waits_for_the_description() {
+        let backend = Arc::new(TestBackend::default());
+        let core = Arc::new(Core::new(backend));
+        let mut description = description();
+        core.set_description(Some(description.clone())).await;
+        let id = ids::sender_id(&description.seed, 1);
+
+        // the backend's description shows the new destination a little later
+        let corec = core.clone();
+        let later = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            description.senders[0].destinations[0] = Some(("239.9.9.9".parse().unwrap(), 5004));
+            corec.set_description(Some(description)).await;
+        });
+        let start = tokio::time::Instant::now();
+        core.patch::<SenderSetup>(
+            id,
+            patch(json!({
+                "transport_params": [{ "destination_ip": "auto" }],
+                "activation": { "mode": "activate_immediate" },
+            })),
+        )
+        .await
+        .unwrap();
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(300), "{waited:?}");
+        assert!(waited < SETTLE_TIMEOUT, "{waited:?}");
+        later.await.unwrap();
+        let shown = core.read(|d, _| d.senders[0].destinations[0]).unwrap();
+        assert_eq!(shown, Some(("239.9.9.9".parse().unwrap(), 5004)));
     }
 
     #[tokio::test]

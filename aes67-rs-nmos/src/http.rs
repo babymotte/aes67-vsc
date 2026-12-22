@@ -26,14 +26,14 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{MethodRouter, get, post, put},
+    routing::{MethodRouter, any, get, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use tower_http::cors::CorsLayer;
+use std::{sync::Arc, time::Duration};
+use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
 type Shared = State<Arc<Core>>;
@@ -50,12 +50,14 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Paths are served with and without a trailing slash.
+/// Paths are served with and without a trailing slash. Other methods are answered with an error in
+/// the APIs' format.
 fn route(
     router: Router<Arc<Core>>,
     path: &str,
     method: MethodRouter<Arc<Core>>,
 ) -> Router<Arc<Core>> {
+    let method = method.fallback(method_not_allowed);
     router
         .route(path, method.clone())
         .route(&format!("{path}/"), method)
@@ -187,7 +189,36 @@ pub(crate) fn router(core: Arc<Core>) -> Router {
         get(receiver_transport_type),
     );
 
-    router.layer(CorsLayer::permissive()).with_state(core)
+    // unknown paths below /x-nmos, rather than the web UI that serves every other path
+    router = router.route("/x-nmos/{*rest}", any(not_found));
+
+    router.layer(cors()).with_state(core)
+}
+
+async fn method_not_allowed() -> ApiError {
+    ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed")
+}
+
+async fn not_found() -> ApiError {
+    ApiError::not_found()
+}
+
+/// Any origin may use the APIs. Allowed headers and methods are named rather than given as `*`, which
+/// clients such as the AMWA test suite don't take for the names they ask for.
+fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::any())
+        .allow_methods([
+            Method::GET,
+            Method::HEAD,
+            Method::PUT,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers(AllowHeaders::mirror_request())
+        .max_age(Duration::from_secs(3600))
 }
 
 fn parse_id(id: &str) -> ApiResult<Uuid> {
@@ -382,10 +413,9 @@ async fn sender_transport_type(
     State(core): Shared,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let key = core.key::<SenderSetup>(&parse_id(&id)?).await?;
-    Ok(Json(json!(
-        core.read(|d, _| model::sender_transport_of(d, key))?
-    )))
+    core.key::<SenderSetup>(&parse_id(&id)?).await?;
+    // IS-05 names the base transport, not IS-04's multicast or unicast subclass
+    Ok(Json(json!(model::TRANSPORT_RTP)))
 }
 
 async fn receiver_transport_type(
@@ -426,6 +456,37 @@ mod test {
         let value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn cors_names_headers_and_methods() {
+        let (core, _) = core().await;
+        let router = router(core);
+        let request = Request::builder()
+            .method("OPTIONS")
+            .uri("/x-nmos/connection/v1.1/single/senders/")
+            .header(header::ORIGIN, "http://controller")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PATCH")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "Content-Type, Accept",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        let headers = response.headers();
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let allowed = headers[header::ACCESS_CONTROL_ALLOW_HEADERS]
+            .to_str()
+            .unwrap()
+            .to_lowercase();
+        assert!(allowed.contains("content-type") && allowed.contains("accept"));
+        assert!(
+            headers[header::ACCESS_CONTROL_ALLOW_METHODS]
+                .to_str()
+                .unwrap()
+                .contains("PATCH")
+        );
     }
 
     #[tokio::test]
@@ -492,7 +553,7 @@ mod test {
             None,
         )
         .await;
-        assert_eq!(body, json!(model::TRANSPORT_RTP_MCAST));
+        assert_eq!(body, json!(model::TRANSPORT_RTP));
         let (status, body) = call(
             &router,
             "GET",
@@ -545,7 +606,13 @@ mod test {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body[0]["code"], 200);
         assert_eq!(body[1]["code"], 404);
-        let (status, _) = call(&router, "GET", "/x-nmos/connection/v1.1/bulk/senders", None).await;
+        let (status, body) =
+            call(&router, "GET", "/x-nmos/connection/v1.1/bulk/senders", None).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(body["code"], 405);
+        let (status, body) =
+            call(&router, "GET", "/x-nmos/connection/v1.1/nothing/here", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], 404);
     }
 }
