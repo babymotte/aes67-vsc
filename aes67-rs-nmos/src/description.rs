@@ -18,7 +18,7 @@
 //! What the backend tells the node about itself. The node turns it into NMOS resources and works out
 //! which of them changed.
 
-use crate::ids::StreamKey;
+use crate::{ids::StreamKey, registration::discovery::RegistrySettings};
 use std::net::IpAddr;
 use uuid::Uuid;
 
@@ -46,6 +46,8 @@ pub struct NodeDescription {
     pub legs: Vec<LegDescription>,
     pub senders: Vec<SenderDescription>,
     pub receivers: Vec<ReceiverDescription>,
+    /// Where the node finds a Registration API to register with.
+    pub registry: RegistrySettings,
 }
 
 #[derive(Debug, Clone, PartialEq)]

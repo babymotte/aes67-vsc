@@ -36,7 +36,8 @@ use aes67_rs::{
     receiver::config::PartialReceiverConfig,
 };
 use aes67_rs_nmos::{
-    BoxFuture, ConnectionBackend, NodeDescription,
+    BoxFuture, ConnectionBackend, NodeDescription, RegistrationStatus, RegistryService,
+    RegistrySettings,
     connection::{AutoOr, ReceiverSetup, ReceiverTransportParams, SenderSetup},
     description::{
         ClockDescription, InterfaceDescription, LegDescription, ReceiverDescription,
@@ -94,11 +95,41 @@ pub(crate) fn start(
 ) -> Router {
     let (tx, rx) = watch::channel(None);
     let runtime = api.nmos_runtime();
-    let router = aes67_rs_nmos::start(subsys, rx, Arc::new(Backend { api }));
+    let node = aes67_rs_nmos::start(subsys, rx, Arc::new(Backend { api }));
+    let (status_wb, status_app) = (wb.clone(), app_id.clone());
+    let (registration, registries) = (node.registration, node.registries);
+    subsys.spawn("nmos-registration-status", move |s: Subsystem| async move {
+        publish_registration(s, status_app, status_wb, registration, registries).await
+    });
     subsys.spawn("nmos-model", move |s: Subsystem| async move {
         run(s, app_id, wb, runtime, http_port, tx).await
     });
-    router
+    node.router
+}
+
+/// Show the web UI whether and where the node is registered, and which registries it found.
+async fn publish_registration(
+    subsys: Subsystem,
+    app_id: String,
+    wb: Worterbuch,
+    mut registration: watch::Receiver<RegistrationStatus>,
+    mut registries: watch::Receiver<Vec<RegistryService>>,
+) {
+    loop {
+        let status = registration.borrow_and_update().clone();
+        let found = registries.borrow_and_update().clone();
+        wb.set_async(topic!(app_id, "nmos", "registration"), status)
+            .await
+            .ok();
+        wb.set_async(topic!(app_id, "nmos", "registries"), found)
+            .await
+            .ok();
+        select! {
+            changed = registration.changed() => if changed.is_err() { break },
+            changed = registries.changed() => if changed.is_err() { break },
+            _ = subsys.shutdown_requested() => break,
+        }
+    }
 }
 
 async fn run(
@@ -391,6 +422,11 @@ async fn describe(
         });
     }
 
+    let registry = RegistrySettings {
+        url: string(wb, topic!(app_id, "config", "nmos", "registry", "url")).await,
+        domain: string(wb, topic!(app_id, "config", "nmos", "registry", "domain")).await,
+    };
+
     Some(NodeDescription {
         seed,
         label,
@@ -404,6 +440,7 @@ async fn describe(
         legs,
         senders,
         receivers,
+        registry,
     })
 }
 

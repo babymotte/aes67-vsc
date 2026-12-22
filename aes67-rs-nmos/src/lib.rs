@@ -15,12 +15,14 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-//! A peer-to-peer AMWA NMOS node: the IS-04 v1.3 Node API, the IS-05 v1.1 Connection API for RTP
-//! senders and receivers, and DNS-SD over mDNS so controllers find the node without a registry.
+//! An AMWA NMOS node: the IS-04 v1.3 Node API, the IS-05 v1.1 Connection API for RTP senders and
+//! receivers, registration with a Registration API found via DNS-SD (unicast or multicast) or
+//! configured, and peer-to-peer discovery via mDNS while no registry can be used.
 //!
 //! The backend describes the node with a [`NodeDescription`] whenever something may have changed, and
 //! carries out activations through a [`ConnectionBackend`]. [`start`] returns the router serving the
-//! APIs below `/x-nmos`, to be merged into the backend's HTTP server.
+//! APIs below `/x-nmos`, to be merged into the backend's HTTP server, and the state of the
+//! registration.
 
 pub mod connection;
 mod core;
@@ -29,17 +31,36 @@ mod http;
 pub mod ids;
 mod mdns;
 pub mod model;
+pub mod registration;
 pub mod tai;
 
 pub use crate::core::{BoxFuture, ConnectionBackend};
 pub use description::NodeDescription;
+pub use registration::{
+    RegistrationMode, RegistrationStatus,
+    discovery::{DiscoverySource, RegistryService, RegistrySettings},
+};
 
 use crate::core::Core;
 use axum::Router;
+use registration::Timing;
 use std::sync::Arc;
-use tokio::{select, sync::watch};
+use tokio::{
+    select,
+    sync::{Notify, watch},
+};
 use tosub::Subsystem;
 use tracing::info;
+
+/// A running node.
+pub struct Node {
+    /// Serves the APIs below `/x-nmos`.
+    pub router: Router,
+    /// Whether and where the node is registered.
+    pub registration: watch::Receiver<RegistrationStatus>,
+    /// The Registration APIs the node can use.
+    pub registries: watch::Receiver<Vec<RegistryService>>,
+}
 
 /// Start the node in a child of `subsys`. It publishes the descriptions it receives, nothing while it
 /// receives `None`.
@@ -47,20 +68,42 @@ pub fn start(
     subsys: &Subsystem,
     descriptions: watch::Receiver<Option<NodeDescription>>,
     backend: Arc<dyn ConnectionBackend>,
-) -> Router {
+) -> Node {
     let core = Arc::new(Core::new(backend));
+    let (registration_tx, registration) = watch::channel(RegistrationStatus::default());
+    let (registries_tx, registries) = watch::channel(Vec::new());
     let corec = core.clone();
-    subsys.spawn("nmos", move |s: Subsystem| run(s, corec, descriptions));
-    http::router(core)
+    subsys.spawn("nmos", move |s: Subsystem| {
+        run(s, corec, descriptions, registration_tx, registries_tx)
+    });
+    Node {
+        router: http::router(core),
+        registration,
+        registries,
+    }
 }
 
 async fn run(
     subsys: Subsystem,
     core: Arc<Core>,
     mut descriptions: watch::Receiver<Option<NodeDescription>>,
+    registration: watch::Sender<RegistrationStatus>,
+    registries: watch::Sender<Vec<RegistryService>>,
 ) {
+    let requery = Arc::new(Notify::new());
     let corec = core.clone();
-    subsys.spawn("mdns", move |s: Subsystem| mdns::run(s, corec));
+    let status = registration.subscribe();
+    subsys.spawn("mdns", move |s: Subsystem| mdns::run(s, corec, status));
+    let corec = core.clone();
+    let rq = requery.clone();
+    let services = registries.subscribe();
+    subsys.spawn("registry-discovery", move |s: Subsystem| {
+        registration::discovery::run(s, corec, registries, rq)
+    });
+    let corec = core.clone();
+    subsys.spawn("registration", move |s: Subsystem| {
+        registration::run(s, corec, services, requery, registration, Timing::default())
+    });
     loop {
         let description = descriptions.borrow_and_update().clone();
         let enabled = description.is_some();
