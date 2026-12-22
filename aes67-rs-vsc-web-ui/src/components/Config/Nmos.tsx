@@ -83,6 +83,12 @@ export default function Nmos() {
   const audioNics = () =>
     [audioNic(), secondaryAudioNic()].filter((nic) => nic !== "");
   const selected = () => (interfaces().length > 0 ? interfaces() : audioNics());
+  // selected ones that are gone (e.g. an unplugged adapter) are shown too, so they can be removed
+  const shownNics = () =>
+    [...new Set([...availableNics(), ...selected()])].sort((a, b) =>
+      collator.compare(a, b),
+    );
+  const missing = (nic: string) => !availableNics().includes(nic);
   const toggleInterface = (nic: string, on: boolean) => {
     const next = selected().filter((it) => it !== nic);
     if (on) {
@@ -129,15 +135,22 @@ export default function Nmos() {
         class="value"
         title="The network interfaces the node is advertised on and its APIs are announced for; by default the audio interfaces"
       >
-        <For each={availableNics()}>
+        <For each={shownNics()}>
           {(nic) => (
-            <label style={{ "margin-right": "1em", "white-space": "nowrap" }}>
+            <label
+              style={{ "margin-right": "1em", "white-space": "nowrap" }}
+              title={
+                missing(nic)
+                  ? "This network interface does not exist (anymore); the node ignores it"
+                  : undefined
+              }
+            >
               <input
                 type="checkbox"
                 checked={selected().includes(nic)}
                 onChange={(e) => toggleInterface(nic, e.currentTarget.checked)}
               />{" "}
-              {nic}
+              {missing(nic) ? `${nic} (missing)` : nic}
             </label>
           )}
         </For>

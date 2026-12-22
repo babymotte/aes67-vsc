@@ -270,8 +270,20 @@ async fn send(request: RequestBuilder) -> Result<StatusCode, Failure> {
             response.status()
         ))),
         Ok(response) => Ok(response.status()),
-        Err(e) => Err(Failure::Unavailable(e.to_string())),
+        Err(e) => Err(Failure::Unavailable(error_chain(&e))),
     }
+}
+
+/// An error with its causes, which say why a request failed (refused, timed out, …).
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 /// The registration with one Registration API.
@@ -319,13 +331,36 @@ impl<'a> Session<'a> {
 
     async fn post(&self, kind: Kind, data: &Value) -> Result<StatusCode, Failure> {
         let body = json!({ "type": kind.registration_type(), "data": data });
-        send(
-            self.client
-                .post(format!("{}resource", self.api))
-                .header(CONTENT_TYPE, "application/json")
-                .body(body.to_string()),
-        )
-        .await
+        let response = self
+            .client
+            .post(format!("{}resource", self.api))
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|e| Failure::Unavailable(error_chain(&e)))?;
+        let status = response.status();
+        if status.is_server_error() {
+            return Err(Failure::Unavailable(format!("it responded with {status}")));
+        }
+        if status.is_client_error() {
+            // the registry says what is wrong with it
+            let error: Value = response
+                .bytes()
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_slice(&body).ok())
+                .unwrap_or_default();
+            let reason = error["error"].as_str().unwrap_or_default();
+            let details = error["debug"].as_str().unwrap_or_default();
+            warn!(
+                "NMOS registry {} rejected {} {}: {status} {reason} {details}",
+                self.registry.url,
+                kind.registration_type(),
+                data["id"].as_str().unwrap_or_default(),
+            );
+        }
+        Ok(status)
     }
 
     async fn delete(
@@ -407,17 +442,10 @@ impl<'a> Session<'a> {
                 continue;
             }
             let status = self.post(*kind, resource).await?;
-            if !status.is_success() {
-                if *kind == Kind::Node {
-                    return Err(Failure::Rejected(status));
-                }
-                // not tried again until the resource changes
-                warn!(
-                    "NMOS registry {} rejected {} {id}: {status}",
-                    self.registry.url,
-                    kind.registration_type()
-                );
+            if !status.is_success() && *kind == Kind::Node {
+                return Err(Failure::Rejected(status));
             }
+            // a rejected resource (logged by post()) is not tried again until it changes
             self.registered.insert((*kind, *id), version);
         }
         Ok(())
