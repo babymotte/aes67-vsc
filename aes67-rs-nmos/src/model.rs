@@ -127,10 +127,19 @@ pub fn build(description: &NodeDescription) -> BTreeMap<Kind, BTreeMap<Uuid, Val
     let node_id = ids::node_id(seed);
     let device_id = ids::device_id(seed);
     let base = base_url(description);
+    // IS-04 identifies an interface by its MAC address: one without (not there, or not Ethernet)
+    // cannot be described, and streams are not bound to it
+    let present = |name: &str| {
+        description
+            .interfaces
+            .iter()
+            .any(|it| it.name == name && it.mac.is_some())
+    };
     let interface_bindings: Vec<&str> = description
         .legs
         .iter()
         .map(|it| it.interface.as_str())
+        .filter(|name| present(name))
         .collect();
 
     let mut resources: BTreeMap<Kind, BTreeMap<Uuid, Value>> =
@@ -166,14 +175,12 @@ pub fn build(description: &NodeDescription) -> BTreeMap<Kind, BTreeMap<Uuid, Val
     let interfaces: Vec<Value> = description
         .interfaces
         .iter()
-        .map(|it| {
-            let mac = it.mac.map(|m| mac(&m));
-            json!({
+        .filter_map(|it| {
+            Some(json!({
                 "name": it.name,
-                // without a MAC address there is no better port id than the interface name
                 "chassis_id": null,
-                "port_id": mac.unwrap_or_else(|| it.name.clone()),
-            })
+                "port_id": mac(&it.mac?),
+            }))
         })
         .collect();
     resources.get_mut(&Kind::Node).expect("all kinds").insert(
@@ -521,6 +528,26 @@ pub(crate) mod test {
         let sender = built[&Kind::Sender].values().next().unwrap();
         assert_eq!(sender["transport"], TRANSPORT_RTP_MCAST);
         assert_eq!(sender["interface_bindings"][0], "eth0");
+    }
+
+    #[test]
+    fn interfaces_without_mac_address_are_left_out() {
+        let mut description = description();
+        description.interfaces.push(InterfaceDescription {
+            name: "gone0".to_owned(),
+            mac: None,
+        });
+        description.legs.push(LegDescription {
+            interface: "gone0".to_owned(),
+            address: None,
+        });
+        let built = build(&description);
+        let node = built[&Kind::Node].values().next().unwrap();
+        assert_eq!(node["interfaces"].as_array().unwrap().len(), 1);
+        let sender = built[&Kind::Sender].values().next().unwrap();
+        assert_eq!(sender["interface_bindings"], json!(["eth0"]));
+        let receiver = built[&Kind::Receiver].values().next().unwrap();
+        assert_eq!(receiver["interface_bindings"], json!(["eth0"]));
     }
 
     #[test]
