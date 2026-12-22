@@ -16,7 +16,7 @@
  */
 
 //! Advertises the node as `_nmos-node._tcp` over mDNS (peer-to-peer discovery, IS-04 without a
-//! registry).
+//! registry). The advertisement is withdrawn while the node is registered with a registry.
 //!
 //! The responder runs in-process, possibly next to the system's (e.g. Avahi). To stay out of its way, it
 //! announces a host name of its own (`<hostname>-nmos.local.`) and only runs on the interfaces the node
@@ -25,10 +25,11 @@
 use crate::{
     core::Core,
     model::{Kind, NODE_API_VERSION},
+    registration::RegistrationStatus,
 };
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
-use tokio::select;
+use tokio::{select, sync::watch};
 use tosub::Subsystem;
 use tracing::{info, warn};
 
@@ -45,7 +46,10 @@ struct Target {
     txt: Vec<(String, String)>,
 }
 
-fn target(core: &Core) -> Option<Target> {
+fn target(core: &Core, registered: bool) -> Option<Target> {
+    if registered {
+        return None;
+    }
     let published = core.published();
     let description = published.description.as_ref()?;
     if description.api_addresses.is_empty() {
@@ -138,16 +142,22 @@ impl Advertiser {
     }
 }
 
-pub(crate) async fn run(subsys: Subsystem, core: Arc<Core>) {
+pub(crate) async fn run(
+    subsys: Subsystem,
+    core: Arc<Core>,
+    mut status: watch::Receiver<RegistrationStatus>,
+) {
     let mut changes = core.subscribe();
     let mut advertised: Option<(Advertiser, Target)> = None;
     loop {
-        let wanted = target(&core);
+        let registered = status.borrow_and_update().is_registered();
+        let wanted = target(&core, registered);
         if advertised.as_ref().map(|(_, t)| t) != wanted.as_ref() {
             advertised = update(advertised, wanted).await;
         }
         select! {
             changed = changes.changed() => if changed.is_err() { break },
+            changed = status.changed() => if changed.is_err() { break },
             _ = subsys.shutdown_requested() => break,
         }
     }

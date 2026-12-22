@@ -68,6 +68,18 @@ impl Kind {
         }
     }
 
+    /// The resource type in the Registration API: in registrations, and with an `s` in paths.
+    pub fn registration_type(self) -> &'static str {
+        match self {
+            Kind::Node => "node",
+            Kind::Device => "device",
+            Kind::Source => "source",
+            Kind::Flow => "flow",
+            Kind::Sender => "sender",
+            Kind::Receiver => "receiver",
+        }
+    }
+
     /// The key of the version counter in the DNS-SD TXT record.
     pub fn txt_key(self) -> &'static str {
         match self {
@@ -417,6 +429,19 @@ impl Registry {
             .map(Self::with_version)
     }
 
+    /// All resources with their versions, parents before children (node, devices, sources, flows,
+    /// senders, receivers).
+    pub fn snapshot(&self) -> Vec<(Kind, Uuid, Value)> {
+        self.resources
+            .iter()
+            .flat_map(|(kind, resources)| {
+                resources
+                    .iter()
+                    .map(|(id, versioned)| (*kind, *id, Self::with_version(versioned)))
+            })
+            .collect()
+    }
+
     /// How often resources of `kind` changed, wrapping around.
     pub fn counter(&self, kind: Kind) -> u8 {
         self.counters.get(&kind).copied().unwrap_or_default()
@@ -477,6 +502,7 @@ pub(crate) mod test {
                 sender_id: None,
                 sdp: None,
             }],
+            registry: Default::default(),
         }
     }
 

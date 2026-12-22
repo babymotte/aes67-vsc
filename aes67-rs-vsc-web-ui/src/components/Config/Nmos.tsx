@@ -9,7 +9,28 @@ const collator = new Intl.Collator(undefined, {
   sensitivity: "base",
 });
 
-/** The VSC as an NMOS node (IS-04, IS-05), found by controllers via mDNS; changes apply right away. */
+type RegistryService = {
+  name: string;
+  url: string;
+  priority: number;
+  source: "configured" | "multicast" | "unicast";
+};
+
+type RegistrationStatus = {
+  mode: "disabled" | "peerToPeer" | "registered";
+  registry: RegistryService | null;
+};
+
+const sourceNames: Record<RegistryService["source"], string> = {
+  configured: "configured",
+  multicast: "mDNS",
+  unicast: "unicast DNS-SD",
+};
+
+/**
+ * The VSC as an NMOS node (IS-04, IS-05). It registers with a registry if it finds one (or one is
+ * configured), otherwise controllers find it via mDNS (peer-to-peer); changes apply right away.
+ */
 export default function Nmos() {
   const [enabled, setEnabled] = createWbSignal<boolean, boolean>(
     "/config/nmos/enabled",
@@ -32,6 +53,24 @@ export default function Nmos() {
     "/config/audio/nic/secondary",
     "",
   );
+  // empty: discover a registry via DNS-SD
+  const [registryUrl, setRegistryUrl] = createWbSignal<string, string>(
+    "/config/nmos/registry/url",
+    "",
+  );
+  // empty: the system's DNS search domains
+  const [registryDomain, setRegistryDomain] = createWbSignal<string, string>(
+    "/config/nmos/registry/domain",
+    "",
+  );
+  const [registration] = createWbSignal<
+    RegistrationStatus | null,
+    RegistrationStatus
+  >("/nmos/registration", null);
+  const [registries] = createWbSignal<RegistryService[], RegistryService[]>(
+    "/nmos/registries",
+    [],
+  );
   const [nodeId] = createWbSignal<string, string>("/nmos/nodeId", "");
   const [url] = createWbSignal<string, string>("/nmos/url", "");
 
@@ -43,8 +82,7 @@ export default function Nmos() {
   );
   const audioNics = () =>
     [audioNic(), secondaryAudioNic()].filter((nic) => nic !== "");
-  const selected = () =>
-    interfaces().length > 0 ? interfaces() : audioNics();
+  const selected = () => (interfaces().length > 0 ? interfaces() : audioNics());
   const toggleInterface = (nic: string, on: boolean) => {
     const next = selected().filter((it) => it !== nic);
     if (on) {
@@ -64,7 +102,7 @@ export default function Nmos() {
       </label>
       <Select
         id="nmos-enabled"
-        title="Publish the VSC as an NMOS node: controllers find it via mDNS (peer-to-peer, no registry) and connect its senders and receivers through IS-05"
+        title="Publish the VSC as an NMOS node: it registers with an NMOS registry, or, while there is none, controllers find it via mDNS (peer-to-peer); they connect its senders and receivers through IS-05"
         on:change={(e: Event) =>
           setEnabled((e.target as HTMLSelectElement).value === "on")
         }
@@ -124,6 +162,67 @@ export default function Nmos() {
             >
               {`${url()}/x-nmos/node/v1.3/`}
             </a>
+          </Show>
+        </span>
+      </Show>
+
+      <h3>Registry</h3>
+
+      <label class="key" for="nmos-registry-url">
+        Registry URL:
+      </label>
+      <input
+        id="nmos-registry-url"
+        type="text"
+        placeholder="discover via DNS-SD"
+        title="The Registration API to register with, e.g. http://registry:80; empty to discover registries via unicast DNS-SD and mDNS (_nmos-register._tcp)"
+        value={registryUrl()}
+        onChange={(e) => setRegistryUrl(e.currentTarget.value.trim())}
+      />
+
+      <label class="key" for="nmos-registry-domain">
+        DNS-SD Domain:
+      </label>
+      <input
+        id="nmos-registry-domain"
+        type="text"
+        placeholder="system search domains"
+        title="The DNS domain registries are looked up in via unicast DNS-SD; empty for the system's search domains. Registries advertised via mDNS are found as well"
+        disabled={registryUrl() !== ""}
+        value={registryDomain()}
+        onChange={(e) => setRegistryDomain(e.currentTarget.value.trim())}
+      />
+
+      <Show when={enabled()}>
+        <span class="key">Status:</span>
+        <span class="value">
+          {(() => {
+            const status = registration();
+            if (status?.mode === "registered" && status.registry) {
+              return `registered with ${status.registry.name} (${status.registry.url})`;
+            }
+            if (status?.mode === "peerToPeer") {
+              return registries().length > 0
+                ? "peer-to-peer: no registry can be used right now"
+                : "peer-to-peer: no registry found";
+            }
+            return "starting";
+          })()}
+        </span>
+
+        <span class="key">Registries:</span>
+        <span class="value">
+          <Show when={registries().length > 0} fallback="none found">
+            <For
+              each={[...registries()].sort((a, b) => a.priority - b.priority)}
+            >
+              {(registry) => (
+                <div>
+                  {registry.name} ({registry.url}, priority {registry.priority},{" "}
+                  {sourceNames[registry.source]})
+                </div>
+              )}
+            </For>
           </Show>
         </span>
       </Show>

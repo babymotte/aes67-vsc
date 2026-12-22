@@ -7,7 +7,10 @@ description = "A peer-to-peer AMWA NMOS node: IS-04 Node API, IS-05 Connection A
 
 [dependencies]
 axum = { workspace = true }
+hickory-resolver = { workspace = true, features = ["tokio", "system-config"] }
 mdns-sd = { workspace = true }
+rand = { workspace = true, features = ["thread_rng"] }
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
