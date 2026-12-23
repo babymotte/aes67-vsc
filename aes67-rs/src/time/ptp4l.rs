@@ -17,7 +17,7 @@
 
 //! Monitoring of the ptp4l instance that synchronizes a PHC, via its management socket.
 
-use ptp_management::{
+use ptp_management_client::{
     Client, ClockIdentity, CurrentDataSet, DefaultDataSet, ParentDataSet, PortIdentity, PortState,
     TimeStatus,
 };
@@ -118,7 +118,7 @@ fn socket_candidates(configured: Option<&Path>, interface: &str) -> Vec<PathBuf>
         Some(socket) => vec![socket.to_owned()],
         None => vec![
             PathBuf::from(format!("{PER_INTERFACE_SOCKET_PREFIX}{interface}")),
-            PathBuf::from(ptp_management::DEFAULT_RO_SOCKET),
+            PathBuf::from(ptp_management_client::DEFAULT_RO_SOCKET),
         ],
     }
 }
@@ -313,7 +313,7 @@ fn verify_interface(client: &mut Client, interface: &ExpectedInterface) -> Resul
     }
 }
 
-fn query(client: &mut Client) -> ptp_management::Result<PtpInfo> {
+fn query(client: &mut Client) -> ptp_management_client::Result<PtpInfo> {
     let default: DefaultDataSet = client.get()?;
     let current: CurrentDataSet = client.get()?;
     let parent: ParentDataSet = client.get()?;

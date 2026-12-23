@@ -22,9 +22,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # aes67-rs and its workspace dependencies; all other crates are `publish = false`
+      # only aes67-rs; all other crates are `publish = false`
       - name: Publish to crates.io
-        run: cargo publish --locked -p ptp-management -p aes67-rs
+        run: cargo publish --locked -p aes67-rs
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
 

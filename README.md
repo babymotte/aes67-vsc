@@ -39,7 +39,6 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 | [`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc) | The ALSA virtual sound card application, which drives the card of the kernel module from the PTP clock, and `aes67vsc-tick-test`, a test tool that drives the card without networking. |
 | [`snd-aes67vsc`](snd-aes67vsc) | The kernel module that provides the ALSA card (C, GPL-2.0). |
 | [`aes67-rs-c`](aes67-rs-c) | C API and headers for `aes67-rs`. |
-| [`ptp-management`](ptp-management) | Client for `ptp4l`'s management interface, used to monitor the PTP state of PHCs. |
 | [`ptp4l-wrapper`](ptp4l-wrapper) | Starts `ptp4l` from Rust (experimental, not used by the application). |
 | [`linuxptp`](linuxptp), [`systemd`](systemd), [`udev`](udev), [`wireplumber`](wireplumber) | Configuration files used by the install scripts. |
 
