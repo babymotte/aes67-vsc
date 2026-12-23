@@ -297,6 +297,13 @@ pub enum SessionPath {
 /// The session a request URI names: an absolute URL or a path, `/by-name/<name>` (percent-encoded) or
 /// `/by-id/<id>`.
 pub fn parse_session_path(uri: &str) -> Option<SessionPath> {
+    parse_request_path(uri).map(|(path, _)| path)
+}
+
+/// The session a request URI names and the track (media description) of it, if it names one:
+/// `<session path>/trackID=<index>`, as the session's `a=control` attributes give it. A slash in a
+/// session name must be percent-encoded.
+pub fn parse_request_path(uri: &str) -> Option<(SessionPath, Option<usize>)> {
     let path = match RtspUrl::parse(uri) {
         Ok(url) => url.path,
         Err(_) => uri.to_owned(),
@@ -304,14 +311,28 @@ pub fn parse_session_path(uri: &str) -> Option<SessionPath> {
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let path = path.strip_suffix('/').unwrap_or(path);
     if let Some(name) = path.strip_prefix("/by-name/") {
+        let (name, track) = split_track(name)?;
         let name = percent_decode(name);
-        (!name.is_empty()).then_some(SessionPath::ByName(name))
-    } else if let Some(id) = path.strip_prefix("/by-id/") {
-        id.parse().ok().map(SessionPath::ById)
+        (!name.is_empty()).then_some((SessionPath::ByName(name), track))
     } else {
-        None
+        let (id, track) = split_track(path.strip_prefix("/by-id/")?)?;
+        Some((SessionPath::ById(id.parse().ok()?), track))
     }
 }
+
+/// Split `<session>[/trackID=<index>]`. `None` if what follows the session is not a track.
+fn split_track(path: &str) -> Option<(&str, Option<usize>)> {
+    match path.split_once('/') {
+        None => Some((path, None)),
+        Some((session, track)) => {
+            let index = track.strip_prefix(TRACK_PREFIX)?.parse().ok()?;
+            Some((session, Some(index)))
+        }
+    }
+}
+
+/// How the media descriptions of a session are named in its `a=control` attributes.
+pub const TRACK_PREFIX: &str = "trackID=";
 
 pub fn by_name_path(name: &str) -> String {
     format!("/by-name/{}", percent_encode(name))
@@ -439,6 +460,15 @@ mod test {
             parse_session_path("/by-name/Stage left/"),
             Some(SessionPath::ByName("Stage left".to_owned()))
         );
+        assert_eq!(
+            parse_request_path("rtsp://xyz/by-name/Combo%20In%201%2F2/trackID=1"),
+            Some((SessionPath::ByName("Combo In 1/2".to_owned()), Some(1)))
+        );
+        assert_eq!(
+            parse_request_path("/by-id/42/trackID=0/"),
+            Some((SessionPath::ById(42), Some(0)))
+        );
+        assert_eq!(parse_request_path("/by-name/Combo In 1/2"), None);
         assert_eq!(
             parse_session_path("rtsp://xyz/by-id/0815"),
             Some(SessionPath::ById(815))

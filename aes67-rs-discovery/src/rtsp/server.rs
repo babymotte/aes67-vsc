@@ -19,14 +19,22 @@
 //! keeps the connection open; whenever the session changes, its new description is pushed with
 //! `ANNOUNCE`. If the session does not exist (yet), the answer is `404 Not Found`, but the connection
 //! is kept and the description is pushed once it does, as RAVENNA recommends.
+//!
+//! For media players (e.g. VLC), which set up and play what they described, `SETUP` answers with the
+//! stream's multicast group and port, and `PLAY`, `PAUSE` and `TEARDOWN` are acknowledged: the stream
+//! is sent anyway, joining the group is up to the client. Unicast transport is not offered.
 
-use super::{Message, RtspResult, SessionPath, StartLine, parse_session_path, read_message};
-use aes67_rs::receiver::config::SessionInfo;
-use sdp::SessionDescription;
+use super::{
+    Message, RtspResult, SessionPath, StartLine, TRACK_PREFIX, parse_request_path, read_message,
+};
+use aes67_rs::receiver::config::{SessionInfo, SessionLeg};
+use sdp::{SessionDescription, description::common::Attribute};
 use std::{
-    collections::HashMap,
-    net::{Ipv4Addr, SocketAddr},
+    collections::{HashMap, hash_map::RandomState},
+    hash::BuildHasher,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
+    time::SystemTime,
 };
 use tokio::{
     io::{AsyncWriteExt, BufReader},
@@ -39,6 +47,13 @@ use tracing::{debug, info, warn};
 
 /// The announced sessions, by session ID.
 pub type Sessions = HashMap<u64, SessionInfo>;
+
+/// The methods the server supports.
+const PUBLIC: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER";
+/// The TTL of multicast streams, as in their session descriptions.
+const MULTICAST_TTL: u8 = 32;
+/// How long an RTSP session lasts without requests, as told to clients; nothing happens when it ends.
+const SESSION_TIMEOUT_SECS: u32 = 60;
 
 /// Start serving `sessions` on `port` on all interfaces. Returns the server's subsystem, which stops
 /// it (`None` if `subsys` is shutting down), and the port it listens on (useful with port 0).
@@ -106,6 +121,8 @@ async fn serve(
     });
 
     let mut followed: Option<Followed> = None;
+    // the RTSP session of a client that set up a stream
+    let mut rtsp_session: Option<String> = None;
     let mut cseq = 0u32;
     let result = loop {
         select! {
@@ -120,7 +137,8 @@ async fn serve(
                     continue;
                 };
                 let current = sessions.borrow_and_update().clone();
-                let (response, follow) = respond(method, uri, &message, &current, local);
+                let (response, follow) =
+                    respond(method, uri, &message, &current, local, &mut rtsp_session);
                 if let Some(follow) = follow {
                     followed = Some(follow);
                 }
@@ -142,8 +160,8 @@ async fn serve(
                     continue;
                 }
                 cseq += 1;
-                let announce = Message::request("ANNOUNCE", &followed.uri, cseq)
-                    .with_sdp(SessionDescription::from(info).marshal());
+                let announce =
+                    Message::request("ANNOUNCE", &followed.uri, cseq).with_sdp(served_sdp(info));
                 writer.write_all(&announce.to_bytes()).await?;
                 followed.sent = Some(version);
             }
@@ -155,24 +173,37 @@ async fn serve(
 }
 
 /// The response to a request, and the session the client follows from now on, if it asked for one.
+/// `rtsp_session` is the RTSP session of the connection, created by `SETUP`.
 fn respond(
     method: &str,
     uri: &str,
     request: &Message,
     sessions: &Sessions,
     local: SocketAddr,
+    rtsp_session: &mut Option<String>,
 ) -> (Message, Option<Followed>) {
     let cseq = request.cseq();
     if cseq.is_none() {
         return (Message::response(400, "Bad Request", None), None);
     }
-    match method.to_ascii_uppercase().as_str() {
+    let method = method.to_ascii_uppercase();
+    // requests in an RTSP session must name the right one
+    if let Some(requested) = request.header("Session").map(session_id)
+        && rtsp_session.as_deref() != Some(requested)
+        && method != "SETUP"
+    {
+        return (Message::response(454, "Session Not Found", cseq), None);
+    }
+    let with_session = |response: Message, id: &str| {
+        response.with_header("Session", format!("{id};timeout={SESSION_TIMEOUT_SECS}"))
+    };
+    match method.as_str() {
         "OPTIONS" => (
-            Message::response(200, "OK", cseq).with_header("Public", "OPTIONS, DESCRIBE"),
+            Message::response(200, "OK", cseq).with_header("Public", PUBLIC),
             None,
         ),
         "DESCRIBE" => {
-            let Some(path) = parse_session_path(uri) else {
+            let Some((path, None)) = parse_request_path(uri) else {
                 return (Message::response(404, "Not Found", cseq), None);
             };
             // a relative URI is announced as an absolute one
@@ -185,7 +216,7 @@ fn respond(
                 Some(info) => {
                     let response = Message::response(200, "OK", cseq)
                         .with_header("Content-Base", format!("{}/", uri.trim_end_matches('/')))
-                        .with_sdp(SessionDescription::from(info).marshal());
+                        .with_sdp(served_sdp(info));
                     let sent = Some((info.id.id, info.id.version));
                     (response, Some(Followed { uri, path, sent }))
                 }
@@ -199,12 +230,95 @@ fn respond(
                 ),
             }
         }
+        "SETUP" => {
+            let leg = parse_request_path(uri).and_then(|(path, track)| {
+                // without a track: the first one, as for a session with a single stream
+                find(sessions, &path)?
+                    .legs
+                    .iter()
+                    .nth(track.unwrap_or(0))
+                    .map(|(_, leg)| leg.clone())
+            });
+            let Some(leg) = leg else {
+                return (Message::response(404, "Not Found", cseq), None);
+            };
+            let Some(transport) = multicast_transport(&leg) else {
+                return (Message::response(461, "Unsupported Transport", cseq), None);
+            };
+            let id = rtsp_session.get_or_insert_with(new_session_id).clone();
+            let response = Message::response(200, "OK", cseq).with_header("Transport", transport);
+            (with_session(response, &id), None)
+        }
+        "PLAY" | "PAUSE" | "TEARDOWN" | "GET_PARAMETER" | "SET_PARAMETER" => {
+            let Some(id) = rtsp_session.clone() else {
+                return if method == "PLAY" || method == "PAUSE" {
+                    (Message::response(454, "Session Not Found", cseq), None)
+                } else {
+                    // e.g. a keep-alive before anything was set up
+                    (Message::response(200, "OK", cseq), None)
+                };
+            };
+            let mut response = Message::response(200, "OK", cseq);
+            match method.as_str() {
+                "PLAY" => response = response.with_header("Range", "npt=0.000-"),
+                "TEARDOWN" => *rtsp_session = None,
+                _ => {}
+            }
+            (with_session(response, &id), None)
+        }
         _ => (
-            Message::response(501, "Not Implemented", cseq)
-                .with_header("Public", "OPTIONS, DESCRIBE"),
+            Message::response(501, "Not Implemented", cseq).with_header("Public", PUBLIC),
             None,
         ),
     }
+}
+
+/// The session description as served: with `a=control` attributes naming its media descriptions
+/// (`trackID=<index>`, in the order of the legs), so that clients can set them up one by one.
+fn served_sdp(info: &SessionInfo) -> String {
+    let mut sd = SessionDescription::from(info);
+    sd.attributes
+        .push(Attribute::new("control".to_owned(), Some("*".to_owned())));
+    for (index, media) in sd.media_descriptions.iter_mut().enumerate() {
+        media.attributes.push(Attribute::new(
+            "control".to_owned(),
+            Some(format!("{TRACK_PREFIX}{index}")),
+        ));
+    }
+    sd.marshal()
+}
+
+/// The `Transport` of a leg sent to a multicast group (RFC 2326), `None` for a unicast leg.
+fn multicast_transport(leg: &SessionLeg) -> Option<String> {
+    if !leg.destination_ip.is_multicast() {
+        return None;
+    }
+    let rtp = leg.destination_port;
+    let rtcp = leg
+        .rtcp_port
+        .unwrap_or_else(|| aes67_rs::rtcp::rtcp_port(rtp));
+    let ttl = match leg.destination_ip {
+        IpAddr::V4(_) => format!(";ttl={MULTICAST_TTL}"),
+        IpAddr::V6(_) => String::new(),
+    };
+    Some(format!(
+        "RTP/AVP;multicast;destination={};source={};port={rtp}-{rtcp}{ttl}",
+        leg.destination_ip, leg.origin_ip
+    ))
+}
+
+/// The ID of a `Session` header: `<id>[;timeout=<seconds>]`.
+fn session_id(header: &str) -> &str {
+    header.split(';').next().unwrap_or_default().trim()
+}
+
+/// An RTSP session ID nobody can guess easily.
+fn new_session_id() -> String {
+    let seed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|it| it.as_nanos())
+        .unwrap_or_default();
+    format!("{:016X}", RandomState::new().hash_one(seed))
 }
 
 fn find<'a>(sessions: &'a Sessions, path: &SessionPath) -> Option<&'a SessionInfo> {
@@ -338,25 +452,154 @@ mod test {
         .await;
     }
 
-    #[tokio::test]
-    async fn unsupported_methods_are_refused() {
-        let sessions = Sessions::new();
+    /// Send `method` for `uri` with the given `Session` header, returns the status and the response.
+    fn request(
+        method: &str,
+        uri: &str,
+        session: Option<&str>,
+        sessions: &Sessions,
+        rtsp_session: &mut Option<String>,
+    ) -> (u16, Message) {
+        let mut request = Message::request(method, uri, 2);
+        if let Some(session) = session {
+            request = request.with_header("Session", session);
+        }
         let local = SocketAddr::from(([127, 0, 0, 1], 9090));
-        let request = Message::request("SETUP", "rtsp://h/by-id/1", 2);
-        let (response, follow) = respond("SETUP", "rtsp://h/by-id/1", &request, &sessions, local);
-        assert!(follow.is_none());
-        assert!(matches!(
-            response.start,
-            StartLine::Response { status: 501, .. }
-        ));
+        let (response, _) = respond(method, uri, &request, sessions, local, rtsp_session);
         assert_eq!(response.cseq(), Some("2"));
+        let StartLine::Response { status, .. } = response.start else {
+            panic!("not a response");
+        };
+        (status, response)
+    }
+
+    #[test]
+    fn unsupported_methods_are_refused() {
+        let sessions = Sessions::new();
+        let (status, _) = request("RECORD", "rtsp://h/by-id/1", None, &sessions, &mut None);
+        assert_eq!(status, 501);
 
         let mut request = Message::request("OPTIONS", "*", 1);
         request.headers.clear();
-        let (response, _) = respond("OPTIONS", "*", &request, &sessions, local);
+        let local = SocketAddr::from(([127, 0, 0, 1], 9090));
+        let (response, _) = respond("OPTIONS", "*", &request, &sessions, local, &mut None);
         assert!(matches!(
             response.start,
             StartLine::Response { status: 400, .. }
         ));
+    }
+
+    #[test]
+    fn each_leg_is_set_up_as_its_multicast_group() {
+        let mut info = session(42, 1, "Stage left");
+        info.legs.secondary = Some(SessionLeg {
+            destination_ip: IpAddr::from([239, 70, 1, 1]),
+            destination_port: 5006,
+            origin_ip: IpAddr::from([192, 168, 2, 10]),
+            refclk: RefClk::Traceable,
+            rtcp_port: Some(6000),
+        });
+        let sessions = sessions(&[info]);
+        let base = "rtsp://h:9090/by-name/Stage%20left";
+        let mut rtsp_session = None;
+
+        let (status, response) = request(
+            "SETUP",
+            &format!("{base}/trackID=0"),
+            None,
+            &sessions,
+            &mut rtsp_session,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(
+            response.header("Transport"),
+            Some(
+                "RTP/AVP;multicast;destination=239.69.1.1;source=192.168.1.10;port=5004-5005;ttl=32"
+            )
+        );
+        let id = rtsp_session.clone().expect("session created");
+        assert_eq!(
+            response.header("Session"),
+            Some(format!("{id};timeout=60").as_str())
+        );
+
+        // the second track joins the same RTSP session
+        let (status, response) = request(
+            "SETUP",
+            &format!("{base}/trackID=1"),
+            Some(&id),
+            &sessions,
+            &mut rtsp_session,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(
+            response.header("Transport"),
+            Some(
+                "RTP/AVP;multicast;destination=239.70.1.1;source=192.168.2.10;port=5006-6000;ttl=32"
+            )
+        );
+        assert_eq!(rtsp_session.as_deref(), Some(id.as_str()));
+
+        let (status, response) = request("PLAY", base, Some(&id), &sessions, &mut rtsp_session);
+        assert_eq!(status, 200);
+        assert_eq!(response.header("Range"), Some("npt=0.000-"));
+        let (status, _) = request(
+            "GET_PARAMETER",
+            base,
+            Some(&id),
+            &sessions,
+            &mut rtsp_session,
+        );
+        assert_eq!(status, 200);
+        let (status, _) = request("TEARDOWN", base, Some(&id), &sessions, &mut rtsp_session);
+        assert_eq!(status, 200);
+        assert!(rtsp_session.is_none());
+
+        let (status, _) = request(
+            "SETUP",
+            &format!("{base}/trackID=2"),
+            None,
+            &sessions,
+            &mut rtsp_session,
+        );
+        assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn play_needs_a_session() {
+        let sessions = sessions(&[session(42, 1, "Mic")]);
+        let mut rtsp_session = None;
+        let (status, _) = request("PLAY", "/by-name/Mic", None, &sessions, &mut rtsp_session);
+        assert_eq!(status, 454);
+        request("SETUP", "/by-name/Mic", None, &sessions, &mut rtsp_session);
+        let (status, _) = request(
+            "PLAY",
+            "/by-name/Mic",
+            Some("wrong"),
+            &sessions,
+            &mut rtsp_session,
+        );
+        assert_eq!(status, 454);
+    }
+
+    #[test]
+    fn unicast_streams_cannot_be_set_up() {
+        let mut info = session(42, 1, "Direct");
+        info.legs.primary.destination_ip = IpAddr::from([192, 168, 1, 20]);
+        let (status, _) = request(
+            "SETUP",
+            "/by-name/Direct",
+            None,
+            &sessions(&[info]),
+            &mut None,
+        );
+        assert_eq!(status, 461);
+    }
+
+    #[test]
+    fn served_description_names_its_tracks() {
+        let sdp = served_sdp(&session(42, 1, "Mic"));
+        assert!(sdp.contains("a=control:*\r\n"), "{sdp}");
+        assert!(sdp.contains("a=control:trackID=0\r\n"), "{sdp}");
     }
 }
