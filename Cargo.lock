@@ -101,10 +101,12 @@ dependencies = [
  "sap-rs",
  "sdp",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tosub",
  "tracing",
+ "worterbuch",
  "worterbuch-client",
 ]
 
