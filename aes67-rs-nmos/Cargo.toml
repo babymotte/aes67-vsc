@@ -1,6 +1,6 @@
 [package]
 name = "aes67-rs-nmos"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 publish = false
 description = "A peer-to-peer AMWA NMOS node: IS-04 Node API, IS-05 Connection API and DNS-SD over mDNS"
