@@ -26,7 +26,7 @@ use crate::{
     legs::{Leg, Legs},
     time::{phc::Model, ptp4l::PtpStatus},
 };
-use ptp_management::PortState;
+use ptp_management_client::PortState;
 use std::fmt;
 
 /// Number of consecutive samples without a step a PHC needs before it is used (again).
@@ -228,7 +228,7 @@ mod test {
         phc::Sample,
         ptp4l::{PtpInfo, PtpStatus},
     };
-    use ptp_management::{ClockIdentity, PortIdentity};
+    use ptp_management_client::{ClockIdentity, PortIdentity};
 
     const SEC: u64 = 1_000_000_000;
 

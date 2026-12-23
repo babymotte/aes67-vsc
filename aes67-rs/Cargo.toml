@@ -31,7 +31,7 @@ socket2 = { workspace = true, features = ["all"] }
 statime = { workspace = true, optional = true }
 statime-linux = { workspace = true, optional = true }
 thiserror = { workspace = true }
-ptp-management = { workspace = true }
+ptp-management-client = { workspace = true }
 thread-priority = { workspace = true }
 timestamped-socket = { workspace = true, optional = true }
 tokio = { workspace = true, features = [

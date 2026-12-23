@@ -43,7 +43,7 @@ use crate::{
 use clock_steering::{Clock as CSClock, unix::UnixClock};
 use core::fmt;
 use libc::{clock_gettime, clockid_t, timespec};
-pub use ptp_management::{ClockIdentity, PortIdentity, PortState};
+pub use ptp_management_client::{ClockIdentity, PortIdentity, PortState};
 pub use ptp4l::{PtpInfo, PtpStatus};
 use serde::{Deserialize, Serialize};
 pub use status::{ClockSource, Failover, PhcLegStatus, PhcStatus};
