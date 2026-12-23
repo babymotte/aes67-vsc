@@ -32,7 +32,7 @@ use std::{
     os::fd::AsRawFd,
     time::Duration,
 };
-use tracing::{info, instrument};
+use tracing::{info, instrument, warn};
 
 #[instrument]
 pub fn init_tcp_socket(bind_addr: IpAddr, port: u16, config: SocketConfig) -> Result<TcpListener> {
@@ -66,15 +66,39 @@ pub fn init_tcp_socket(bind_addr: IpAddr, port: u16, config: SocketConfig) -> Re
     Ok(listener)
 }
 
+/// The receive buffer requested for RTP receive sockets, unless configured otherwise, in bytes. Linux
+/// reserves twice the requested size (half of it for its own bookkeeping), and with about 2.3 kB per
+/// packet of a 64 channel L24 stream at 125 µs packet time, 1 MiB holds about 110 ms of it. The kernel
+/// default (`net.core.rmem_default`, usually 208 KiB) holds about 11 ms, so a short stall of the
+/// receiving thread loses packets.
+pub const DEFAULT_RECEIVE_BUFFER_SIZE: usize = 1024 * 1024;
+
+/// Create a socket for receiving from `source` on `iface` with a receive buffer of
+/// [`DEFAULT_RECEIVE_BUFFER_SIZE`].
 #[instrument]
 pub fn create_rx_socket(
     source: SocketAddr,
     iface: NetworkInterface,
 ) -> ReceiverInternalResult<UdpSocket> {
-    Ok(try_create_rx_socket(source, iface)?)
+    create_rx_socket_with_receive_buffer(source, iface, DEFAULT_RECEIVE_BUFFER_SIZE)
 }
 
-fn try_create_rx_socket(source: SocketAddr, iface: NetworkInterface) -> ConfigResult<UdpSocket> {
+/// Create a socket for receiving from `source` on `iface` with a receive buffer of
+/// `receive_buffer_size` bytes (0 keeps the kernel default), see [`set_receive_buffer_size`].
+#[instrument]
+pub fn create_rx_socket_with_receive_buffer(
+    source: SocketAddr,
+    iface: NetworkInterface,
+    receive_buffer_size: usize,
+) -> ReceiverInternalResult<UdpSocket> {
+    Ok(try_create_rx_socket(source, iface, receive_buffer_size)?)
+}
+
+fn try_create_rx_socket(
+    source: SocketAddr,
+    iface: NetworkInterface,
+    receive_buffer_size: usize,
+) -> ConfigResult<UdpSocket> {
     // TODO for unicast addresses check if the IP exists on this machine and reject otherwise
     // TODO for IPv4 check if the TTL allows packets to reach this machine and reject otherwise
 
@@ -84,6 +108,17 @@ fn try_create_rx_socket(source: SocketAddr, iface: NetworkInterface) -> ConfigRe
     };
 
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+    if receive_buffer_size > 0 {
+        let reserved = set_receive_buffer_size(&socket, receive_buffer_size)?;
+        if reserved < receive_buffer_size.saturating_mul(2) {
+            warn!(
+                "Receive buffer for stream {source} capped at {reserved} bytes (kernel reservation), \
+                 requested {receive_buffer_size} bytes: raise net.core.rmem_max or grant CAP_NET_ADMIN"
+            );
+        } else {
+            info!("Receive buffer for stream {source}: {reserved} bytes (kernel reservation)");
+        }
+    }
 
     Ok(socket.into())
 }
@@ -263,6 +298,34 @@ pub(crate) fn rejoin_multicast(
             socket.leave_multicast_v6(&group, iface_index).ok();
             socket.join_multicast_v6(&group, iface_index)
         }
+    }
+}
+
+/// Request a receive buffer of `size` bytes and return what the kernel reports for it: Linux reserves
+/// twice the requested size, capped at twice `net.core.rmem_max`. If the request was capped, it is
+/// repeated with `SO_RCVBUFFORCE`, which ignores the cap for processes with `CAP_NET_ADMIN` and fails
+/// (ignored) for others.
+pub fn set_receive_buffer_size(socket: &Socket, size: usize) -> io::Result<usize> {
+    socket.set_recv_buffer_size(size)?;
+    let reserved = socket.recv_buffer_size()?;
+    if reserved >= size.saturating_mul(2) {
+        return Ok(reserved);
+    }
+    let value = size.min(libc::c_int::MAX as usize) as libc::c_int;
+    // SAFETY: `value` is a valid c_int that lives for the duration of the call, and its size is passed
+    let forced = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUFFORCE,
+            (&raw const value).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } == 0;
+    if forced {
+        socket.recv_buffer_size()
+    } else {
+        Ok(reserved)
     }
 }
 
@@ -541,6 +604,45 @@ mod test {
             wait_readable([&a, &b], Duration::from_secs(1)).expect("poll"),
             [false, true]
         );
+    }
+
+    #[test]
+    fn receive_buffer_is_set_or_the_cap_reported() {
+        let default = Socket::new(Domain::IPV4, Type::DGRAM, None)
+            .expect("socket")
+            .recv_buffer_size()
+            .expect("default size");
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("socket");
+        // small enough for any cap: the kernel reserves exactly twice the requested size
+        assert_eq!(
+            set_receive_buffer_size(&socket, 64 * 1024).expect("set"),
+            128 * 1024
+        );
+        // the default size is granted or capped, and what is returned is what the kernel reports
+        let reserved = set_receive_buffer_size(&socket, DEFAULT_RECEIVE_BUFFER_SIZE).expect("set");
+        assert_eq!(reserved, socket.recv_buffer_size().expect("size"));
+        assert!(reserved > default, "{reserved} <= {default}");
+    }
+
+    #[test]
+    fn rx_socket_gets_the_receive_buffer() {
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let kernel_default = Socket::new(Domain::IPV4, Type::DGRAM, None)
+            .expect("socket")
+            .recv_buffer_size()
+            .expect("default size");
+        let size = |socket: &UdpSocket| SockRef::from(socket).recv_buffer_size().expect("size");
+
+        let socket =
+            create_rx_socket_with_receive_buffer(source, loopback(), 0).expect("socket created");
+        assert_eq!(size(&socket), kernel_default);
+
+        let socket = create_rx_socket_with_receive_buffer(source, loopback(), 96 * 1024)
+            .expect("socket created");
+        assert_eq!(size(&socket), 192 * 1024);
+
+        let socket = create_rx_socket(source, loopback()).expect("socket created");
+        assert!(size(&socket) > kernel_default);
     }
 
     #[test]
