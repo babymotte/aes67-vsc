@@ -88,11 +88,30 @@ fn try_create_rx_socket(source: SocketAddr, iface: NetworkInterface) -> ConfigRe
     Ok(socket.into())
 }
 
+/// The TTL (IPv4) or hop limit (IPv6) of multicast packets, unless configured otherwise. It is also
+/// the TTL announced in the `c=` line of session descriptions.
+pub const DEFAULT_MULTICAST_TTL: u8 = 32;
+
+/// Create a socket for sending to `target` on `iface`, multicast packets are sent with
+/// [`DEFAULT_MULTICAST_TTL`].
 #[instrument]
 pub fn create_tx_socket(
     target: SocketAddr,
     iface: NetworkInterface,
     dscp: Dscp,
+) -> SenderInternalResult<UdpSocket> {
+    create_tx_socket_with_ttl(target, iface, dscp, DEFAULT_MULTICAST_TTL)
+}
+
+/// Create a socket for sending to `target` on `iface`, multicast packets are sent with the given TTL
+/// (IPv4) or hop limit (IPv6). Without setting it, the kernel sends multicast with a TTL of 1, which
+/// does not match the TTL announced in the session description and does not cross any router.
+#[instrument]
+pub fn create_tx_socket_with_ttl(
+    target: SocketAddr,
+    iface: NetworkInterface,
+    dscp: Dscp,
+    multicast_ttl: u8,
 ) -> SenderInternalResult<UdpSocket> {
     // the socket must match the target's address family, whatever addresses the interface has
     let socket = match target {
@@ -101,6 +120,7 @@ pub fn create_tx_socket(
             socket.bind_device_by_index_v4(NonZeroU32::new(iface.index))?;
             set_multicast_if_by_index_v4(&socket, iface.index)?;
             socket.set_tos_v4(dscp.traffic_class())?;
+            socket.set_multicast_ttl_v4(multicast_ttl.into())?;
             socket
         }
         SocketAddr::V6(_) => {
@@ -108,6 +128,7 @@ pub fn create_tx_socket(
             socket.bind_device_by_index_v6(NonZeroU32::new(iface.index))?;
             socket.set_multicast_if_v6(iface.index)?;
             socket.set_tclass_v6(dscp.traffic_class())?;
+            socket.set_multicast_hops_v6(multicast_ttl.into())?;
             socket
         }
     };
@@ -521,6 +542,24 @@ mod test {
         )
         .expect("socket created");
         assert_eq!(SockRef::from(&v6).tclass_v6().expect("traffic class"), 0xb8);
+    }
+
+    #[test]
+    fn tx_socket_uses_the_multicast_ttl() {
+        let v4 = SocketAddr::from((Ipv4Addr::new(239, 255, 67, 67), 5004));
+        let v6 = SocketAddr::from(("ff15::1".parse::<Ipv6Addr>().expect("ip"), 5004));
+
+        let socket = create_tx_socket(v4, loopback(), Dscp::default()).expect("socket created");
+        let ttl = SockRef::from(&socket).multicast_ttl_v4().expect("ttl");
+        assert_eq!(ttl, u32::from(DEFAULT_MULTICAST_TTL));
+
+        let socket =
+            create_tx_socket_with_ttl(v4, loopback(), Dscp::default(), 5).expect("socket created");
+        assert_eq!(SockRef::from(&socket).multicast_ttl_v4().expect("ttl"), 5);
+
+        let socket =
+            create_tx_socket_with_ttl(v6, loopback(), Dscp::default(), 7).expect("socket created");
+        assert_eq!(SockRef::from(&socket).multicast_hops_v6().expect("hops"), 7);
     }
 
     #[test]
