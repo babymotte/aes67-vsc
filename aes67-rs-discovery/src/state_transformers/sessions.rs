@@ -33,9 +33,19 @@ pub async fn start(
 ) -> DiscoveryResult<()> {
     info!("Starting sessions state transformer …");
 
-    let (all_sessions, _) = worterbuch_client
+    let (sap_sessions, _) = worterbuch_client
         .psubscribe::<Session>(
             topic![instance_name, "discovery", "sap", "?", "?", "?"],
+            true,
+            false,
+            false,
+            Some(Duration::from_millis(100)),
+        )
+        .await?;
+    // sessions of RAVENNA nodes, by host and session name
+    let (ravenna_sessions, _) = worterbuch_client
+        .psubscribe::<Session>(
+            topic![instance_name, "discovery", "ravenna", "?", "?"],
             true,
             false,
             false,
@@ -50,7 +60,7 @@ pub async fn start(
         sessions_by_id: sessions_by_name,
         instance_name,
     }
-    .start(subsys, all_sessions)
+    .start(subsys, sap_sessions, ravenna_sessions)
     .await?;
 
     Ok(())
@@ -70,11 +80,17 @@ impl ProcessLoop {
     async fn start(
         mut self,
         subsys: Subsystem,
-        mut all_sessions: mpsc::UnboundedReceiver<TypedPStateEvent<Session>>,
+        mut sap_sessions: mpsc::UnboundedReceiver<TypedPStateEvent<Session>>,
+        mut ravenna_sessions: mpsc::UnboundedReceiver<TypedPStateEvent<Session>>,
     ) -> DiscoveryResult<()> {
         loop {
             select! {
-                recv = all_sessions.recv() => if let Some(event) = recv {
+                recv = sap_sessions.recv() => if let Some(event) = recv {
+                    self.process_session(event).await?;
+                } else {
+                    break;
+                },
+                recv = ravenna_sessions.recv() => if let Some(event) = recv {
                     self.process_session(event).await?;
                 } else {
                     break;

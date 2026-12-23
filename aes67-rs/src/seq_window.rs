@@ -109,6 +109,11 @@ impl<const N: usize, T: Copy> SeqWindow<N, T> {
         }
     }
 
+    /// The values stored with the packets in the window.
+    pub(crate) fn values(&self) -> impl Iterator<Item = T> + '_ {
+        self.received.iter().flatten().copied()
+    }
+
     /// Move the window forward so that `new_highest` is its newest sequence number. Returns the number
     /// of sequence numbers that left the window without having been received.
     fn advance(&mut self, highest: u64, new_highest: u64) -> usize {

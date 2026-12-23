@@ -36,6 +36,8 @@ pub enum DiscoveryError {
     ChannelError(#[from] oneshot::error::RecvError),
     #[error("SAP discovery is already running")]
     SapAlreadyRunning,
+    #[error("RAVENNA error: {0}")]
+    RavennaError(String),
 }
 
 pub type DiscoveryResult<T> = Result<T, DiscoveryError>;

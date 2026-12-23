@@ -16,11 +16,12 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
   - the PHC (hardware clock) of a network interface, disciplined by [linuxptp](https://linuxptp.sourceforge.net/)'s `ptp4l`, optionally with a second interface's PHC as a fallback. The system clock is never touched.
   - a built-in PTP client (based on [statime](https://github.com/pendulum-project/statime)), for network interfaces without hardware timestamping.
   - the system clock, e.g. when it is already synchronized to PTP by other means.
-- **Discovery**: sessions are announced and discovered with SAP. Receivers can be created from a discovered session, from an SDP file on a URL or from pasted SDP content.
+- **Discovery**: sessions are announced and discovered with SAP and, RAVENNA style, with mDNS and RTSP. Receivers can be created from a discovered session, from an SDP file on an HTTP or RTSP URL or from pasted SDP content.
+- **RAVENNA**: the virtual sound card is a RAVENNA node: senders are offered via RTSP and advertised via mDNS, sessions of RAVENNA devices are discovered and followed, and the RAVENNA SDP extensions are sent and understood (see [RAVENNA](#ravenna)).
 - **NMOS**: the virtual sound card is an NMOS node with the IS-04 Node API and the IS-05 Connection API, registered with an NMOS registry when there is one, or found by controllers via mDNS without one (see [NMOS](#nmos)).
 - **Robust against network changes**: the sound card starts with network cables unplugged, and streams start working as soon as a link comes up.
 - **Monitoring**: per-stream status in the web UI: link state per network, lost and late packets, packet and network delay, the link offset a receiver actually needs, transmit timing of senders and the state of the PTP clocks. In ALSA mode also how applications use the card (state, period and buffer size, xruns) and how punctual its ticks are.
-- **RTCP** (optional, per stream): senders send sender reports and list the receivers that report back, with their packet loss, jitter and round trip time; receivers report their reception and show when a sender ended its stream (RTCP BYE).
+- **RTCP** (per stream, on by default for new streams as RAVENNA requires): senders send sender reports and list the receivers that report back, with their packet loss, jitter and round trip time; receivers report their reception and show when a sender ended its stream (RTCP BYE).
 - **QoS:** sent RTP packets are marked with a configurable DSCP, AF41 (34) by default as AES67 recommends.
 - **C API**: `aes67-rs` can be used from C as a shared library.
 
@@ -30,7 +31,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 |---|---|
 | [`aes67-rs`](aes67-rs) | The core library: senders, receivers, buffers, clocks (PHC, PTP, system), monitoring. Independent of any audio system. |
 | [`aes67-rs-sdp`](aes67-rs-sdp) | Serialization helpers for session descriptions (SDP). |
-| [`aes67-rs-discovery`](aes67-rs-discovery) | Session announcement and discovery (SAP). |
+| [`aes67-rs-discovery`](aes67-rs-discovery) | Session announcement and discovery: SAP, and RAVENNA's RTSP server and client and mDNS advertisement and browsing. |
 | [`aes67-rs-nmos`](aes67-rs-nmos) | An NMOS node: IS-04 Node API and registration, IS-05 Connection API (RTP), registry discovery (mDNS and unicast DNS-SD) and mDNS advertisement. Independent of the virtual sound card, which describes itself to it. |
 | [`aes67-rs-vsc-management-agent`](aes67-rs-vsc-management-agent) | Runs a virtual sound card in-process: its REST API, configuration storage and the state the web UI shows. |
 | [`aes67-rs-vsc-web-ui`](aes67-rs-vsc-web-ui) | The web UI (SolidJS). |
@@ -130,6 +131,18 @@ Limitations: senders send from an ephemeral UDP port, so their `source_port` is 
 
 The mDNS responder runs inside the VSC, next to Avahi if that runs too. It announces a host name of its own (`<hostname>-nmos.local`) so the two never claim the same records, and only uses the chosen interfaces. Avahi and the VSC both answer multicast queries, which is how controllers look for nodes.
 
+### RAVENNA
+
+The virtual sound card takes part in [RAVENNA](https://www.ravenna-network.com/) as its *Operating Principles* describe, in JACK and ALSA mode. It is on by default and configured on the **Config → RAVENNA** page; changes apply right away.
+
+- **RTSP**: running senders are offered by an RTSP server (port 9090 by default) at `rtsp://<address>:<port>/by-name/<sender name>` and `/by-id/<session id>`. A client asks with `DESCRIBE` and keeps the connection; when the sender changes, its new SDP is pushed with `ANNOUNCE`. A session that does not exist yet is answered with `404`, and announced once it does. `SETUP`/`PLAY` (unicast) are not supported, streams are always multicast or sent to a fixed unicast address.
+- **mDNS advertisement** on the audio interfaces: the node's RTSP and HTTP (web UI) services under its vendor node ID (`AES67-VSC <hostname> <machine id>`, with the `_ravenna` subtype) and under its node name (the NMOS label or the host name unless set); each running sender as `<sender name>._rtsp._tcp` with the `_ravenna_session` subtype. Session names must be unique on the network: a name another device already uses is shown on the RAVENNA page and advertised with a suffix until it is changed.
+- **Discovery**: sessions advertised as `_ravenna_session` by other devices are retrieved via RTSP, kept up to date with the changes their devices announce, and listed next to the ones discovered with SAP. A receiver can also be created from the RTSP URL of a session.
+- **SDP**: senders add `a=clock-domain:PTPv2 <domain>`, `a=sync-time` and `a=framecount` to their session descriptions. Receivers accept session descriptions of older RAVENNA devices that only give `framecount` (no `ptime`), `sync-time` (no `mediaclk`) or `clock-domain` (no `ts-refclk`), and refuse streams with an `a=clock-deviation` other than 1/1 (pull-up/pull-down).
+- **Packet sizes**: receivers accept any number of frames per packet, also changing during a stream or alternating (e.g. 44 and 45 frames for 1 ms at 44.1 kHz).
+
+Not supported: the AM824 (AES3 transparent) payload format and pull-up/pull-down clocks. Like the NMOS one, the mDNS responder runs inside the VSC with a host name of its own (`<hostname>-ravenna.local`), only on the audio interfaces and only with IPv4.
+
 ## Audio backends
 
 The management agent, the routing matrix and the web UI are the same for every backend; a backend only provides the audio device and calls the audio engine ([`aes67-rs-vsc-io`](aes67-rs-vsc-io)) from its real-time thread once per period. Each backend is its own binary, and only one of them runs at a time.
@@ -170,7 +183,7 @@ When PipeWire uses the card (e.g. with its "Pro Audio" profile), the group devic
 | Audio clock / period timing | Userspace thread, woken by PTP time, drives the card with ticks | `hrtimer` in the kernel |
 | Kernel ↔ userspace interface | A character device: `ioctl`s to create and drive the card, shared `mmap` buffers | Netlink messages between the module and the daemon |
 | Kernel module size | Small: the ALSA card, its buffers and the character device | Large: packet handling, RTP streams and PTP in kernel code |
-| Stream management | Web UI and REST API of the management agent, SAP discovery, NMOS IS-04/IS-05 (registry or peer-to-peer) | Butler web UI, RAVENNA/AES67 sessions, mDNS (RAVENNA) and SAP |
+| Stream management | Web UI and REST API of the management agent, SAP and RAVENNA (mDNS, RTSP) discovery, NMOS IS-04/IS-05 (registry or peer-to-peer) | Butler web UI, RAVENNA/AES67 sessions, mDNS (RAVENNA) and SAP |
 | Channels | Configurable (64/64 by default), streams patched to channels with a routing matrix | Up to 64 I/O, the public build is limited to 8 I/O without Merging hardware on the network |
 | Formats | L16/L24 at 44.1, 48 and 96 kHz | PCM up to 384 kHz, DSD 64/128/256 (playback) |
 | Redundancy | ST 2022-7 on two networks | ST 2022-7 on two networks (in the kernel module) |
@@ -190,7 +203,7 @@ When PipeWire uses the card (e.g. with its "Pro Audio" profile), the group devic
 - Lower and steadier latency: packets are handled in the kernel's receive path without a context switch, and the period timer is a kernel `hrtimer` that does not depend on a userspace thread being scheduled in time. The VSC needs a real-time thread (and ideally a PREEMPT_RT or low-latency kernel) to keep up its ticks.
 - Fewer copies: audio goes from the packet into the ALSA buffer in one step, while the VSC copies it from the socket into userspace and then into the shared buffer.
 - Wider format support: up to 384 kHz and native DSD, which the VSC does not support.
-- Maturity: years of use in production with Merging's own hardware, and RAVENNA-specific features such as mDNS discovery and RAVENNA sessions.
+- Maturity: years of use in production with Merging's own hardware and RAVENNA certification; RAVENNA features the VSC lacks, such as the AM824 format and unicast RTSP sessions.
 
 ## Configuration file
 

@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::Cursor,
     net::{IpAddr, SocketAddr},
+    str::FromStr,
     sync::LazyLock,
     time::Duration,
 };
@@ -48,6 +49,12 @@ static RTPMAP_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static MEDIACLK_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"direct=([0-9]+)").expect("no dynamic input, can't fail"));
+static CLOCK_DOMAIN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*PTPv2\s+([0-9]+)\s*$").expect("no dynamic input, can't fail")
+});
+static CLOCK_DEVIATION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*([0-9]+)\s*/\s*([0-9]+)\s*$").expect("no dynamic input, can't fail")
+});
 static CHANNELS_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([0-9]+) channels: (.+)").expect("no dynamic input, can't fail"));
 
@@ -104,6 +111,14 @@ impl RefClk {
             standard: DEFAULT_PTP_STANDARD.to_owned(),
             mac,
             domain: domain as u32,
+        }
+    }
+
+    /// The PTP domain of the reference clock, if it names one.
+    pub fn ptp_domain(&self) -> Option<u32> {
+        match self {
+            RefClk::Master { domain, .. } => Some(*domain),
+            RefClk::Traceable | RefClk::Other(_) => None,
         }
     }
 
@@ -239,7 +254,7 @@ impl Default for PartialReceiverConfig {
             link_offset: Some(4.0),
             rtp_offset: Some(0),
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
-            rtcp: Some(false),
+            rtcp: Some(true),
         }
     }
 }
@@ -363,6 +378,17 @@ pub struct SessionInfo {
     pub rtcp: Option<bool>,
 }
 
+impl SessionInfo {
+    /// The name the session is described with: its name, or its ID if it has none.
+    pub fn session_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.id.id.to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 /// The parts of a session description that differ between the legs of a redundant stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -398,12 +424,7 @@ impl From<&SessionInfo> for SessionDescription {
         };
         sd.origin.unicast_address = leg.origin_ip.to_string();
 
-        let name = if value.name.trim().is_empty() {
-            value.id.id.to_string()
-        } else {
-            value.name.clone()
-        };
-        sd.session_name = name;
+        sd.session_name = value.session_name();
 
         sd.session_information = Some(format!(
             "{} channels: {}",
@@ -421,6 +442,12 @@ impl From<&SessionInfo> for SessionDescription {
 
         sd.attributes
             .push(Attribute::new("recvonly".to_owned(), None));
+
+        // RAVENNA: the synchronization source of all streams of the session
+        sd.attributes.push(Attribute::new(
+            "clock-domain".to_owned(),
+            Some(format!("PTPv2 {}", leg.refclk.ptp_domain().unwrap_or(0))),
+        ));
 
         if value.legs.is_redundant() {
             // RFC 7104 duplication group, the order of the mids gives primary and secondary
@@ -499,6 +526,13 @@ fn media_description(info: &SessionInfo, leg: &SessionLeg, mid: Option<&str>) ->
         "ptime".to_owned(),
         Some(info.packet_time.get().to_string()),
     ));
+    // RAVENNA: the frames per packet, which older RAVENNA receivers use instead of the ptime
+    if let Some(frames) = framecount(info.packet_time.get(), info.sample_rate) {
+        media.attributes.push(Attribute::new(
+            "framecount".to_owned(),
+            Some(frames.to_string()),
+        ));
+    }
     media.attributes.push(Attribute::new(
         "ts-refclk".to_owned(),
         Some(leg.refclk.to_string()),
@@ -506,6 +540,11 @@ fn media_description(info: &SessionInfo, leg: &SessionLeg, mid: Option<&str>) ->
     media.attributes.push(Attribute::new(
         "mediaclk".to_owned(),
         Some(format!("direct={}", info.rtp_offset)),
+    ));
+    // RAVENNA: the RTP timestamp at the epoch of the clock, the same as the mediaclk offset
+    media.attributes.push(Attribute::new(
+        "sync-time".to_owned(),
+        Some(info.rtp_offset.to_string()),
     ));
     match info.rtcp {
         Some(true) => {
@@ -562,6 +601,49 @@ fn rtcp_signalled(sd: &SessionDescription, media: &MediaDescription) -> Option<b
             .is_some_and(|it| it.bandwidth == 0)
     };
     (zero("RS") && zero("RR")).then_some(false)
+}
+
+/// The number of frames in a packet of the given packet time, if it is a whole number.
+fn framecount(packet_time: MilliSeconds, sample_rate: FramesPerSecond) -> Option<u64> {
+    let frames = packet_time as f64 * sample_rate as f64 / 1000.0;
+    let rounded = frames.round();
+    ((frames - rounded).abs() < 1e-3 && rounded >= 1.0).then_some(rounded as u64)
+}
+
+/// The frames per packet of a RAVENNA `a=framecount:<frames>` attribute. A range (`<min>-<max>`)
+/// gives the largest.
+fn parse_framecount(value: &str) -> Option<u64> {
+    let frames = value.trim().rsplit('-').next()?.trim().parse().ok()?;
+    (frames > 0).then_some(frames)
+}
+
+/// The PTP domain of a RAVENNA `a=clock-domain:PTPv2 <domain>` attribute, if the session has one.
+fn clock_domain(sd: &SessionDescription) -> Option<u32> {
+    let value = sd.attribute("clock-domain")?;
+    CLOCK_DOMAIN_REGEX.captures(value)?[1].parse().ok()
+}
+
+/// Reject streams whose rate deviates from the nominal one (RAVENNA `a=clock-deviation:<num>/<den>`),
+/// they cannot be played out with the local media clock.
+fn check_clock_deviation(
+    sd: &SessionDescription,
+    media: &MediaDescription,
+) -> Result<(), ConfigError> {
+    let Some(value) = attribute(sd, media, "clock-deviation") else {
+        return Ok(());
+    };
+    let deviation = CLOCK_DEVIATION_REGEX
+        .captures(value)
+        .and_then(|caps| Some((caps[1].parse::<u64>().ok()?, caps[2].parse::<u64>().ok()?)));
+    match deviation {
+        Some((num, den)) if num == den && num > 0 => Ok(()),
+        Some(_) => Err(ConfigError::InvalidSdp(format!(
+            "clock deviation {value} is not supported, the stream must run at its nominal rate"
+        ))),
+        None => Err(ConfigError::InvalidSdp(format!(
+            "malformed clock deviation: {value}"
+        ))),
+    }
 }
 
 /// TTL used for IPv4 multicast addresses in generated SDP.
@@ -667,8 +749,10 @@ fn session_leg(
         .and_then(source_filter_origin)
         .unwrap_or(origin_ip);
 
+    // older RAVENNA senders only give the PTP domain of their clock
     let refclk = attribute(sd, media, "ts-refclk")
         .map(RefClk::parse)
+        .or_else(|| clock_domain(sd).map(|_| RefClk::Traceable))
         .ok_or_else(|| ConfigError::InvalidSdp("no ts-refclk".to_owned()))?;
 
     Ok(SessionLeg {
@@ -751,15 +835,21 @@ impl TryFrom<&SessionDescription> for SessionInfo {
             ));
         }
 
-        let packet_time = if let Some(ptime) = media
-            .attribute("ptime")
-            .and_then(|it| it)
-            .and_then(|p| p.parse().ok())
+        let packet_time = if let Some(ptime) =
+            attribute(sd, media, "ptime").and_then(|p| p.trim().parse().ok())
         {
             ptime
+        } else if let Some(frames) = attribute(sd, media, "framecount").and_then(parse_framecount) {
+            // older RAVENNA senders only give the frames per packet
+            MutableDuration::from_str(&(frames as f64 * 1000.0 / sample_rate as f64).to_string())?
         } else {
             return Err(ConfigError::InvalidSdp("no ptime".to_owned()));
         };
+
+        check_clock_deviation(sd, media)?;
+        if let Some(secondary) = secondary_media {
+            check_clock_deviation(sd, secondary)?;
+        }
 
         let name = sd.session_name.clone();
         let session_id = sd.origin.session_id;
@@ -785,6 +875,11 @@ impl TryFrom<&SessionDescription> for SessionInfo {
                 } else {
                     None
                 }
+            })
+            // RAVENNA: the RTP timestamp at the epoch, only valid with a clock domain
+            .or_else(|| {
+                clock_domain(sd)?;
+                attribute(sd, media, "sync-time")?.trim().parse().ok()
             })
             .unwrap_or(0);
 
@@ -1353,5 +1448,89 @@ a=ptime:0.125
         assert_eq!(parse(&partly).expect("valid SDP").rtcp, None);
 
         assert_eq!(parse(TYPICAL).expect("valid SDP").rtcp, None);
+    }
+
+    #[test]
+    fn generated_sdp_has_ravenna_attributes() {
+        let refclk = RefClk::Master {
+            standard: "IEEE1588-2008".to_owned(),
+            mac: "00-1D-C1-FF-FE-0F-FA-D0".to_owned(),
+            domain: 3,
+        };
+        let info = session_info(IpAddr::from([239, 69, 1, 1]), refclk);
+        let (text, parsed) = round_trip(&info);
+        assert!(text.contains("a=clock-domain:PTPv2 3\r\n"), "{text}");
+        assert!(text.contains("a=framecount:48\r\n"), "{text}");
+        assert!(text.contains("a=sync-time:12345\r\n"), "{text}");
+        assert_eq!(parsed.rtp_offset, 12345);
+
+        // no grandmaster known yet: domain 0
+        let info = session_info(IpAddr::from([239, 69, 1, 1]), RefClk::Traceable);
+        let (text, _) = round_trip(&info);
+        assert!(text.contains("a=clock-domain:PTPv2 0\r\n"), "{text}");
+    }
+
+    #[test]
+    fn framecount_is_only_given_for_whole_frames() {
+        assert_eq!(framecount(1.0, 48_000), Some(48));
+        assert_eq!(framecount(0.125, 48_000), Some(6));
+        assert_eq!(framecount(0.333, 48_000), None);
+        assert_eq!(framecount(1.0, 44_100), None);
+    }
+
+    /// An SDP as sent by older RAVENNA devices: no ptime, mediaclk or ts-refclk, only the RAVENNA
+    /// attributes.
+    const RAVENNA_ONLY: &str = "v=0
+o=- 1423986 1423994 IN IP4 169.254.98.63
+s=AOIP44-serial-1614 : 2
+c=IN IP4 239.65.125.63/32
+t=0 0
+a=clock-domain:PTPv2 0
+m=audio 5004 RTP/AVP 98
+c=IN IP4 239.65.125.63/32
+a=rtpmap:98 L24/44100/8
+a=sync-time:2777
+a=framecount:32-64
+a=recvonly
+";
+
+    #[test]
+    fn ravenna_only_sdp_is_parsed() {
+        let info = parse(RAVENNA_ONLY).expect("valid RAVENNA SDP");
+        assert_eq!(info.sample_rate, 44_100);
+        assert_eq!(info.channels, 8);
+        assert_eq!(info.rtp_offset, 2777);
+        assert_eq!(info.legs.primary.refclk, RefClk::Traceable);
+        // the largest packet of the range
+        assert!((info.packet_time.get() - 64_000.0 / 44_100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sync_time_needs_a_clock_domain() {
+        let sdp = TYPICAL.replace("a=mediaclk:direct=963214424\n", "a=sync-time:2777\n");
+        assert_eq!(parse(&sdp).expect("valid").rtp_offset, 0);
+        let sdp = sdp.replace("t=0 0\n", "t=0 0\na=clock-domain:PTPv2 0\n");
+        assert_eq!(parse(&sdp).expect("valid").rtp_offset, 2777);
+    }
+
+    #[test]
+    fn mediaclk_takes_precedence_over_sync_time() {
+        let sdp =
+            TYPICAL.replace("t=0 0\n", "t=0 0\na=clock-domain:PTPv2 0\n") + "a=sync-time:2777\n";
+        assert_eq!(parse(&sdp).expect("valid").rtp_offset, 963214424);
+    }
+
+    #[test]
+    fn clock_deviation_other_than_nominal_is_rejected() {
+        assert!(parse(&(TYPICAL.to_owned() + "a=clock-deviation:1/1\n")).is_ok());
+        assert!(parse(&(TYPICAL.to_owned() + "a=clock-deviation:1000/1000\n")).is_ok());
+        assert!(matches!(
+            parse(&(TYPICAL.to_owned() + "a=clock-deviation:1001/1000\n")),
+            Err(ConfigError::InvalidSdp(_))
+        ));
+        assert!(matches!(
+            parse(&(TYPICAL.to_owned() + "a=clock-deviation:garbage\n")),
+            Err(ConfigError::InvalidSdp(_))
+        ));
     }
 }

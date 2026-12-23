@@ -245,6 +245,7 @@ function SdpDialog(props: {
             <input
               type="url"
               placeholder="http://192.168.1.1/stream.sdp"
+              title="An HTTP URL of an SDP file, or the RTSP URL of a RAVENNA session, e.g. rtsp://192.168.1.1/by-name/Stage%20left"
               value={url()}
               onInput={(e) => setUrl(e.currentTarget.value)}
               autofocus

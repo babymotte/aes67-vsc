@@ -9,6 +9,7 @@ import {
 import VSC from "./VSC";
 import Groups from "./Groups";
 import Nmos from "./Nmos";
+import Ravenna from "./Ravenna";
 import { running } from "../../vscState";
 import { createWbSignal } from "../../utils";
 
@@ -17,6 +18,11 @@ export default function Config() {
   // only applications that publish an NMOS node have the tab
   const [nmosSupported] = createWbSignal<boolean, boolean>(
     "/nmos/supported",
+    false,
+  );
+  // only applications that take part in RAVENNA have the tab
+  const [ravennaSupported] = createWbSignal<boolean, boolean>(
+    "/ravenna/supported",
     false,
   );
   const [pending, start] = useTransition();
@@ -51,6 +57,14 @@ export default function Config() {
               NMOS
             </li>
           </Show>
+          <Show when={ravennaSupported()}>
+            <li
+              classList={{ selected: tab() === 3 }}
+              onClick={updateTab(3, false)}
+            >
+              RAVENNA
+            </li>
+          </Show>
         </ul>
       </div>
       <div class="main-view" classList={{ pending: pending() }}>
@@ -64,6 +78,9 @@ export default function Config() {
             </Match>
             <Match when={tab() === 2 && nmosSupported()}>
               <Nmos />
+            </Match>
+            <Match when={tab() === 3 && ravennaSupported()}>
+              <Ravenna />
             </Match>
           </Switch>
         </Suspense>

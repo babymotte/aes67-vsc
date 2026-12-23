@@ -97,6 +97,7 @@ version = "3.0.0"
 dependencies = [
  "aes67-rs",
  "aes67-rs-sdp",
+ "mdns-sd 0.23.1",
  "miette",
  "sap-rs",
  "sdp",

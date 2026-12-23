@@ -112,6 +112,7 @@ pub(crate) async fn start_receiver(
             api_rx,
             timestamp_offset: None,
             written: SeqWindow::new(),
+            frame_range: None,
             leg_seq_mismatch_reported: false,
             monitoring,
             tx,
@@ -411,6 +412,28 @@ const REJOIN_INTERVAL: Duration = Duration::from_secs(2);
 /// The sequence tracking of a leg that has not delivered valid data for this long is reset, so that a
 /// restarted stream is picked up again.
 const RESET_TIMEOUT: Duration = Duration::from_secs(1);
+/// Whether the timestamp of a packet that does not follow the previous one (lost or reordered
+/// packets in between) fits its sequence number. `expected_ts` is the timestamp the packet right
+/// after the previous one has, `diff` how many packets later than that this one is (negative for
+/// earlier ones). The packets in between may have any of the sizes seen so far.
+fn timestamp_consistent(
+    expected_ts: u32,
+    ts: u32,
+    diff: i64,
+    frame_range: Option<(u64, u64)>,
+) -> bool {
+    let Some((min, max)) = frame_range else {
+        return false;
+    };
+    let actual = ts.wrapping_sub(expected_ts) as i32 as i64;
+    let (low, high) = if diff >= 0 {
+        (diff * min as i64, diff * max as i64)
+    } else {
+        (diff * max as i64, diff * min as i64)
+    };
+    (low..=high).contains(&actual)
+}
+
 /// How many packets back the receiver remembers which parts of the buffer it has written, so that the
 /// second copy of a packet of a redundant stream is skipped. This must cover the skew between the
 /// legs: 1024 packets are 128 ms at the smallest packet time of 125 µs. Older packets are written
@@ -430,6 +453,8 @@ struct ReceiverLegState {
     origin_ip: IpAddr,
     last_timestamp: Option<u32>,
     last_sequence_number: Option<Seq>,
+    /// The number of frames in the last packet, the timestamp of the next one is this much later.
+    last_frames: Option<u64>,
     last_valid_data: Option<Instant>,
     up: bool,
     socket_errors: RepeatedErrorLog,
@@ -463,6 +488,7 @@ impl ReceiverLegState {
             origin_ip: config.origin_ip,
             last_timestamp: None,
             last_sequence_number: None,
+            last_frames: None,
             last_valid_data: None,
             up: false,
             socket_errors: RepeatedErrorLog::default(),
@@ -473,6 +499,7 @@ impl ReceiverLegState {
     fn reset_sequence_tracking(&mut self) {
         self.last_sequence_number = None;
         self.last_timestamp = None;
+        self.last_frames = None;
     }
 
     /// While the leg receives nothing, join its multicast group again from time to time, in case the
@@ -519,10 +546,15 @@ struct Receiver {
     timestamp_offset: Option<u64>,
     /// The packets that have been written to the buffer, shared by all legs: whichever copy of a
     /// packet arrives first is written, later copies are skipped. Packets are identified by their
-    /// position in the stream (ingress time / frames per packet), not by their sequence number: that
-    /// is what decides where they are written, and a sender might number the legs differently. The
-    /// sequence number of the copy that was written is kept to detect such senders.
-    written: SeqWindow<WRITTEN_WINDOW, Seq>,
+    /// position in the stream (ingress time / smallest packet size), not by their sequence number:
+    /// that is what decides where they are written, and a sender might number the legs differently.
+    /// The sequence number of the copy that was written is kept to detect such senders, its ingress
+    /// time to count positions anew when the smallest packet size changes.
+    written: SeqWindow<WRITTEN_WINDOW, (Seq, u64)>,
+    /// The smallest and largest number of frames in a packet of the stream so far. Senders may change
+    /// the packet size at any time or alternate between sizes, e.g. 44 and 45 frames for 1 ms at
+    /// 44.1 kHz.
+    frame_range: Option<(u64, u64)>,
     /// Whether a sender numbering the legs of a redundant stream differently has been reported.
     leg_seq_mismatch_reported: bool,
     monitoring: Monitoring,
@@ -644,6 +676,7 @@ impl Receiver {
             }
             self.timestamp_offset = None;
             self.written.reset();
+            self.frame_range = None;
             self.leg_seq_mismatch_reported = false;
             self.tx.reset();
         }
@@ -730,6 +763,7 @@ impl Receiver {
             );
             self.timestamp_offset = None;
             self.written.reset();
+            self.frame_range = None;
         }
     }
 
@@ -763,10 +797,12 @@ impl Receiver {
         let mut seq_wrapped = false;
 
         let frames_in_packet = self.config.frames_in_buffer(rtp.payload().len());
+        let index_frames = self.track_packet_size(frames_in_packet);
 
         if let (Some(last_ts), Some(last_seq)) = (leg.last_timestamp, leg.last_sequence_number) {
             let expected_seq = last_seq.next();
-            let expected_ts = last_ts.wrapping_add(frames_in_packet as u32);
+            let expected_ts =
+                last_ts.wrapping_add(leg.last_frames.unwrap_or(frames_in_packet) as u32);
             if seq != expected_seq {
                 debug!(
                     "Inconsistent sequence number on {} leg: {} (last was {})",
@@ -776,8 +812,7 @@ impl Receiver {
                 );
 
                 let diff = seq - expected_seq;
-                let consistent_ts = expected_ts as i64 + frames_in_packet as i64 * diff as i64;
-                if consistent_ts == ts as i64 {
+                if timestamp_consistent(expected_ts, ts, diff as i64, self.frame_range) {
                     debug!(
                         "Timestamp of out-of-order packet is consistent with sequence id, queuing it for playout"
                     );
@@ -807,6 +842,7 @@ impl Receiver {
 
         leg.last_sequence_number = Some(seq);
         leg.last_timestamp = Some(ts);
+        leg.last_frames = Some(frames_in_packet);
 
         let Some(ingress_time) = self.unwrapped_timestamp(ts) else {
             return Ok(());
@@ -848,8 +884,9 @@ impl Receiver {
             self.report_leg_status(leg.leg, true);
         }
 
-        if let Some(packet_index) = packet_index(ingress_time, frames_in_packet)
-            && let (Reception::Duplicate(first_seq), _) = self.written.receive(packet_index, seq)
+        if let Some(packet_index) = packet_index(ingress_time, index_frames)
+            && let (Reception::Duplicate((first_seq, _)), _) =
+                self.written.receive(packet_index, (seq, ingress_time))
         {
             if first_seq != seq && !self.leg_seq_mismatch_reported {
                 self.leg_seq_mismatch_reported = true;
@@ -873,6 +910,47 @@ impl Receiver {
     fn unwrapped_timestamp(&self, media_clock_ts: u32) -> Option<u64> {
         self.timestamp_offset
             .map(|ts_offset| ts_offset + media_clock_ts as u64)
+    }
+
+    /// Take note of the size of a packet. Returns the number of frames that positions in the stream
+    /// are counted in for duplicate detection: the smallest packet size so far, so that no two packets
+    /// ever get the same position, whatever sizes the sender alternates between. When a smaller packet
+    /// arrives, positions are counted differently from then on, also those of the packets written
+    /// before.
+    fn track_packet_size(&mut self, frames_in_packet: u64) -> u64 {
+        if frames_in_packet == 0 {
+            return self.frame_range.map_or(0, |(min, _)| min);
+        }
+        match self.frame_range {
+            None => {
+                self.frame_range = Some((frames_in_packet, frames_in_packet));
+            }
+            Some((min, max)) if frames_in_packet < min => {
+                debug!(
+                    "Packet size of receiver '{}' went down to {frames_in_packet} frames.",
+                    self.id
+                );
+                self.frame_range = Some((frames_in_packet, max));
+                self.rekey_written(frames_in_packet);
+            }
+            Some((min, max)) if frames_in_packet > max => {
+                self.frame_range = Some((min, frames_in_packet));
+            }
+            Some(_) => {}
+        }
+        self.frame_range.map_or(frames_in_packet, |(min, _)| min)
+    }
+
+    /// Count the positions of the packets written so far in `index_frames` frames.
+    fn rekey_written(&mut self, index_frames: u64) {
+        let mut written: Vec<(Seq, u64)> = self.written.values().collect();
+        written.sort_unstable_by_key(|(_, ingress_time)| *ingress_time);
+        self.written.reset();
+        for (seq, ingress_time) in written {
+            if let Some(index) = packet_index(ingress_time, index_frames) {
+                self.written.receive(index, (seq, ingress_time));
+            }
+        }
     }
 
     /// Calibrate the offset that turns a 32-bit media clock timestamp into an unwrapped media time.
@@ -1191,10 +1269,69 @@ mod test {
         .await;
     }
 
+    /// Packets alternate between two sizes, as senders do whose packet time is not a whole number of
+    /// frames (e.g. 44 and 45 frames for 1 ms at 44.1 kHz). Each packet must be written once, none
+    /// may be taken for a copy of another.
+    #[tokio::test]
+    async fn alternating_packet_sizes_are_received() {
+        receive_redundant_sized(|_| &[(Leg::Primary, false, 0)], |i| 44 + i % 2).await;
+    }
+
+    #[tokio::test]
+    async fn alternating_packet_sizes_are_received_redundantly() {
+        receive_redundant_sized(
+            |i| {
+                if i % 3 == 0 {
+                    &[(Leg::Secondary, false, 0)]
+                } else {
+                    &[(Leg::Primary, false, 0), (Leg::Secondary, true, 0)]
+                }
+            },
+            |i| 44 + i % 2,
+        )
+        .await;
+    }
+
+    /// The sender changes its packet time while the stream runs.
+    #[tokio::test]
+    async fn packet_size_changes_mid_stream() {
+        receive_redundant_sized(
+            |_| &[(Leg::Primary, false, 0), (Leg::Secondary, true, 0)],
+            |i| if i < 50 { 48 } else { 12 },
+        )
+        .await;
+    }
+
+    #[test]
+    fn timestamps_of_lost_packets_may_have_any_size_seen() {
+        // two packets of 44 or 45 frames are missing
+        assert!(timestamp_consistent(1000, 1000 + 88, 2, Some((44, 45))));
+        assert!(timestamp_consistent(1000, 1000 + 90, 2, Some((44, 45))));
+        assert!(!timestamp_consistent(1000, 1000 + 91, 2, Some((44, 45))));
+        assert!(!timestamp_consistent(1000, 1000 + 87, 2, Some((44, 45))));
+        // a late packet, across the wrap
+        assert!(timestamp_consistent(
+            10,
+            10u32.wrapping_sub(48),
+            -1,
+            Some((48, 48))
+        ));
+        assert!(!timestamp_consistent(10, 10, -1, Some((48, 48))));
+        assert!(!timestamp_consistent(10, 10, 0, None));
+    }
+
     /// Send a stream to a redundant receiver and check that the buffer holds the expected samples.
     /// `route` gives the legs each packet is sent on, in order, whether that copy is corrupted
     /// (carries samples other than the expected ones) and the offset added to its sequence number.
     async fn receive_redundant(route: fn(u64) -> &'static [(Leg, bool, u16)]) {
+        receive_redundant_sized(route, |_| 48).await
+    }
+
+    /// Like [`receive_redundant`], with `frames(i)` frames in packet `i`.
+    async fn receive_redundant_sized(
+        route: fn(u64) -> &'static [(Leg, bool, u16)],
+        frames_in: fn(u64) -> u64,
+    ) {
         use crate::{
             buffer::receiver::ReadResult,
             formats::{AudioFormat, FrameFormat, SampleFormat, SampleReader, SampleWriter},
@@ -1203,10 +1340,18 @@ mod test {
         use pnet::datalink;
         use rtp_rs::RtpPacketBuilder;
 
-        const FRAMES_PER_PACKET: u64 = 48;
         const PACKETS: u64 = 100;
         const CHANNELS: usize = 2;
         let sample_format = SampleFormat::L24;
+        // the first frame of each packet, and of the end of the stream
+        let starts: Vec<u64> = (0..=PACKETS)
+            .scan(0, |next, i| {
+                let start = *next;
+                *next += frames_in(i);
+                Some(start)
+            })
+            .collect();
+        let total_frames = starts[PACKETS as usize];
 
         let iface = datalink::interfaces()
             .into_iter()
@@ -1267,15 +1412,15 @@ mod test {
                 let value = |frame: u64| ((frame + 1) * 1000) as f32 / (1 << 23) as f32;
 
                 // packets from the recent past, so they are still in the buffer when read
-                let start = clock.current_time().expect("time").media_time
-                    - (PACKETS + 10) * FRAMES_PER_PACKET;
+                let start = clock.current_time().expect("time").media_time - total_frames - 10 * 48;
                 let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bound");
-                let mut payload = vec![0u8; FRAMES_PER_PACKET as usize * CHANNELS * 3];
                 let mut packet = [0u8; 2048];
                 for i in 0..PACKETS {
+                    let first_frame = starts[i as usize];
+                    let mut payload = vec![0u8; frames_in(i) as usize * CHANNELS * 3];
                     for &(leg, corrupted, seq_offset) in route(i) {
                         for (frame, samples) in payload.chunks_mut(CHANNELS * 3).enumerate() {
-                            let frame = i * FRAMES_PER_PACKET + frame as u64;
+                            let frame = first_frame + frame as u64;
                             let value = if corrupted {
                                 -value(frame)
                             } else {
@@ -1286,7 +1431,7 @@ mod test {
                         let len = RtpPacketBuilder::new()
                             .payload_type(98)
                             .sequence(Seq::from((i as u16).wrapping_add(seq_offset)))
-                            .timestamp(((start + i * FRAMES_PER_PACKET) % U32_WRAP) as u32)
+                            .timestamp(((start + first_frame) % U32_WRAP) as u32)
                             .payload(&payload)
                             .build_into(&mut packet)
                             .expect("packet built");
@@ -1298,7 +1443,7 @@ mod test {
                     }
                 }
 
-                let frames = (PACKETS * FRAMES_PER_PACKET) as usize;
+                let frames = total_frames as usize;
                 let mut left = vec![0.0f32; frames];
                 let deadline = Instant::now() + Duration::from_secs(1);
                 loop {

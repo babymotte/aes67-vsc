@@ -56,7 +56,7 @@ impl Default for PartialSenderConfig {
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
             packet_time: Some(1.0),
             version: Some(1),
-            rtcp: Some(false),
+            rtcp: Some(true),
         }
     }
 }

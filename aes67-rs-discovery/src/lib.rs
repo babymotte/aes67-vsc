@@ -16,6 +16,8 @@
  */
 
 pub mod error;
+pub mod ravenna;
+pub mod rtsp;
 pub mod sap;
 pub mod state_transformers;
 
@@ -25,6 +27,7 @@ use aes67_rs::{
     receiver::config::SessionInfo,
 };
 use aes67_rs_sdp::SdpWrapper;
+use ravenna::{Ravenna, RavennaConfig};
 use sap::SapLeg;
 use sdp::SessionDescription;
 use serde::{Deserialize, Serialize};
@@ -100,6 +103,10 @@ enum DiscoveryApiMessage {
     StopSapDiscovery {
         tx: oneshot::Sender<()>,
     },
+    ConfigureRavenna {
+        config: Option<RavennaConfig>,
+        tx: oneshot::Sender<()>,
+    },
 }
 
 #[derive(Clone)]
@@ -152,6 +159,18 @@ impl DiscoveryApi {
         rx.await?
     }
 
+    /// Take part in RAVENNA with the given configuration, or not at all with `None`: serve the announced
+    /// sessions via RTSP, advertise the node and its sessions via mDNS and follow the sessions of other
+    /// nodes. Nothing changes if the configuration is the same as before.
+    pub async fn configure_ravenna(&self, config: Option<RavennaConfig>) {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(DiscoveryApiMessage::ConfigureRavenna { config, tx })
+            .await
+            .ok();
+        rx.await.ok();
+    }
+
     /// Stop SAP: deletions are sent for the announced sessions and the discovered sessions are
     /// forgotten. SAP can be started again afterwards, e.g. on other network interfaces.
     pub async fn stop_sap_discovery(&self) {
@@ -182,6 +201,12 @@ struct ApiActor {
     /// The sessions to announce, by session ID. Each is announced on the legs it has, as soon as SAP runs
     /// there.
     sessions: HashMap<u64, SessionInfo>,
+    /// How to take part in RAVENNA, if at all
+    ravenna_config: Option<RavennaConfig>,
+    /// RAVENNA while it runs; `None` while it is not configured or could not be started
+    ravenna: Option<Ravenna>,
+    /// Why RAVENNA could not be started, to report each reason once
+    ravenna_error: Option<String>,
 }
 
 pub fn start_discovery(subsys: &Subsystem, app_id: String, wb: Worterbuch) -> DiscoveryApi {
@@ -209,6 +234,9 @@ async fn discovery(
             sap: [None, None],
             sap_errors: [None, None],
             sessions: HashMap::new(),
+            ravenna_config: None,
+            ravenna: None,
+            ravenna_error: None,
         }
         .run()
         .await
@@ -230,9 +258,16 @@ impl ApiActor {
         loop {
             select! {
                 Some(msg) = self.api_rx.recv() => self.process_message(msg).await?,
-                _ = retry.tick(), if self.sap_missing() => self.start_missing_sap().await,
+                _ = retry.tick(), if self.sap_missing() || self.ravenna_missing() => {
+                    self.start_missing_sap().await;
+                    self.start_missing_ravenna().await;
+                }
                 _ = self.subsys.shutdown_requested() => break,
             }
+        }
+
+        if let Some(ravenna) = self.ravenna.take() {
+            ravenna.stop().await;
         }
 
         Ok(())
@@ -254,6 +289,10 @@ impl ApiActor {
             }
             DiscoveryApiMessage::StopSapDiscovery { tx } => {
                 self.stop_sap_discovery().await;
+                tx.send(()).ok();
+            }
+            DiscoveryApiMessage::ConfigureRavenna { config, tx } => {
+                self.configure_ravenna(config).await;
                 tx.send(()).ok();
             }
         }
@@ -286,6 +325,9 @@ impl ApiActor {
             }
         }
         self.sessions.insert(session_info.id.id, session_info);
+        if let Some(ravenna) = &mut self.ravenna {
+            ravenna.set_sessions(&self.sessions);
+        }
 
         Ok(())
     }
@@ -294,6 +336,9 @@ impl ApiActor {
         info!("Revoking session {}", session_id);
 
         self.sessions.remove(&session_id);
+        if let Some(ravenna) = &mut self.ravenna {
+            ravenna.set_sessions(&self.sessions);
+        }
         for (_, sap) in self.running_sap() {
             sap.sap.delete_session(session_id).await?;
         }
@@ -356,6 +401,58 @@ impl ApiActor {
                         );
                         self.sap_errors[leg.index()] = Some(reason);
                     }
+                }
+            }
+        }
+    }
+
+    async fn configure_ravenna(&mut self, config: Option<RavennaConfig>) {
+        if config == self.ravenna_config {
+            return;
+        }
+        if let Some(ravenna) = self.ravenna.take() {
+            ravenna.stop().await;
+        }
+        self.ravenna_config = config;
+        self.ravenna_error = None;
+        if self.ravenna_config.is_none() {
+            ravenna::publish_status(&self.wb, &self.app_id, None, None).await;
+        }
+        self.start_missing_ravenna().await;
+    }
+
+    /// Whether RAVENNA is configured, but could not be started yet.
+    fn ravenna_missing(&self) -> bool {
+        self.ravenna_config.is_some() && self.ravenna.is_none()
+    }
+
+    async fn start_missing_ravenna(&mut self) {
+        if !self.ravenna_missing() {
+            return;
+        }
+        let Some(config) = self.ravenna_config.clone() else {
+            return;
+        };
+        match Ravenna::start(
+            &self.subsys,
+            self.app_id.clone(),
+            self.wb.clone(),
+            config,
+            &self.sessions,
+        )
+        .await
+        {
+            Ok(ravenna) => {
+                self.ravenna = Some(ravenna);
+                self.ravenna_error = None;
+            }
+            Err(e) => {
+                let reason = e.to_string();
+                if self.ravenna_error.as_ref() != Some(&reason) {
+                    warn!("Could not start RAVENNA, retrying: {reason}");
+                    ravenna::publish_status(&self.wb, &self.app_id, None, Some(reason.clone()))
+                        .await;
+                    self.ravenna_error = Some(reason);
                 }
             }
         }

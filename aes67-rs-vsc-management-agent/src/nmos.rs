@@ -219,7 +219,7 @@ async fn seed(
     Ok(seed)
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let hostname = gethostname::gethostname().to_string_lossy().into_owned();
     // the first label of a fully qualified name
     hostname.split('.').next().unwrap_or("aes67-vsc").to_owned()

@@ -24,6 +24,7 @@ pub mod groups;
 pub mod multicast_addr_pool;
 mod netinf_watcher;
 mod nmos;
+mod ravenna;
 mod rest;
 pub mod routing;
 
@@ -162,6 +163,7 @@ pub enum SdpSource {
 pub struct ManagementAgentApi {
     api_tx: mpsc::Sender<VscApiMessage>,
     nmos_runtime: watch::Receiver<NmosRuntime>,
+    discovery: DiscoveryApi,
 }
 
 impl ManagementAgentApi {
@@ -187,11 +189,16 @@ impl ManagementAgentApi {
         Self {
             api_tx,
             nmos_runtime,
+            discovery,
         }
     }
 
     pub(crate) fn nmos_runtime(&self) -> watch::Receiver<NmosRuntime> {
         self.nmos_runtime.clone()
+    }
+
+    pub(crate) fn discovery(&self) -> DiscoveryApi {
+        self.discovery.clone()
     }
 
     /// Carry out an IS-05 activation of sender `id`.
@@ -434,6 +441,25 @@ struct AudioAddress {
 }
 
 /// The current IPv4 address of a network interface, if it exists and has one.
+fn is_rtsp_url(url: &str) -> bool {
+    url.trim()
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("rtsp://"))
+}
+
+/// Retrieve a session description from an RTSP server, as RAVENNA senders offer them.
+async fn describe_rtsp(url: &str) -> Result<String, ConfigError> {
+    let unavailable =
+        |e: aes67_rs_discovery::rtsp::RtspError| ConfigError::SdpUnavailable(format!("{url}: {e}"));
+    let url = aes67_rs_discovery::rtsp::RtspUrl::parse(url).map_err(unavailable)?;
+    aes67_rs_discovery::rtsp::client::describe(
+        &url,
+        aes67_rs_discovery::rtsp::client::DEFAULT_TIMEOUT,
+    )
+    .await
+    .map_err(unavailable)
+}
+
 fn current_ipv4(nic: &str) -> Option<Ipv4Addr> {
     find_nic_with_name(nic)
         .ok()?
@@ -1043,10 +1069,13 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         &self,
         sdp: Option<Sdp>,
     ) -> ManagementAgentResult<SessionId> {
-        let config = match sdp {
+        let mut config = match sdp {
             Some(sdp) => match sdp.sdp {
                 Some(SdpSource::Content(content)) => {
                     PartialReceiverConfig::from_sdp_content(&content)?
+                }
+                Some(SdpSource::Url(url)) if is_rtsp_url(&url) => {
+                    PartialReceiverConfig::from_sdp_content(&describe_rtsp(&url).await?)?
                 }
                 Some(SdpSource::Url(url)) => PartialReceiverConfig::from_sdp_url(&url).await?,
                 Some(SdpSource::SessionId(session_id)) => {
@@ -1056,6 +1085,8 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             },
             None => PartialReceiverConfig::default(),
         };
+        // RAVENNA requires RTCP, so new receivers take part unless the sender rules it out
+        config.rtcp.get_or_insert(true);
 
         let id = self.next_id(false);
 
@@ -2108,6 +2139,8 @@ impl Aes67VscRestApi {
         info!("Starting VSC management agent …");
         // starts the virtual sound card right away if it is set to start automatically
         let api = ManagementAgentApi::new(subsys, app_id.clone(), wb.clone(), io_handler);
+
+        ravenna::start(subsys, app_id.clone(), wb.clone(), api.discovery(), port);
 
         let nmos = options
             .nmos

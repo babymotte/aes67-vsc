@@ -7,12 +7,20 @@ publish = false
 [dependencies]
 aes67-rs = { workspace = true }
 aes67-rs-sdp = { workspace = true }
+mdns-sd = { workspace = true }
 miette = { workspace = true }
 sap-rs = { workspace = true }
 sdp = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = [
+    "time",
+    "net",
+    "io-util",
+    "sync",
+    "macros",
+    "rt",
+] }
 tosub = { workspace = true }
 tracing = { workspace = true }
 worterbuch-client = { workspace = true }
