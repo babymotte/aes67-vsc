@@ -42,7 +42,7 @@ use tokio::{
     },
 };
 use tosub::Subsystem;
-use tracing::{debug, warn};
+use tracing::debug;
 
 #[derive(Debug, Clone)]
 pub enum MonitoringEvent {
