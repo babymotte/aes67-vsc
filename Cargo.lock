@@ -19,7 +19,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aes67-rs"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "axum",
  "hex",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-alsa-vsc"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "aes67-rs",
  "aes67-rs-vsc-io",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-c"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "aes67-rs",
  "aes67-rs-sdp",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-discovery"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "aes67-rs",
  "aes67-rs-sdp",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-jack-vsc"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "aes67-rs",
  "aes67-rs-discovery",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-nmos"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "axum",
  "hickory-resolver",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-sdp"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "sdp",
  "serde",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-vsc-io"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "aes67-rs",
  "aes67-rs-vsc-management-agent",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "aes67-rs-vsc-management-agent"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "aes67-rs",
  "aes67-rs-discovery",
@@ -2735,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "ptp4l-wrapper"
-version = "3.0.1"
+version = "4.0.0"
 dependencies = [
  "dirs",
  "miette",
