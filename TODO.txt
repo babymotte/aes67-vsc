@@ -3,6 +3,8 @@ Next steps:
  - move senders (and probably receivers) to their own single-threaded runtime with realtime thread prioriy
 
 Backlog:
+- macOS support: third VSC backend on Core Audio (HAL plugin in C + coreaudio-vsc daemon),
+  internal statime clock with software timestamps; design: docs/design/macos-coreaudio-vsc.md
 - jack-vsc: drive the audio graph from the PTP clock instead of slewing the JACK clock
   (currently every slew repeats/drops one sample, i.e. "JACK clock is 1 frames BEHIND")
   - must work with all clock sources, incl. statime (default for most jack-vsc users)
