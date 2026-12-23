@@ -11,8 +11,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Install rust toolchain (from rust-toolchain.toml)
-        run: rustup toolchain install
+      # the current stable, like a local `rustup update`, not the runner image's possibly older one:
+      # with warnings denied, the clippy version decides what passes
+      - name: Install rust toolchain (stable)
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - name: Check formatting
         run: cargo fmt --all --check
 
@@ -24,8 +26,10 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjack-jackd2-dev
 
-      - name: Install rust toolchain (from rust-toolchain.toml)
-        run: rustup toolchain install
+      # the current stable, like a local `rustup update`, not the runner image's possibly older one:
+      # with warnings denied, the clippy version decides what passes
+      - name: Install rust toolchain (stable)
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
 
       - name: Cache
         uses: Swatinem/rust-cache@v2
@@ -33,9 +37,8 @@ jobs:
           # only main writes the cache; tags and PRs restore from it
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # TODO: add `-- --deny warnings` (as in check.sh) once the existing warnings are fixed
       - name: Run linter
-        run: cargo clippy --locked --all-targets
+        run: cargo clippy --locked --all-targets -- --deny warnings
 
       - name: Run tests
         run: cargo test --locked
