@@ -50,6 +50,7 @@ pub fn receiver_buffer_channel(
             frame_format,
             frames,
             latest_received_frame: latest_received_frame.clone(),
+            written_until: None,
         },
         ReceiverBufferConsumer {
             buffer,
@@ -72,6 +73,8 @@ pub struct ReceiverBufferProducer {
     /// The last frame of the newest data in the buffer, 0 if there is none. Only moves forward until it
     /// is reset.
     latest_received_frame: Arc<AtomicU64>,
+    /// The frame after the newest one written so far, `None` until the first write after a reset.
+    written_until: Option<Frames>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +120,10 @@ impl ReceiverBufferProducer {
 
     /// Write a packet's payload into the shared buffer, starting at frame `ingress_time`. Bytes that don't
     /// make up a complete frame are ignored.
+    ///
+    /// Frames between the newest data written so far and `ingress_time`, i.e. those of lost packets, are
+    /// filled with silence, so that a gap is never played out with the audio that was in the buffer one
+    /// buffer duration earlier. A packet arriving late still overwrites the silence of its gap.
     pub fn write(&mut self, payload: &[u8], ingress_time: Frames) {
         let bytes_per_frame = self.frame_format.bytes_per_frame();
         let frames = (payload.len() / bytes_per_frame).min(self.frames);
@@ -127,10 +134,34 @@ impl ReceiverBufferProducer {
         // SAFETY: the consumer may read concurrently; unsynchronized access is an intentional trade-off,
         // see SharedBuffer. This is the only slice of the buffer on this thread.
         let buf = unsafe { self.buffer.slice_mut() };
+
+        // all sample formats encode silence as zero bytes
+        let gap = match self.written_until {
+            Some(until) if ingress_time > until => {
+                (ingress_time - until).min(self.frames as Frames)
+            }
+            _ => 0,
+        };
+        if gap > 0 {
+            let (head, wrapped) = ring_ranges(
+                ingress_time - gap,
+                gap as usize,
+                self.frames,
+                bytes_per_frame,
+            );
+            buf[head].fill(0);
+            buf[wrapped].fill(0);
+        }
+
         let (head, wrapped) = ring_ranges(ingress_time, frames, self.frames, bytes_per_frame);
         let pivot = head.len();
         buf[head].copy_from_slice(&payload[..pivot]);
         buf[wrapped.clone()].copy_from_slice(&payload[pivot..pivot + wrapped.len()]);
+
+        let end = ingress_time + frames as Frames;
+        if self.written_until.is_none_or(|until| end > until) {
+            self.written_until = Some(end);
+        }
 
         // packets arriving out of order must not move this backwards, otherwise readers would wait for
         // data that has already been received
@@ -142,6 +173,8 @@ impl ReceiverBufferProducer {
     /// Until new data is written, readers get [`ReadResult::NotReady`].
     pub fn reset(&mut self) {
         self.latest_received_frame.store(0, Ordering::Release);
+        // the data written so far was placed on a different timeline, there is no gap to fill
+        self.written_until = None;
     }
 }
 
@@ -392,6 +425,48 @@ mod test {
             .read([Some(&mut buf[..])].into_iter(), INGRESS_TIME + 96, 48)
             .expect("read");
         assert!(matches!(res, ReadResult::Ok(48)));
+    }
+
+    #[test]
+    fn lost_packets_are_played_out_as_silence() {
+        let (mut tx, mut rx) = receiver_buffer_channel(config(), Monitoring::disconnected());
+        let frames = 48_000;
+        // one buffer duration earlier, the same buffer positions held audio
+        tx.write(&payload(), INGRESS_TIME - frames);
+        tx.write(&payload(), INGRESS_TIME - 48);
+        // the packet at INGRESS_TIME is lost
+        tx.write(&payload(), INGRESS_TIME + 48);
+
+        let (res, left, right) = read(&mut rx);
+        assert!(matches!(res, ReadResult::Ok(48)));
+        assert!(left.iter().chain(&right).all(|s| *s == 0.0));
+        let mut raw = vec![0xFFu8; payload().len()];
+        assert!(matches!(
+            rx.read_raw(&mut raw, INGRESS_TIME),
+            ReadResult::Ok(48)
+        ));
+        assert!(raw.iter().all(|b| *b == 0));
+
+        // the lost packet arrives late after all and replaces the silence
+        tx.write(&payload(), INGRESS_TIME);
+        let (res, left, _) = read(&mut rx);
+        assert!(matches!(res, ReadResult::Ok(48)));
+        assert!(left.iter().all(|s| (s - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_gap_after_a_reset_is_not_filled() {
+        let (mut tx, mut rx) = receiver_buffer_channel(config(), Monitoring::disconnected());
+        tx.write(&payload(), INGRESS_TIME);
+        tx.reset();
+        // new timeline: the earlier data must not be overwritten as a gap
+        tx.write(&payload(), INGRESS_TIME + 96);
+        let mut raw = vec![0u8; payload().len()];
+        assert!(matches!(
+            rx.read_raw(&mut raw, INGRESS_TIME),
+            ReadResult::Ok(48)
+        ));
+        assert_eq!(raw, payload());
     }
 
     #[test]
