@@ -52,11 +52,11 @@ use std::{
     ops::Sub,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use tokio::sync::watch;
 use tosub::Subsystem;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 #[cfg(feature = "statime")]
 use worterbuch_client::{Worterbuch, topic};
 
@@ -317,18 +317,18 @@ impl UnixMediaClock {
 impl MediaClock for UnixMediaClock {
     fn current_time(&mut self) -> ClockResult<Time> {
         #[cfg(debug_assertions)]
-        let start = Instant::now();
+        let start = std::time::Instant::now();
 
         let now = self.unix_clock.now();
 
         #[cfg(debug_assertions)]
-        let end = Instant::now();
+        let end = std::time::Instant::now();
 
         #[cfg(debug_assertions)]
         {
             let time = (end - start).as_micros();
             if time > 500 {
-                warn!("Getting time took {time} µs",);
+                tracing::warn!("Getting time took {time} µs",);
             }
         }
 
