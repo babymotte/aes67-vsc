@@ -148,13 +148,16 @@ mod test {
     fn phc_lookup_matches_sysfs() {
         for iface in datalink::interfaces() {
             let phc = phc_device_for_interface(&iface).expect("PTP capabilities queried");
-            // where the kernel exposes the PHC of a device in sysfs, both must agree
+            // where the driver reports a PHC and the kernel exposes the device's one in sysfs, both
+            // must agree. Either may be missing: some drivers register a clock they do not use for
+            // timestamping (e.g. Wi-Fi), and virtual interfaces (macvlan, VLAN) report their parent's
+            // PHC but have no device in sysfs.
             let sysfs = fs::read_dir(format!("/sys/class/net/{}/device/ptp", iface.name))
                 .ok()
                 .and_then(|mut dir| dir.next())
                 .and_then(|entry| entry.ok())
                 .map(|entry| PathBuf::from("/dev").join(entry.file_name()));
-            if sysfs.is_some() {
+            if let (Some(phc), Some(sysfs)) = (&phc, &sysfs) {
                 assert_eq!(phc, sysfs, "{}", iface.name);
             }
             if iface.is_loopback() {
