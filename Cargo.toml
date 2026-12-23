@@ -26,7 +26,6 @@ aes67-rs-vsc-io = { version = "3.0.1", path = "aes67-rs-vsc-io" }
 axum = { version = "0.8", features = ["http2", "ws", "macros"] }
 axum-server = "0.9"
 clap = { version = "4", features = ["derive", "env"] }
-clock-steering = "0.2"
 dashmap = "6"
 dirs = "7"
 dotenvy = "0.15"
@@ -55,8 +54,8 @@ serde_json = "1"
 serde_millis = "0.1"
 serde_yaml = "0.9"
 socket2 = "0.6"
-statime = "0.4"
-statime-linux = "0.4"
+statime = "0.5"
+statime-linux = "0.5"
 supports-color = "3"
 thiserror = "2"
 thread-priority = "3"

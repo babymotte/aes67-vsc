@@ -6,7 +6,10 @@ use pnet::datalink::NetworkInterface;
 use rand::{SeedableRng, rngs::StdRng};
 use statime::{
     OverlayClock, PtpInstance, PtpInstanceState, SharedClock,
-    config::{ClockIdentity, InstanceConfig, PtpMinorVersion, SdoId, TimePropertiesDS, TimeSource},
+    config::{
+        ClockIdentity, ClockQuality, InstanceConfig, PtpMinorVersion, SdoId, TimePropertiesDS,
+        TimeSource,
+    },
     filters::{KalmanConfiguration, KalmanFilter},
     port::{
         InBmca, MAX_DATA_LEN, Port, PortAction, PortActionIterator, TimestampContext,
@@ -112,6 +115,11 @@ pub fn statime_linux(
         slave_only: true,
         sdo_id: SdoId::try_from(sdo_id).expect("sdo-id should be between 0 and 4095"),
         path_trace,
+        // IEEE 1588-2019 7.6.2.5: slave-only clocks shall use clock class 255
+        clock_quality: ClockQuality {
+            clock_class: 255,
+            ..Default::default()
+        },
     };
 
     let time_properties_ds =

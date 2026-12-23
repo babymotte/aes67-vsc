@@ -8,7 +8,6 @@ repository = "https://github.com/babymotte/aes67-vsc"
 
 [dependencies]
 axum = { workspace = true }
-clock-steering = { workspace = true }
 hex = { workspace = true, optional = true }
 libc = { workspace = true }
 miette = { workspace = true }

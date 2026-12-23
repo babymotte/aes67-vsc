@@ -22,7 +22,6 @@ name = "aes67-rs"
 version = "3.0.1"
 dependencies = [
  "axum",
- "clock-steering",
  "hex",
  "libc",
  "miette",
@@ -3729,9 +3728,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "statime"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4b8f200cc0ef7de878f11c2d606248d76af7168e9723c09be995d796393a491"
+checksum = "babd73366b073258e580eb20bd2b7456160428a3387f2716774f9241150f5041"
 dependencies = [
  "arrayvec",
  "az",
@@ -3744,9 +3743,9 @@ dependencies = [
 
 [[package]]
 name = "statime-linux"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34c87c1084dfe862d04ff46f0c87e7c8ee4adc9cb59ff6a381927199d686468e"
+checksum = "b8b56bf9524ebfc9aa09facfbfe43ca25178682b62baf8f9f96e470cb2aa26a1"
 dependencies = [
  "arrayvec",
  "clap",

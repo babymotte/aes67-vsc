@@ -40,7 +40,6 @@ use crate::{
         ptp4l::ExpectedInterface,
     },
 };
-use clock_steering::{Clock as CSClock, unix::UnixClock};
 use core::fmt;
 use libc::{clock_gettime, clockid_t, timespec};
 pub use ptp_management_client::{ClockIdentity, PortIdentity, PortState};
@@ -171,15 +170,6 @@ pub struct Timestamp {
     pub nanos: u32,
 }
 
-impl From<clock_steering::Timestamp> for Timestamp {
-    fn from(value: clock_steering::Timestamp) -> Self {
-        Timestamp {
-            seconds: value.seconds as u64,
-            nanos: value.nanos,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Time {
     pub media_time: Frames,
@@ -301,16 +291,13 @@ impl MediaClock for Clock {
 
 #[derive(Debug, Clone)]
 pub struct UnixMediaClock {
-    unix_clock: UnixClock,
     sample_rate: FramesPerSecond,
 }
 
 impl UnixMediaClock {
+    /// A media clock driven by the system's `CLOCK_TAI`.
     pub fn system_clock(sample_rate: FramesPerSecond) -> Self {
-        UnixMediaClock {
-            unix_clock: UnixClock::CLOCK_TAI,
-            sample_rate,
-        }
+        UnixMediaClock { sample_rate }
     }
 }
 
@@ -319,7 +306,7 @@ impl MediaClock for UnixMediaClock {
         #[cfg(debug_assertions)]
         let start = std::time::Instant::now();
 
-        let now = self.unix_clock.now();
+        let now = get_time(libc::CLOCK_TAI);
 
         #[cfg(debug_assertions)]
         let end = std::time::Instant::now();
@@ -333,7 +320,10 @@ impl MediaClock for UnixMediaClock {
         }
 
         let ptp_time = match now {
-            Ok(it) => it.into(),
+            Ok(tp) => Timestamp {
+                seconds: tp.tv_sec as u64,
+                nanos: tp.tv_nsec as u32,
+            },
             Err(e) => return Err(ClockError::other(e)),
         };
         let system_time = monotonic_time()?;
