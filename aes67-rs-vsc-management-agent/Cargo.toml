@@ -37,5 +37,4 @@ dotenvy = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
-tokio-metrics = []
 default = []

@@ -27,8 +27,4 @@ worterbuch = { workspace = true }
 worterbuch-client = { workspace = true }
 
 [features]
-tokio-metrics = [
-    "aes67-rs/tokio-metrics",
-    "aes67-rs-vsc-management-agent/tokio-metrics",
-]
 default = []
