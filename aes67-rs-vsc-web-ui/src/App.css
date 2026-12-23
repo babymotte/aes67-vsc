@@ -279,6 +279,13 @@ select.invalid {
   color: var(--text-muted);
 }
 
+/* how a discovered session was found, after its name */
+.menu-source {
+  margin-left: 0.6em;
+  font-size: 0.8em;
+  color: var(--text-faint);
+}
+
 .menu-note {
   padding: 0.5em 1em;
   color: var(--text-faint);

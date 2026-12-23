@@ -70,6 +70,10 @@ pub(crate) struct Ravenna {
     app_id: String,
     wb: Worterbuch,
     sessions: watch::Sender<Arc<Sessions>>,
+    /// The port the RTSP server listens on
+    port: u16,
+    /// The RTSP URLs published for each session
+    urls: HashMap<u64, Vec<String>>,
     server: Option<Subsystem>,
     /// `None` if the mDNS responder could not be started; the RTSP server still works then.
     mdns: Option<Mdns>,
@@ -113,21 +117,57 @@ impl Ravenna {
         );
         publish_status(&wb, &app_id, Some((&config, port)), None).await;
 
-        Ok(Ravenna {
+        let mut ravenna = Ravenna {
             config,
             app_id,
             wb,
             sessions: sessions_tx,
+            port,
+            urls: HashMap::new(),
             server,
             mdns,
-        })
+        };
+        ravenna.publish_urls(sessions).await;
+        Ok(ravenna)
     }
 
     /// Serve and advertise these sessions from now on.
-    pub(crate) fn set_sessions(&mut self, sessions: &HashMap<u64, SessionInfo>) {
+    pub(crate) async fn set_sessions(&mut self, sessions: &HashMap<u64, SessionInfo>) {
         self.sessions.send_replace(Arc::new(sessions.clone()));
         if let Some(mdns) = &mut self.mdns {
             mdns.set_sessions(sessions);
+        }
+        self.publish_urls(sessions).await;
+    }
+
+    /// Show the web UI the RTSP URLs each session is offered at.
+    async fn publish_urls(&mut self, sessions: &HashMap<u64, SessionInfo>) {
+        let gone: Vec<u64> = self
+            .urls
+            .keys()
+            .filter(|id| !sessions.contains_key(id))
+            .copied()
+            .collect();
+        for id in gone {
+            self.urls.remove(&id);
+            self.wb
+                .pdelete_async(topic!(self.app_id, "ravenna", "sessions", id, "#"), true)
+                .await
+                .ok();
+        }
+        for (id, info) in sessions {
+            let urls = session_urls(info, self.port);
+            if self.urls.get(id) == Some(&urls) {
+                continue;
+            }
+            self.wb
+                .set_async(
+                    topic!(self.app_id, "ravenna", "sessions", id, "urls"),
+                    &urls,
+                )
+                .await
+                .ok();
+            self.urls.insert(*id, urls);
         }
     }
 
@@ -149,6 +189,9 @@ impl Ravenna {
             server.join().await.ok();
         }
         wb.pdelete::<Value>(topic!(app_id, "discovery", "ravenna", "#"), true)
+            .await
+            .ok();
+        wb.pdelete::<Value>(topic!(app_id, "ravenna", "sessions", "#"), true)
             .await
             .ok();
         publish_status(&wb, &app_id, None, None).await;
@@ -193,7 +236,69 @@ pub(crate) async fn publish_status(
     }
 }
 
+/// The RTSP URLs a session is offered at: by name, at the sender's address on each of its legs.
+fn session_urls(info: &SessionInfo, port: u16) -> Vec<String> {
+    let path = rtsp::by_name_path(&info.session_name());
+    let mut urls: Vec<String> = vec![];
+    for (_, leg) in info.legs.iter() {
+        let url = rtsp::RtspUrl::new(leg.origin_ip.to_string(), port, path.clone()).to_string();
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
 /// A name as one level of a worterbuch key: without the separator and wildcards.
 pub(crate) fn key_segment(name: &str) -> String {
     name.replace(['/', '?', '#', '*'], "_")
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use aes67_rs::{
+        formats::{SampleFormat, Session},
+        receiver::config::{RefClk, SessionLeg},
+    };
+    use std::net::IpAddr;
+
+    fn leg(origin: [u8; 4]) -> SessionLeg {
+        SessionLeg {
+            destination_ip: IpAddr::from([239, 69, 1, 1]),
+            destination_port: 5004,
+            origin_ip: IpAddr::from(origin),
+            refclk: RefClk::Traceable,
+            rtcp_port: None,
+        }
+    }
+
+    #[test]
+    fn sessions_are_offered_by_name_on_each_leg() {
+        let info = SessionInfo {
+            id: Session { id: 42, version: 1 },
+            name: "Stage left".to_owned(),
+            legs: Legs::redundant(leg([10, 47, 1, 121]), leg([10, 47, 2, 115])),
+            channels: 2,
+            sample_format: SampleFormat::L24,
+            sample_rate: 48_000,
+            packet_time: "1".parse().expect("valid packet time"),
+            channel_labels: vec![],
+            rtp_offset: 0,
+            payload_type: 98,
+            rtcp: None,
+        };
+        assert_eq!(
+            session_urls(&info, 9090),
+            [
+                "rtsp://10.47.1.121:9090/by-name/Stage%20left",
+                "rtsp://10.47.2.115:9090/by-name/Stage%20left"
+            ]
+        );
+    }
+
+    #[test]
+    fn names_are_usable_as_key_segments() {
+        assert_eq!(key_segment("Combo In 1/2"), "Combo In 1_2");
+    }
 }

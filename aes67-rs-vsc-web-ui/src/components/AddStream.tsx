@@ -41,23 +41,31 @@ const collator = new Intl.Collator(undefined, {
   sensitivity: "base",
 });
 
-type Session = { id: string; name: string };
+/** `sources`: how the session was discovered, e.g. `SAP` or `RAVENNA`. */
+type Session = { id: string; name: string; sources: string[] };
 
 /** The sessions found by discovery, by name. */
 function discoveredSessions() {
-  const [sessions, setSessions] = createSignal<Session[]>([]);
+  const [names, setNames] = createSignal<Map<string, string>>(new Map());
+  const [sources, setSources] = createSignal<Map<string, string[]>>(new Map());
+  // keys are `<app>/discovery/sessions/<id>/<name|sources>`
+  const byId = <T,>(entries: Map<string, T>) =>
+    new Map(Array.from(entries, ([key, value]) => [key.split("/")[3], value]));
   createEffect(() => {
-    pSubscribe<string>(`${appName()}/discovery/sessions/?/name`, (names) =>
-      setSessions(
-        Array.from(names, ([key, name]) => ({
-          // keys are `<app>/discovery/sessions/<id>/name`
-          id: key.split("/")[3],
-          name,
-        })).sort((a, b) => collator.compare(a.name, b.name)),
-      ),
+    pSubscribe<string>(`${appName()}/discovery/sessions/?/name`, (it) =>
+      setNames(byId(it)),
+    );
+    pSubscribe<string[]>(`${appName()}/discovery/sessions/?/sources`, (it) =>
+      setSources(byId(it)),
     );
   });
-  return sessions;
+  return createMemo<Session[]>(() =>
+    Array.from(names(), ([id, name]) => ({
+      id,
+      name,
+      sources: sources().get(id) ?? [],
+    })).sort((a, b) => collator.compare(a.name, b.name)),
+  );
 }
 
 export function AddReceiverButton() {
@@ -152,10 +160,19 @@ export function AddReceiverButton() {
                 {(session) => (
                   <div
                     class="menuitem"
-                    title={session.name}
+                    title={
+                      session.sources.length > 0
+                        ? `${session.name} (discovered via ${session.sources.join(" and ")})`
+                        : session.name
+                    }
                     onClick={() => add({ sessionId: session.id })}
                   >
                     {session.name}
+                    <Show when={session.sources.length > 0}>
+                      <span class="menu-source">
+                        {session.sources.join(" + ")}
+                      </span>
+                    </Show>
                   </div>
                 )}
               </For>

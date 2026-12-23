@@ -42,7 +42,7 @@ use tokio::{
     },
 };
 use tosub::Subsystem;
-use tracing::warn;
+use tracing::{debug, warn};
 
 #[derive(Debug, Clone)]
 pub enum MonitoringEvent {
@@ -502,7 +502,7 @@ impl Monitoring {
         if let Err(TrySendError::Full(_)) =
             self.tx.try_send(MonitoringEvent::Stats(Stats::Vsc(stats)))
         {
-            warn!("Dropping virtual sound card stats, buffer is full!");
+            debug!("Dropping virtual sound card stats, buffer is full.");
         }
     }
 
@@ -510,7 +510,7 @@ impl Monitoring {
         if let Err(TrySendError::Full(_)) =
             self.tx.try_send(MonitoringEvent::Stats(Stats::Tx(stats)))
         {
-            warn!("Dropping sender stats, buffer is full!");
+            debug!("Dropping sender stats, buffer is full.");
         }
     }
 
@@ -518,7 +518,7 @@ impl Monitoring {
         if let Err(TrySendError::Full(_)) =
             self.tx.try_send(MonitoringEvent::Stats(Stats::Rx(stats)))
         {
-            warn!("Dropping receiver stats, buffer is full!");
+            debug!("Dropping receiver stats, buffer is full.");
         }
     }
 
@@ -527,7 +527,7 @@ impl Monitoring {
             .tx
             .try_send(MonitoringEvent::Stats(Stats::Playout(stats)))
         {
-            warn!("Dropping playout stats, buffer is full!");
+            debug!("Dropping playout stats, buffer is full.");
         }
     }
 }

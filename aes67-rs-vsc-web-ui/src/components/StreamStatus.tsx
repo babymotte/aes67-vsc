@@ -15,6 +15,7 @@ import {
   type Stream,
 } from "../monitoring";
 import { legsOf, receiverStatus, senderStatus } from "../status";
+import { createWbSignal } from "../utils";
 import {
   fixed,
   LegHeader,
@@ -145,6 +146,11 @@ function rtcpSender(sender: RtcpSender | undefined): string {
 
 export function SenderStatus(props: { id: string }) {
   const sender = (): Stream<SenderStats> | undefined => monitoring.tx[props.id];
+  // where RAVENNA receivers get the session description, while the sender runs and RAVENNA is on
+  const [rtspUrls] = createWbSignal<string[], string[]>(
+    `/ravenna/sessions/${props.id}/urls`,
+    [],
+  );
   const stats = () => sender()?.stats;
   const legs = () => legsOf(stats()?.legs);
   const leg = (l: "primary" | "secondary") => stats()?.legs?.[l];
@@ -155,6 +161,13 @@ export function SenderStatus(props: { id: string }) {
         <>
           <StatusRow status={senderStatus(sender(), now())} />
           <PacketTimeRow stream={sender()} />
+          <Show when={sender()?.running && rtspUrls().length > 0}>
+            <Row label="RTSP">
+              <td title="The RAVENNA (RTSP) URL of the session, for receivers that cannot discover it themselves">
+                <For each={rtspUrls()}>{(url) => <div>{url}</div>}</For>
+              </td>
+            </Row>
+          </Show>
           <Row label="Transmit delay">
             <td>
               {fixed(stats()?.transmitDelay?.averageMs, 2, "ms")} (max{" "}

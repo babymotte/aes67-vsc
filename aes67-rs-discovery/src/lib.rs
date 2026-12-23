@@ -326,7 +326,7 @@ impl ApiActor {
         }
         self.sessions.insert(session_info.id.id, session_info);
         if let Some(ravenna) = &mut self.ravenna {
-            ravenna.set_sessions(&self.sessions);
+            ravenna.set_sessions(&self.sessions).await;
         }
 
         Ok(())
@@ -337,7 +337,7 @@ impl ApiActor {
 
         self.sessions.remove(&session_id);
         if let Some(ravenna) = &mut self.ravenna {
-            ravenna.set_sessions(&self.sessions);
+            ravenna.set_sessions(&self.sessions).await;
         }
         for (_, sap) in self.running_sap() {
             sap.sap.delete_session(session_id).await?;

@@ -130,7 +130,8 @@ impl ProcessLoop {
         let latest = latest(announcements)
             .expect("cannot be empty, we just added something")
             .clone();
-        self.publish(id, &latest).await
+        let sources = sources(&self.instance_name, announcements);
+        self.publish(id, &latest, &sources).await
     }
 
     async fn session_removed(&mut self, key: String, session: Session) -> DiscoveryResult<()> {
@@ -145,7 +146,10 @@ impl ProcessLoop {
         announcements.remove(&key);
 
         match latest(announcements).cloned() {
-            Some(latest) => self.publish(id, &latest).await?,
+            Some(latest) => {
+                let sources = sources(&self.instance_name, announcements);
+                self.publish(id, &latest, &sources).await?
+            }
             None => {
                 e.remove();
                 // the session is gone, including everything published about it, e.g. its receiver
@@ -161,7 +165,13 @@ impl ProcessLoop {
         Ok(())
     }
 
-    async fn publish(&self, id: u64, latest: &Session) -> DiscoveryResult<()> {
+    async fn publish(&self, id: u64, latest: &Session, sources: &[&str]) -> DiscoveryResult<()> {
+        self.worterbuch_client
+            .set_async(
+                topic!(self.instance_name, "discovery", "sessions", id, "sources"),
+                sources,
+            )
+            .await?;
         self.worterbuch_client
             .set_async(
                 topic!(self.instance_name, "discovery", "sessions", id),
@@ -204,6 +214,24 @@ impl ProcessLoop {
 
         Ok(())
     }
+}
+
+/// How a session was discovered (`SAP`, `RAVENNA`), as told by the keys its announcements are stored
+/// under: `<instance>/discovery/<sap|ravenna>/…`.
+fn sources(instance_name: &str, announcements: &Announcements) -> Vec<&'static str> {
+    let prefix = format!("{instance_name}/discovery/");
+    let mut sources: Vec<&'static str> = announcements
+        .keys()
+        .filter_map(|key| key.strip_prefix(&prefix)?.split('/').next())
+        .filter_map(|source| match source {
+            "sap" => Some("SAP"),
+            "ravenna" => Some("RAVENNA"),
+            _ => None,
+        })
+        .collect();
+    sources.sort_unstable();
+    sources.dedup();
+    sources
 }
 
 /// The announcement with the highest session version; the most recent one if several have the same version.
@@ -340,7 +368,8 @@ mod test {
                 [
                     "test/discovery/sessions/7",
                     "test/discovery/sessions/7/config",
-                    "test/discovery/sessions/7/name"
+                    "test/discovery/sessions/7/name",
+                    "test/discovery/sessions/7/sources"
                 ]
             );
 
@@ -368,7 +397,8 @@ mod test {
                 published(&wb).await,
                 [
                     "test/discovery/sessions/7",
-                    "test/discovery/sessions/7/name"
+                    "test/discovery/sessions/7/name",
+                    "test/discovery/sessions/7/sources"
                 ]
             );
         })
@@ -384,5 +414,20 @@ mod test {
         assert_eq!(version(latest(&announcements)), Some(1));
         announcements.remove("primary");
         assert_eq!(version(latest(&announcements)), None);
+    }
+
+    #[test]
+    fn sources_are_taken_from_the_announcement_keys() {
+        let session = valid_session(7, 1, "98 L24/48000/2");
+        let announcements: Announcements = [
+            "test/discovery/sap/primary/10.0.0.1/123",
+            "test/discovery/sap/secondary/10.0.1.1/123",
+            "test/discovery/ravenna/host.local./Mic",
+            "other",
+        ]
+        .into_iter()
+        .map(|key| (key.to_owned(), session.clone()))
+        .collect();
+        assert_eq!(sources("test", &announcements), ["RAVENNA", "SAP"]);
     }
 }
