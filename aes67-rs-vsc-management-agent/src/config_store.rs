@@ -379,6 +379,12 @@ impl<'a> ConfigStore<'a> {
             .await?
             .unwrap_or(false);
 
+        let receive_buffer_size = self
+            .wb
+            .get(topic!(self.app_id, "config", "rx", id, "receiveBufferSize"))
+            .await?
+            .unwrap_or(aes67_rs::socket::DEFAULT_RECEIVE_BUFFER_SIZE);
+
         let config = ReceiverConfig {
             id,
             audio_format,
@@ -388,6 +394,7 @@ impl<'a> ConfigStore<'a> {
             link_offset,
             rtp_offset,
             rtcp,
+            receive_buffer_size,
             legs: Legs {
                 primary: self.fetch_receiver_leg(id, Leg::Primary).await?.ok_or(
                     VscApiError::ReceiverConfigIncomplete("receiver source not configured"),

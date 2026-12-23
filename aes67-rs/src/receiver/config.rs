@@ -274,6 +274,14 @@ pub struct ReceiverConfig {
     /// Whether to take part in RTCP: report reception to the sender and follow its reports.
     #[serde(default)]
     pub rtcp: bool,
+    /// The receive buffer to request for the socket of each leg, in bytes, 0 for the kernel default.
+    /// See [`DEFAULT_RECEIVE_BUFFER_SIZE`](crate::socket::DEFAULT_RECEIVE_BUFFER_SIZE).
+    #[serde(default = "default_receive_buffer_size")]
+    pub receive_buffer_size: usize,
+}
+
+fn default_receive_buffer_size() -> usize {
+    crate::socket::DEFAULT_RECEIVE_BUFFER_SIZE
 }
 
 /// Where one leg of a stream is received from.

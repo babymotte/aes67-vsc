@@ -308,6 +308,7 @@ mod test {
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
             rtcp: false,
+            receive_buffer_size: crate::socket::DEFAULT_RECEIVE_BUFFER_SIZE,
         }
     }
 
