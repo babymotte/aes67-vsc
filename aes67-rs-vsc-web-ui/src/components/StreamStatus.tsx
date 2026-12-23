@@ -1,7 +1,8 @@
 /*
  * The status panels below the sender and receiver editors, see docs/design/web-ui.md.
  */
-import { For, Show, type JSX } from "solid-js";
+import { createSignal, For, Show, type JSX } from "solid-js";
+import { IoCheckmark, IoCopyOutline } from "solid-icons/io";
 import {
   LEGS,
   monitoring,
@@ -164,7 +165,7 @@ export function SenderStatus(props: { id: string }) {
           <Show when={sender()?.running && rtspUrls().length > 0}>
             <Row label="RTSP">
               <td title="The RAVENNA (RTSP) URL of the session, for receivers that cannot discover it themselves">
-                <For each={rtspUrls()}>{(url) => <div>{url}</div>}</For>
+                <For each={rtspUrls()}>{(url) => <RtspLink url={url} />}</For>
               </td>
             </Row>
           </Show>
@@ -333,4 +334,52 @@ export function ReceiverStatus(props: { id: string }) {
       }
     />
   );
+}
+
+/** An RTSP URL as a link, with a button that copies it. */
+function RtspLink(props: { url: string }) {
+  const [copied, setCopied] = createSignal(false);
+  const copy = async () => {
+    if (await copyToClipboard(props.url)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }
+  };
+  return (
+    <div class="rtsp-link">
+      <a href={props.url}>{props.url}</a>
+      <button
+        class="icon-button"
+        title={copied() ? "Copied" : "Copy to clipboard"}
+        on:click={copy}
+      >
+        <Show when={copied()} fallback={<IoCopyOutline />}>
+          <IoCheckmark />
+        </Show>
+      </button>
+    </div>
+  );
+}
+
+/** The clipboard API only exists in secure contexts (https, localhost): fall back to a selected text field. */
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall through
+    }
+  }
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.style.position = "fixed";
+  field.style.opacity = "0";
+  document.body.appendChild(field);
+  field.select();
+  try {
+    return document.execCommand("copy");
+  } finally {
+    field.remove();
+  }
 }

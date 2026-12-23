@@ -642,6 +642,25 @@ dialog::backdrop {
   line-height: 1;
 }
 
+.rtsp-link {
+  display: flex;
+  align-items: center;
+  gap: 0.25em;
+}
+
+.rtsp-link a {
+  overflow-wrap: anywhere;
+}
+
+.rtsp-link .icon-button {
+  padding: 0.1em;
+  border: none;
+  background: none;
+  font-size: 1.1em;
+  line-height: 1;
+  cursor: pointer;
+}
+
 /* routing matrix */
 
 .routing-page {
