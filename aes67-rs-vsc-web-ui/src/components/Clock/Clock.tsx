@@ -8,7 +8,7 @@ import {
 import { clockStatus, legsOf } from "../../status";
 import {
   fixed,
-  integer,
+  nanos,
   Labeled,
   LegHeader,
   LegRow,
@@ -58,12 +58,12 @@ function PtpRows(props: {
       <LegRow
         label="Offset from master"
         legs={props.legs}
-        cell={(l) => integer(props.ptp(l)?.offsetFromMasterNs, "ns")}
+        cell={(l) => nanos(props.ptp(l)?.offsetFromMasterNs)}
       />
       <LegRow
         label="Mean path delay"
         legs={props.legs}
-        cell={(l) => fixed(props.ptp(l)?.meanPathDelayNs, 0, "ns")}
+        cell={(l) => nanos(props.ptp(l)?.meanPathDelayNs)}
       />
       <LegRow
         label="Steps removed"
@@ -108,7 +108,7 @@ function PhcDetails() {
             </Row>
             <Show when={legs().length > 1}>
               <Row label="Difference between PHCs">
-                <td>{integer(monitoring.clock.legDifferenceNs, "ns")}</td>
+                <td>{nanos(monitoring.clock.legDifferenceNs)}</td>
               </Row>
               <Row label="Failovers">
                 <td>
@@ -120,7 +120,7 @@ function PhcDetails() {
                   <Row label="Last failover">
                     <td>
                       {failover().from} → {failover().to}, time changed by{" "}
-                      {integer(failover().timeChangeNs, "ns")}
+                      {nanos(failover().timeChangeNs)}
                     </td>
                   </Row>
                 )}

@@ -15,6 +15,15 @@ export const fixed = (
 export const integer = (value: number | null | undefined, unit: string) =>
   value == null ? "–" : `${value} ${unit}`;
 
+/** A time in ns, shown in µs with one decimal from four digits on. */
+export const nanos = (value: number | null | undefined) => {
+  if (value == null) {
+    return "–";
+  }
+  const ns = Math.round(value);
+  return Math.abs(ns) >= 1000 ? `${(ns / 1000).toFixed(1)} µs` : `${ns} ns`;
+};
+
 export function Row(props: { label: string; children: JSX.Element }) {
   return (
     <tr>
