@@ -66,10 +66,6 @@ async fn run(subsys: Subsystem) -> miette::Result<()> {
         sample_rate: 48_000,
     };
 
-    let (wb, _, _) = worterbuch_client::connect_with_default_config()
-        .await
-        .expect("no wb connection");
-
     let mut phc_clock = get_primary_clock(
         "phc_clock".into(),
         Some(ClockMode::Phc {
@@ -84,7 +80,6 @@ async fn run(subsys: Subsystem) -> miette::Result<()> {
         "statime_clock".into(),
         Some(ClockMode::Internal {
             nics: Legs::single(nic.to_owned()),
-            wb: wb.clone(),
         }),
         audio_format.sample_rate,
     )

@@ -511,6 +511,10 @@ impl ObservabilityActor {
                 let key = topic!(self.client_name, "clock");
                 self.publish_changed(key, PhcData::from(&*status)).await;
             }
+            VscStatsReport::PtpStatus(status) => {
+                let key = topic!(self.client_name, "clock", "ptp");
+                self.publish_changed(key, PtpData::from(&*status)).await;
+            }
         }
     }
 

@@ -122,6 +122,8 @@ export type ClockStatus = {
   failovers?: EventCount;
   lastFailover?: { from?: Leg; to?: Leg; timeChangeNs?: number };
   legs?: Legs<PhcLegStatus>;
+  /** The status of the internal PTP client, in "statime" mode. */
+  ptp?: PtpStatus;
 };
 
 /** The audio device as a whole. */

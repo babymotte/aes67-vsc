@@ -56,8 +56,6 @@ use std::{
 use tokio::sync::watch;
 use tosub::Subsystem;
 use tracing::{error, info};
-#[cfg(feature = "statime")]
-use worterbuch_client::{Worterbuch, topic};
 
 pub const NANOS_PER_SEC: u128 = 1_000_000_000;
 pub const NANOS_PER_MILLI: u64 = 1_000_000;
@@ -132,7 +130,6 @@ pub enum ClockMode<'a> {
     #[cfg(feature = "statime")]
     Internal {
         nics: Legs<String>,
-        wb: Worterbuch,
     },
 }
 
@@ -267,13 +264,13 @@ impl Clock {
         }
     }
 
-    /// The status of the PTP daemon synchronizing the clock, if it is monitored.
+    /// The status of the PTP daemon (or internal PTP client) synchronizing the clock, if it is monitored.
     pub fn ptp_status(&self) -> Option<watch::Receiver<PtpStatus>> {
         match self {
             Clock::System(_) => None,
             Clock::Phc(clock) => Some(clock.ptp_status()),
             #[cfg(feature = "statime")]
-            Clock::Statime(_) => None,
+            Clock::Statime(clock) => Some(clock.ptp_status()),
         }
     }
 }
@@ -411,7 +408,7 @@ fn get_clocks(
         }
     }
 
-    let clocks = create_clocks(app_name, ptp_mode, sample_rate)?;
+    let clocks = create_clocks(ptp_mode, sample_rate)?;
     *cache = Some(CachedClocks {
         key,
         clocks: clocks.clone(),
@@ -419,9 +416,7 @@ fn get_clocks(
     Ok(clocks)
 }
 
-#[cfg_attr(not(feature = "statime"), allow(unused_variables))]
 fn create_clocks(
-    app_name: String,
     ptp_mode: Option<ClockMode>,
     sample_rate: FramesPerSecond,
 ) -> ClockCreationResult<Legs<Clock>> {
@@ -434,32 +429,8 @@ fn create_clocks(
             .map(Clock::Phc)
             .map(Legs::single),
         #[cfg(feature = "statime")]
-        Some(ClockMode::Internal { nics, wb }) => {
-            let redundant = nics.is_redundant();
-            let primary = create_statime_clock(
-                if redundant {
-                    topic!(app_name, "clock", "primary")
-                } else {
-                    topic!(app_name, "clock")
-                },
-                sample_rate,
-                wb.clone(),
-                nics.primary,
-            )
-            .map(Clock::Statime)?;
-            let secondary = nics
-                .secondary
-                .map(|nic| {
-                    create_statime_clock(
-                        topic!(app_name, "clock", "secondary"),
-                        sample_rate,
-                        wb,
-                        nic,
-                    )
-                    .map(Clock::Statime)
-                })
-                .transpose()?;
-            Ok(Legs { primary, secondary })
+        Some(ClockMode::Internal { nics }) => {
+            nics.try_map(|nic| create_statime_clock(sample_rate, nic).map(Clock::Statime))
         }
     }
 }
@@ -512,14 +483,12 @@ fn same_phc(a: &Path, b: &Path) -> bool {
 
 #[cfg(feature = "statime")]
 fn create_statime_clock(
-    app_name: String,
     sample_rate: FramesPerSecond,
-    wb: Worterbuch,
     nic: String,
 ) -> ClockCreationResult<StatimePtpMediaClock> {
     info!("Creating new statime clock on NIC {nic} …");
     let iface = find_clock_nic_with_name(&nic)?;
-    let clock = StatimePtpMediaClock::new(app_name, iface, sample_rate, wb)?;
+    let clock = StatimePtpMediaClock::new(iface, sample_rate)?;
     Ok(clock)
 }
 

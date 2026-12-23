@@ -760,7 +760,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             },
             PtpMode::Internal { nic } => ClockMode::Internal {
                 nics: Legs::single(nic),
-                wb: wb.clone(),
             },
         });
         let clock = get_primary_clock(name.clone(), clock_mode, config.audio.sample_rate)?;

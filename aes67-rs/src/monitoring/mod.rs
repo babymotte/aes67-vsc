@@ -29,7 +29,7 @@ use crate::{
     monitoring::{health::health, stats::stats},
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
-    time::{ClockSource, MILLIS_PER_SEC_F, PhcStatus, Time},
+    time::{ClockSource, MILLIS_PER_SEC_F, PhcStatus, PtpStatus, Time},
 };
 use rtp_rs::Seq;
 use serde::Serialize;
@@ -181,6 +181,8 @@ pub enum VscStatsReport {
     ClockSource(ClockSource),
     /// The status of the PHCs the media clock follows, if it follows PHCs.
     PhcStatus(Box<PhcStatus>),
+    /// The status of the internal PTP client, if the media clock follows it.
+    PtpStatus(Box<PtpStatus>),
 }
 
 #[derive(Debug, Clone)]

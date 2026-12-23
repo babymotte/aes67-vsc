@@ -1,5 +1,10 @@
 import { Match, Show, Switch, type JSX } from "solid-js";
-import { monitoring, type Leg, type PhcLegStatus } from "../../monitoring";
+import {
+  monitoring,
+  type Leg,
+  type PhcLegStatus,
+  type PtpStatus,
+} from "../../monitoring";
 import { clockStatus, legsOf } from "../../status";
 import {
   fixed,
@@ -20,6 +25,72 @@ function usability(status: PhcLegStatus | undefined): JSX.Element {
     <Labeled level={status?.usable ? "ok" : "error"}>
       {status?.usable ? "usable" : (status?.unusableReason ?? "unusable")}
     </Labeled>
+  );
+}
+
+/** The PTP status of each leg, under a heading naming what synchronizes the clock. */
+function PtpRows(props: {
+  title: string;
+  legs: Leg[];
+  ptp: (leg: Leg) => PtpStatus | undefined;
+}) {
+  return (
+    <>
+      <tr>
+        <th colSpan={props.legs.length + 1}>
+          <h3 style={{ margin: "0.6em 0 0" }}>{props.title}</h3>
+        </th>
+      </tr>
+      <LegRow
+        label="Status"
+        legs={props.legs}
+        cell={(l) =>
+          props.ptp(l)?.available
+            ? (props.ptp(l)?.portState ?? "unknown")
+            : `unavailable: ${props.ptp(l)?.unavailableReason ?? "unknown"}`
+        }
+      />
+      <LegRow
+        label="Grandmaster"
+        legs={props.legs}
+        cell={(l) => props.ptp(l)?.grandmaster ?? "none"}
+      />
+      <LegRow
+        label="Offset from master"
+        legs={props.legs}
+        cell={(l) => integer(props.ptp(l)?.offsetFromMasterNs, "ns")}
+      />
+      <LegRow
+        label="Mean path delay"
+        legs={props.legs}
+        cell={(l) => fixed(props.ptp(l)?.meanPathDelayNs, 0, "ns")}
+      />
+      <LegRow
+        label="Steps removed"
+        legs={props.legs}
+        cell={(l) => props.ptp(l)?.stepsRemoved ?? "–"}
+      />
+    </>
+  );
+}
+
+function StatimeDetails() {
+  return (
+    <div class="card">
+      <p style={{ "margin-top": 0 }}>
+        The media clock follows the internal PTP client.
+      </p>
+      <table class="details-table">
+        <tbody>
+          <StatusRow status={clockStatus(monitoring.clock)} />
+          <PtpRows
+            title="statime"
+            legs={["primary"]}
+            ptp={() => monitoring.clock.ptp}
+          />
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -87,40 +158,7 @@ function PhcDetails() {
               legs={legs()}
               cell={(l) => fixed(leg(l)?.frequencyOffsetPpm, 3, "ppm")}
             />
-            <tr>
-              <th colSpan={legs().length + 1}>
-                <h3 style={{ margin: "0.6em 0 0" }}>ptp4l</h3>
-              </th>
-            </tr>
-            <LegRow
-              label="Status"
-              legs={legs()}
-              cell={(l) =>
-                leg(l)?.ptp?.available
-                  ? (leg(l)?.ptp?.portState ?? "unknown")
-                  : `unavailable: ${leg(l)?.ptp?.unavailableReason ?? "unknown"}`
-              }
-            />
-            <LegRow
-              label="Grandmaster"
-              legs={legs()}
-              cell={(l) => leg(l)?.ptp?.grandmaster ?? "none"}
-            />
-            <LegRow
-              label="Offset from master"
-              legs={legs()}
-              cell={(l) => integer(leg(l)?.ptp?.offsetFromMasterNs, "ns")}
-            />
-            <LegRow
-              label="Mean path delay"
-              legs={legs()}
-              cell={(l) => fixed(leg(l)?.ptp?.meanPathDelayNs, 0, "ns")}
-            />
-            <LegRow
-              label="Steps removed"
-              legs={legs()}
-              cell={(l) => leg(l)?.ptp?.stepsRemoved ?? "–"}
-            />
+            <PtpRows title="ptp4l" legs={legs()} ptp={(l) => leg(l)?.ptp} />
           </tbody>
         </table>
       </div>
@@ -139,9 +177,7 @@ export default function Clock() {
           <div class="card">The media clock follows the system clock.</div>
         </Match>
         <Match when={monitoring.clock.mode === "statime"}>
-          <div class="card">
-            The media clock follows the internal PTP client.
-          </div>
+          <StatimeDetails />
         </Match>
         <Match when={monitoring.clock.mode === "phc"}>
           <PhcDetails />

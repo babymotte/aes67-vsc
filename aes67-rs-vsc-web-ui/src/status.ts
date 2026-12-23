@@ -176,7 +176,19 @@ export function clockStatus(clock: ClockStatus): Assessment {
         reasons: [{ level: "neutral", text: "not running" }],
       };
     case "system":
+      return { level: "ok", reasons: [] };
     case "statime":
+      if (!clock.ptp?.available) {
+        return assess([
+          {
+            level: "warn",
+            text: `PTP status unavailable: ${clock.ptp?.unavailableReason ?? "unknown"}`,
+          },
+        ]);
+      }
+      if (!clock.ptp.gmPresent) {
+        return assess([{ level: "warn", text: "no PTP grandmaster" }]);
+      }
       return { level: "ok", reasons: [] };
   }
 

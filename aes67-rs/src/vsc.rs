@@ -25,7 +25,7 @@ use crate::monitoring::{
 use crate::receiver::ReceiverControl;
 use crate::sender::config::SenderConfig;
 use crate::sender::{SenderControl, start_sender};
-use crate::time::{Clock, PhcStatus};
+use crate::time::{Clock, PhcStatus, PtpStatus};
 use crate::{
     error::{
         ConfigError, ReceiverInternalError, ReceiverInternalResult, ToBoxedResult, VscApiResult,
@@ -36,7 +36,7 @@ use crate::{
 };
 use pnet::datalink::NetworkInterface;
 use std::{collections::HashMap, time::Duration};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::{select, time::MissedTickBehavior};
 use tosub::Subsystem;
 use tracing::info;
@@ -426,13 +426,45 @@ impl VirtualSoundCard {
 /// unusable, a failover, …) are reported right away.
 const CLOCK_STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Report what the clock follows and, for a clock following PHCs, their status.
+/// Report what the clock follows and its status: for a clock following PHCs their status, for the
+/// internal PTP client its PTP status.
 fn monitor_clock(subsys: &Subsystem, clock: &Clock, monitoring: Monitoring) {
     monitoring.vsc_stats(VscStatsReport::ClockSource(clock.source()));
-    let Some(mut status) = clock.phc_status() else {
-        return;
-    };
+    if let Some(status) = clock.phc_status() {
+        monitor_phc_status(subsys, status, monitoring);
+    } else if let Some(status) = clock.ptp_status() {
+        monitor_ptp_status(subsys, status, monitoring);
+    }
+}
 
+/// Report the PTP status whenever it changes. It changes at most once per BMCA run, i.e. every few
+/// seconds, so there is no need to rate-limit it.
+fn monitor_ptp_status(
+    subsys: &Subsystem,
+    mut status: watch::Receiver<PtpStatus>,
+    monitoring: Monitoring,
+) {
+    subsys.spawn("clock-monitoring", async move |s: Subsystem| {
+        loop {
+            let current = status.borrow_and_update().clone();
+            monitoring.vsc_stats(VscStatsReport::PtpStatus(Box::new(current)));
+            select! {
+                _ = s.shutdown_requested() => break,
+                changed = status.changed() => if changed.is_err() {
+                    // the clock is gone
+                    break;
+                },
+            }
+        }
+        Ok::<(), VscInternalError>(())
+    });
+}
+
+fn monitor_phc_status(
+    subsys: &Subsystem,
+    mut status: watch::Receiver<PhcStatus>,
+    monitoring: Monitoring,
+) {
     subsys.spawn("clock-monitoring", async move |s: Subsystem| {
         let mut interval = tokio::time::interval(CLOCK_STATUS_INTERVAL);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);

@@ -19,17 +19,18 @@ mod statime_linux;
 use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockResult},
     formats::FramesPerSecond,
-    time::{MediaClock, Time, Timestamp, monotonic_time, to_media_time},
+    time::{MediaClock, PtpStatus, Time, Timestamp, monotonic_time, to_media_time},
 };
 use pnet::datalink::NetworkInterface;
 use statime::Clock;
 pub use statime_linux::*;
-use worterbuch_client::Worterbuch;
+use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
 pub struct StatimePtpMediaClock {
     sample_rate: FramesPerSecond,
     statime_ptp_clock: StatimeClock,
+    ptp_status: watch::Receiver<PtpStatus>,
 }
 
 impl StatimePtpMediaClock {
@@ -37,21 +38,22 @@ impl StatimePtpMediaClock {
         self.sample_rate
     }
 
-    pub fn new(
-        root_key: String,
-        iface: NetworkInterface,
-        sample_rate: FramesPerSecond,
-        wb: Worterbuch,
-    ) -> ClockCreationResult<Self> {
+    /// The status of the internal PTP client.
+    pub fn ptp_status(&self) -> watch::Receiver<PtpStatus> {
+        self.ptp_status.clone()
+    }
+
+    pub fn new(iface: NetworkInterface, sample_rate: FramesPerSecond) -> ClockCreationResult<Self> {
         let ip = iface
             .ips
             .first()
             .ok_or_else(|| ClockCreationError::NoIPAddressForNIC(iface.name.clone()))?
             .ip();
-        let statime_ptp_clock = statime_linux(iface, ip, wb, root_key);
+        let (statime_ptp_clock, ptp_status) = statime_linux(iface, ip);
         Ok(StatimePtpMediaClock {
             sample_rate,
             statime_ptp_clock,
+            ptp_status,
         })
     }
 }

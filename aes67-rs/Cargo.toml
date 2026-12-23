@@ -62,11 +62,9 @@ name = "phc"
 required-features = ["statime"]
 
 [features]
-# the internal PTP clock publishes its state through worterbuch
 statime = [
     "dep:statime",
     "statime-linux",
-    "worterbuch",
     "dep:hex",
     "dep:pin-project-lite",
     "dep:timestamped-socket",

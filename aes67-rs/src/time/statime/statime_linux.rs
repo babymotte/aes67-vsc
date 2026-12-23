@@ -2,6 +2,7 @@
  * This is in large parts copied with some modifications from https://crates.io/crates/statime-linux
  */
 
+use crate::time::{ClockIdentity as PtpClockIdentity, PortIdentity, PortState, PtpInfo, PtpStatus};
 use pnet::datalink::NetworkInterface;
 use rand::{SeedableRng, rngs::StdRng};
 use statime::{
@@ -11,6 +12,7 @@ use statime::{
         TimeSource,
     },
     filters::{KalmanConfiguration, KalmanFilter},
+    observability::port::PortState as StatimePortState,
     port::{
         InBmca, MAX_DATA_LEN, Port, PortAction, PortActionIterator, TimestampContext,
         is_message_buffer_compatible,
@@ -20,7 +22,6 @@ use statime::{
 use statime_linux::{
     clock::{LinuxClock, PortTimestampToTime},
     config::{DelayType, HardwareClock, NetworkMode, PortConfig},
-    observer::ObservableInstanceState,
     socket::{
         PtpTargetAddress, open_ethernet_socket, open_ipv4_event_socket, open_ipv4_general_socket,
         open_ipv6_event_socket, open_ipv6_general_socket,
@@ -40,11 +41,13 @@ use timestamped_socket::{
 };
 use tokio::{
     spawn,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{Receiver, Sender},
+        watch,
+    },
     time::Sleep,
 };
 use tracing::{error, info, trace};
-use worterbuch_client::{Worterbuch, topic};
 
 pub type StatimeClock = SharedClock<OverlayClock<LinuxClock>>;
 
@@ -91,12 +94,12 @@ impl Future for Timer {
     }
 }
 
+/// Start the internal PTP client on the given interface. Returns its clock and its PTP status, which is
+/// updated after every BMCA run.
 pub fn statime_linux(
     iface: NetworkInterface,
     ip: IpAddr,
-    wb: Worterbuch,
-    root_key: String,
-) -> SharedClock<OverlayClock<LinuxClock>> {
+) -> (StatimeClock, watch::Receiver<PtpStatus>) {
     let mac = iface.mac.expect("network interface has no mac address");
     let mac = [mac.0, mac.1, mac.2, mac.3, mac.4, mac.5];
 
@@ -134,10 +137,7 @@ pub fn statime_linux(
         time_properties_ds,
     )));
 
-    // The observer for the metrics exporter
-    let (instance_state_sender, instance_state_receiver) = mpsc::channel(1);
-
-    publish_stats(instance_state_receiver, wb, root_key);
+    let (status_tx, status_rx) = watch::channel(PtpStatus::Unknown);
 
     let (bmca_notify_sender, bmca_notify_receiver) = tokio::sync::watch::channel(false);
 
@@ -220,18 +220,18 @@ pub fn statime_linux(
     spawn(run(
         instance,
         bmca_notify_sender,
-        instance_state_sender,
+        status_tx,
         main_task_receiver,
         main_task_sender,
     ));
 
-    system_clock
+    (system_clock, status_rx)
 }
 
 async fn run(
     instance: &'static PtpInstance<KalmanFilter, RwLock<PtpInstanceState>>,
     bmca_notify_sender: tokio::sync::watch::Sender<bool>,
-    instance_state_sender: mpsc::Sender<ObservableInstanceState>,
+    status_tx: watch::Sender<PtpStatus>,
     mut main_task_receiver: Receiver<BmcaPort>,
     main_task_sender: Sender<BmcaPort>,
 ) -> ! {
@@ -264,21 +264,10 @@ async fn run(
 
         instance.bmca(&mut mut_bmca_ports);
 
-        // Update instance state for observability
-        // We don't care if isn't anybody on the other side
-        instance_state_sender
-            .send(ObservableInstanceState {
-                default_ds: instance.default_ds(),
-                current_ds: instance.current_ds(None),
-                parent_ds: instance.parent_ds(),
-                time_properties_ds: instance.time_properties_ds(),
-                path_trace_ds: instance.path_trace_ds(),
-                port_ds: vec![],
-            })
-            .await
-            .ok();
-
         drop(mut_bmca_ports);
+
+        // nobody may be watching, that's fine
+        status_tx.send_replace(PtpStatus::Available(ptp_info(instance, &bmca_port)));
 
         main_task_sender
             .send(bmca_port)
@@ -750,192 +739,45 @@ fn port_config(ip: IpAddr) -> PortConfig {
     }
 }
 
-fn publish_stats(
-    mut instance_state_receiver: mpsc::Receiver<ObservableInstanceState>,
-    wb: Worterbuch,
-    root_key: String,
-) {
-    spawn(async move {
-        while let Some(stats) = instance_state_receiver.recv().await {
-            wb.publish_async(
-                topic!(root_key, "status", "current", "offsetFromMaster"),
-                &stats.current_ds.offset_from_master,
-            )
-            .await
-            .ok();
-            wb.publish_async(
-                topic!(root_key, "status", "current", "stepsRemoved"),
-                &stats.current_ds.steps_removed,
-            )
-            .await
-            .ok();
+/// The PTP status of the instance after a BMCA run, in the same form the PHC clock reports it.
+fn ptp_info(
+    instance: &PtpInstance<KalmanFilter, RwLock<PtpInstanceState>>,
+    port: &BmcaPort,
+) -> PtpInfo {
+    let default_ds = instance.default_ds();
+    let parent_ds = instance.parent_ds();
+    // offset and path delay are only known while the port follows a master
+    let current_ds = instance.current_ds(port.port_current_ds_contribution());
+    let port_state = port_state(port.port_ds().port_state);
+    PtpInfo {
+        domain: default_ds.domain_number,
+        clock_identity: PtpClockIdentity(default_ds.clock_identity.0),
+        port_state: Some(port_state),
+        gm_present: port_state == PortState::Slave,
+        grandmaster_identity: PtpClockIdentity(parent_ds.grandmaster_identity.0),
+        parent_port_identity: PortIdentity {
+            clock_identity: PtpClockIdentity(parent_ds.parent_port_identity.clock_identity.0),
+            port_number: parent_ds.parent_port_identity.port_number,
+        },
+        steps_removed: current_ds.steps_removed,
+        offset_from_master_ns: current_ds
+            .offset_from_master
+            .nanos_rounded()
+            .clamp(i64::MIN.into(), i64::MAX.into()) as i64,
+        mean_path_delay_ns: current_ds.mean_delay.nanos_lossy(),
+    }
+}
 
-            wb.set_async(
-                topic!(root_key, "status", "default", "clock", "id"),
-                &stats.default_ds.clock_identity,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "default", "clock", "quality"),
-                &stats.default_ds.clock_quality,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "default", "domain"),
-                &stats.default_ds.domain_number,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "default", "ports"),
-                &stats.default_ds.number_ports,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "default", "priority1"),
-                &stats.default_ds.priority_1,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "default", "priority2"),
-                &stats.default_ds.priority_2,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "default", "sdoID"),
-                &stats.default_ds.sdo_id,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "default", "slaveOnly"),
-                &stats.default_ds.slave_only,
-            )
-            .await
-            .ok();
-
-            wb.set_async(
-                topic!(
-                    root_key,
-                    "status",
-                    "ptp",
-                    "parent",
-                    "grandmaster",
-                    "clock",
-                    "quality"
-                ),
-                &stats.parent_ds.grandmaster_clock_quality,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "parent", "grandmaster", "id"),
-                &stats.parent_ds.grandmaster_identity,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(
-                    root_key,
-                    "status",
-                    "ptp",
-                    "parent",
-                    "grandmaster",
-                    "priority1"
-                ),
-                &stats.parent_ds.grandmaster_priority_1,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(
-                    root_key,
-                    "status",
-                    "ptp",
-                    "parent",
-                    "grandmaster",
-                    "priority2"
-                ),
-                &stats.parent_ds.grandmaster_priority_2,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "parent", "port", "id"),
-                &stats.parent_ds.parent_port_identity,
-            )
-            .await
-            .ok();
-
-            wb.set_async(
-                topic!(root_key, "status", "pathTrace", "enabled"),
-                &stats.path_trace_ds.enable,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "pathTrace", "list"),
-                &stats.path_trace_ds.list,
-            )
-            .await
-            .ok();
-
-            wb.publish_async(
-                topic!(root_key, "status", "time", "properties", "utcOffset"),
-                &stats.time_properties_ds.current_utc_offset,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(
-                    root_key,
-                    "status",
-                    "ptp",
-                    "time",
-                    "properties",
-                    "frequencyTraceable"
-                ),
-                &stats.time_properties_ds.frequency_traceable,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(root_key, "status", "time", "properties", "isPtp"),
-                &stats.time_properties_ds.is_ptp(),
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(
-                    root_key,
-                    "status",
-                    "ptp",
-                    "time",
-                    "properties",
-                    "leadIndicator"
-                ),
-                &stats.time_properties_ds.leap_indicator,
-            )
-            .await
-            .ok();
-            wb.set_async(
-                topic!(
-                    root_key,
-                    "status",
-                    "ptp",
-                    "time",
-                    "properties",
-                    "timeTraceable"
-                ),
-                &stats.time_properties_ds.time_traceable,
-            )
-            .await
-            .ok();
-        }
-    });
+fn port_state(state: StatimePortState) -> PortState {
+    match state {
+        StatimePortState::Initializing => PortState::Initializing,
+        StatimePortState::Faulty => PortState::Faulty,
+        StatimePortState::Disabled => PortState::Disabled,
+        StatimePortState::Listening => PortState::Listening,
+        StatimePortState::PreMaster => PortState::PreMaster,
+        StatimePortState::Master => PortState::Master,
+        StatimePortState::Passive => PortState::Passive,
+        StatimePortState::Uncalibrated => PortState::Uncalibrated,
+        StatimePortState::Slave => PortState::Slave,
+    }
 }
