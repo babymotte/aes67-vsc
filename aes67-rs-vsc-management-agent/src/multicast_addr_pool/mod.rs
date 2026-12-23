@@ -329,7 +329,7 @@ impl MulticastAddressPool {
     }
 
     fn release_external(&mut self, addr: &Ipv4Addr) -> bool {
-        let (valid_primary, valid_secondary) = self.is_valid_address(&addr);
+        let (valid_primary, valid_secondary) = self.is_valid_address(addr);
         if !valid_primary && !valid_secondary {
             debug!(
                 "Address {} is not in the scope of this address pool, no need to release it.",

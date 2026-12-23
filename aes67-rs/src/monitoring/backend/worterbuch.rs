@@ -300,18 +300,6 @@ impl ObservabilityActor {
         info!("Observability Subsystem stopped.");
     }
 
-    async fn re_publish(&self) {
-        if self.running {
-            self.publish_vsc().await;
-        }
-        for (qualified_id, data) in &self.senders {
-            self.publish_sender(qualified_id, data.clone()).await;
-        }
-        for (qualified_id, data) in &self.receivers {
-            self.publish_receiver(qualified_id, data.clone()).await;
-        }
-    }
-
     async fn process_event(&mut self, evt: Report) {
         match evt {
             Report::State(state) => self.process_state(state).await,

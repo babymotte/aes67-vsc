@@ -19,7 +19,15 @@ use crate::monitoring::{PoStats, Report};
 use tokio::sync::mpsc;
 
 pub struct PlayoutStats {
+    #[expect(
+        dead_code,
+        reason = "scaffolding: playout stats processing is not implemented yet (see TODO in process)"
+    )]
     id: String,
+    #[expect(
+        dead_code,
+        reason = "scaffolding: playout stats processing is not implemented yet (see TODO in process)"
+    )]
     tx: mpsc::Sender<Report>,
 }
 

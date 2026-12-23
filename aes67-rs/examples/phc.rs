@@ -52,7 +52,7 @@ async fn main() -> miette::Result<()> {
 }
 
 async fn run(subsys: Subsystem) -> miette::Result<()> {
-    let Some(nic) = env::args().skip(1).next() else {
+    let Some(nic) = env::args().nth(1) else {
         return Err(miette::miette!(
             "Please provide a network interface as argument"
         ));

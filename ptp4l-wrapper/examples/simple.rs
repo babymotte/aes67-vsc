@@ -44,12 +44,12 @@ async fn run(subsys: tosub::Subsystem, iface_name: String) -> ptp4l_wrapper::err
     let app_id = subsys.name().to_owned();
 
     let config_dir = dirs::config_dir()
-        .ok_or_else(|| ptp4l_wrapper::error::Error::ConfigDirNotFound)?
+        .ok_or(ptp4l_wrapper::error::Error::ConfigDirNotFound)?
         .join(&app_id)
         .join("ptp4l");
 
     let runtime_dir = dirs::runtime_dir()
-        .ok_or_else(|| ptp4l_wrapper::error::Error::RuntimeDirNotFound)?
+        .ok_or(ptp4l_wrapper::error::Error::RuntimeDirNotFound)?
         .join(&app_id)
         .join("ptp4l");
 

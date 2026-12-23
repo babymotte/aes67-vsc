@@ -15,7 +15,6 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-mod receiver_health;
 use crate::monitoring::Report;
 use std::collections::{HashMap, hash_map::Entry};
 use tokio::{
@@ -37,6 +36,10 @@ pub async fn health(
 #[derive(Debug, Clone)]
 pub struct SenderHealth {}
 impl SenderHealth {
+    #[expect(
+        dead_code,
+        reason = "scaffolding: health tracking is not implemented yet (see TODOs in HealthActor::process_report)"
+    )]
     fn new(_src: String) -> Self {
         Self {}
     }
@@ -45,6 +48,10 @@ impl SenderHealth {
 #[derive(Debug, Clone)]
 pub struct ReceiverHealth {}
 impl ReceiverHealth {
+    #[expect(
+        dead_code,
+        reason = "scaffolding: health tracking is not implemented yet (see TODOs in HealthActor::process_report)"
+    )]
     fn new(_src: String) -> Self {
         Self {}
     }
@@ -53,6 +60,10 @@ impl ReceiverHealth {
 #[derive(Debug, Clone)]
 pub struct PlayoutHealth {}
 impl PlayoutHealth {
+    #[expect(
+        dead_code,
+        reason = "scaffolding: health tracking is not implemented yet (see TODOs in HealthActor::process_report)"
+    )]
     fn new(_src: String) -> Self {
         Self {}
     }
@@ -62,8 +73,20 @@ struct HealthActor {
     subsys: Subsystem,
     rx: mpsc::Receiver<Report>,
     tx: broadcast::Sender<Report>,
+    #[expect(
+        dead_code,
+        reason = "scaffolding: health tracking is not implemented yet (see TODOs in HealthActor::process_report)"
+    )]
     senders: HashMap<String, SenderHealth>,
+    #[expect(
+        dead_code,
+        reason = "scaffolding: health tracking is not implemented yet (see TODOs in HealthActor::process_report)"
+    )]
     receivers: HashMap<String, ReceiverHealth>,
+    #[expect(
+        dead_code,
+        reason = "scaffolding: health tracking is not implemented yet (see TODOs in HealthActor::process_report)"
+    )]
     playouts: HashMap<String, PlayoutHealth>,
 }
 
@@ -120,6 +143,10 @@ impl HealthActor {
         }
     }
 
+    #[expect(
+        dead_code,
+        reason = "scaffolding: health tracking is not implemented yet (see TODOs in HealthActor::process_report)"
+    )]
     fn tx_health(&mut self, src: String) -> &mut SenderHealth {
         match self.senders.entry(src.clone()) {
             Entry::Occupied(e) => e.into_mut(),
@@ -127,6 +154,10 @@ impl HealthActor {
         }
     }
 
+    #[expect(
+        dead_code,
+        reason = "scaffolding: health tracking is not implemented yet (see TODOs in HealthActor::process_report)"
+    )]
     fn rx_health(&mut self, src: String) -> &mut ReceiverHealth {
         match self.receivers.entry(src.clone()) {
             Entry::Occupied(e) => e.into_mut(),
@@ -134,6 +165,10 @@ impl HealthActor {
         }
     }
 
+    #[expect(
+        dead_code,
+        reason = "scaffolding: health tracking is not implemented yet (see TODOs in HealthActor::process_report)"
+    )]
     fn playout_health(&mut self, src: String) -> &mut PlayoutHealth {
         match self.playouts.entry(src.clone()) {
             Entry::Occupied(e) => e.into_mut(),
