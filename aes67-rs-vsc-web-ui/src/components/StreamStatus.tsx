@@ -1,7 +1,7 @@
 /*
  * The status panels below the sender and receiver editors, see docs/design/web-ui.md.
  */
-import { createSignal, For, Show, type JSX } from "solid-js";
+import { createSignal, For, onMount, Show, type JSX } from "solid-js";
 import { IoCheckmark, IoCopyOutline } from "solid-icons/io";
 import {
   LEGS,
@@ -17,6 +17,7 @@ import {
 } from "../monitoring";
 import { legsOf, receiverStatus, senderStatus } from "../status";
 import { createWbSignal } from "../utils";
+import { appName } from "../vscState";
 import {
   fixed,
   LegHeader,
@@ -152,6 +153,12 @@ export function SenderStatus(props: { id: string }) {
     `/ravenna/sessions/${props.id}/urls`,
     [],
   );
+  // the session as discovery sees it, i.e. as it is announced
+  const [sdp] = createWbSignal<string, string>(
+    `/discovery/sessions/${props.id}`,
+    "",
+  );
+  const [showSdp, setShowSdp] = createSignal(false);
   const stats = () => sender()?.stats;
   const legs = () => legsOf(stats()?.legs);
   const leg = (l: "primary" | "secondary") => stats()?.legs?.[l];
@@ -162,10 +169,23 @@ export function SenderStatus(props: { id: string }) {
         <>
           <StatusRow status={senderStatus(sender(), now())} />
           <PacketTimeRow stream={sender()} />
-          <Show when={sender()?.running && rtspUrls().length > 0}>
-            <Row label="RTSP">
-              <td title="The RAVENNA (RTSP) URL of the session, for receivers that cannot discover it themselves">
-                <For each={rtspUrls()}>{(url) => <RtspLink url={url} />}</For>
+          <Show when={sdp()}>
+            <Row label="Session">
+              <td>
+                <button
+                  title="Show the session description (SDP) this sender announces, and where to get it"
+                  onClick={() => setShowSdp(true)}
+                >
+                  SDP
+                </button>
+                <Show when={showSdp()}>
+                  <SdpDialog
+                    id={props.id}
+                    sdp={sdp()}
+                    rtspUrls={rtspUrls()}
+                    onClose={() => setShowSdp(false)}
+                  />
+                </Show>
               </td>
             </Row>
           </Show>
@@ -338,26 +358,134 @@ export function ReceiverStatus(props: { id: string }) {
 
 /** An RTSP URL as a link, with a button that copies it. */
 function RtspLink(props: { url: string }) {
+  return (
+    <div class="copy-link">
+      <a href={props.url}>{props.url}</a>
+      <CopyButton text={props.url} />
+    </div>
+  );
+}
+
+/** A session's SDP, and where to get it: worterbuch's HTTP API, and RTSP while RAVENNA is on. */
+function SdpDialog(props: {
+  id: string;
+  sdp: string;
+  rtspUrls: string[];
+  onClose: () => void;
+}) {
+  let dialog: HTMLDialogElement | undefined;
+  onMount(() => dialog?.showModal());
+  // the web UI is served on every interface: one link per leg, by the address the leg is sent from
+  const urls = () => {
+    const location = window.location;
+    const port = location.port ? `:${location.port}` : "";
+    const path = `/api/v1/get/${appName()}/discovery/sessions/${props.id}?raw`;
+    return sourceAddresses(props.sdp).map((address) => {
+      const host = address.includes(":") ? `[${address}]` : address;
+      return `${location.protocol}//${host}${port}${path}`;
+    });
+  };
+  return (
+    // Escape and a click outside close the dialog
+    <dialog
+      class="sdp-dialog"
+      ref={dialog}
+      onClose={props.onClose}
+      onClick={(e) => {
+        // a click on the backdrop targets the dialog, but lies outside its box
+        const box = e.currentTarget.getBoundingClientRect();
+        const outside =
+          e.clientX < box.left ||
+          e.clientX > box.right ||
+          e.clientY < box.top ||
+          e.clientY > box.bottom;
+        if (e.target === e.currentTarget && outside) {
+          e.currentTarget.close();
+        }
+      }}
+    >
+      <form method="dialog">
+        <h3>Session description</h3>
+        <div class="sdp-text">
+          <pre>{props.sdp}</pre>
+          <CopyButton text={props.sdp} />
+        </div>
+        <Show when={urls().length > 0}>
+          <h4>HTTP</h4>
+          <For each={urls()}>
+            {(url) => (
+              <div class="copy-link">
+                <a href={url} target="_blank" rel="noopener">
+                  {url}
+                </a>
+                <CopyButton text={url} />
+              </div>
+            )}
+          </For>
+        </Show>
+        <Show when={props.rtspUrls.length > 0}>
+          <h4 title="For RAVENNA receivers that cannot discover the session themselves, and for players like VLC">
+            RTSP
+          </h4>
+          <For each={props.rtspUrls}>{(url) => <RtspLink url={url} />}</For>
+        </Show>
+        <div class="dialog-buttons">
+          <button type="submit">Close</button>
+        </div>
+      </form>
+    </dialog>
+  );
+}
+
+/**
+ * The address each leg (media section) of an SDP is sent from, in order: its source filter, or the
+ * origin's address.
+ */
+function sourceAddresses(sdp: string): string[] {
+  const lines = sdp.split(/\r?\n/);
+  const origin = lines
+    .find((line) => line.startsWith("o="))
+    ?.trim()
+    .split(/\s+/)[5];
+  const addresses: string[] = [];
+  let leg: string | undefined | null = null;
+  for (const line of lines) {
+    if (line.startsWith("m=")) {
+      if (leg !== null) {
+        addresses.push(leg ?? origin ?? "");
+      }
+      leg = undefined;
+    } else if (leg !== null && line.startsWith("a=source-filter:")) {
+      // a=source-filter: incl IN IP4 <destination> <source>
+      leg = line.trim().split(/\s+/).at(-1);
+    }
+  }
+  if (leg !== null) {
+    addresses.push(leg ?? origin ?? "");
+  }
+  return [...new Set(addresses.filter((address) => address))];
+}
+
+/** Copies a text, and confirms it for a moment. */
+function CopyButton(props: { text: string }) {
   const [copied, setCopied] = createSignal(false);
   const copy = async () => {
-    if (await copyToClipboard(props.url)) {
+    if (await copyToClipboard(props.text)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     }
   };
   return (
-    <div class="rtsp-link">
-      <a href={props.url}>{props.url}</a>
-      <button
-        class="icon-button"
-        title={copied() ? "Copied" : "Copy to clipboard"}
-        on:click={copy}
-      >
-        <Show when={copied()} fallback={<IoCopyOutline />}>
-          <IoCheckmark />
-        </Show>
-      </button>
-    </div>
+    <button
+      type="button"
+      class="icon-button copy-button"
+      title={copied() ? "Copied" : "Copy to clipboard"}
+      on:click={copy}
+    >
+      <Show when={copied()} fallback={<IoCopyOutline />}>
+        <IoCheckmark />
+      </Show>
+    </button>
   );
 }
 

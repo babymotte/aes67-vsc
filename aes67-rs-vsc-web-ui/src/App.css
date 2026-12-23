@@ -543,8 +543,13 @@ dialog::backdrop {
   gap: 0.8em;
 }
 
-.sdp-dialog h3 {
+.sdp-dialog h3,
+.sdp-dialog h4 {
   margin: 0;
+}
+
+.sdp-dialog h4 {
+  margin-bottom: -0.5em;
 }
 
 .sdp-dialog textarea {
@@ -642,23 +647,44 @@ dialog::backdrop {
   line-height: 1;
 }
 
-.rtsp-link {
+.copy-link {
   display: flex;
   align-items: center;
   gap: 0.25em;
 }
 
-.rtsp-link a {
+.copy-link a {
+  /* every copy button at the right edge, under each other */
+  flex: 1;
   overflow-wrap: anywhere;
 }
 
-.rtsp-link .icon-button {
+.copy-button {
   padding: 0.1em;
   border: none;
   background: none;
   font-size: 1.1em;
   line-height: 1;
   cursor: pointer;
+}
+
+.sdp-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.25em;
+}
+
+.sdp-text pre {
+  flex: 1;
+  margin: 0;
+  max-height: 60vh;
+  overflow: auto;
+  font-family: ui-monospace, monospace;
+  font-size: 0.85em;
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.5em;
 }
 
 /* routing matrix */
