@@ -71,7 +71,7 @@ async fn run(subsys: Subsystem, id: String, args: Args, config: AppConfig) -> mi
         config.web_ui.port,
         args.data_dir,
         io_handler,
-        ManagementAgentOptions::default(),
+        ManagementAgentOptions { nmos: true },
     )
     .await?;
 
