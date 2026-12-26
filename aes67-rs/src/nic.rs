@@ -124,12 +124,17 @@ pub(crate) fn link_up(interface: &str) -> Option<bool> {
 
 /// The flags of a network interface (`SIOCGIFFLAGS`, the lower 16 bits).
 fn interface_flags(iface_name: &str) -> io::Result<libc::c_int> {
-    static SOCKET: OnceLock<Option<OwnedFd>> = OnceLock::new();
+    static SOCKET: OnceLock<OwnedFd> = OnceLock::new();
     let mut ifreq = ifreq_for(iface_name)?;
-    let socket = SOCKET
-        .get_or_init(|| control_socket().ok())
-        .as_ref()
-        .ok_or_else(|| io::Error::other("no socket for interface queries"))?;
+    let socket = match SOCKET.get() {
+        Some(socket) => socket,
+        // a failure (e.g. no file descriptors left) is not kept, the next query tries again; if two
+        // threads get here at the same time, one of the sockets is closed again
+        None => {
+            let socket = control_socket()?;
+            SOCKET.get_or_init(|| socket)
+        }
+    };
     // SAFETY: ifreq is a valid struct ifreq that outlives the call
     let res = unsafe { libc::ioctl(socket.as_raw_fd(), libc::SIOCGIFFLAGS, &mut ifreq) };
     if res < 0 {
