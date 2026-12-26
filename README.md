@@ -4,8 +4,6 @@ A virtual sound card for Linux that sends and receives [AES67](https://en.wikipe
 
 The AES67 implementation itself is a standalone library, `aes67-rs`, that knows nothing about the audio system it is used with. The JACK and ALSA virtual sound cards are applications built on it.
 
-> **Status:** under active development, not released yet. Configuration formats and APIs may change without notice. Linux only.
-
 ## Features
 
 - **Senders and receivers**: L16 and L24 audio at 44.1, 48 or 96 kHz, with packet times from 125 µs to 4 ms, any number of channels that fit into a packet.
@@ -27,21 +25,22 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 
 ## Repository layout
 
-| Crate / directory | Purpose |
-|---|---|
-| [`aes67-rs`](aes67-rs) | The core library: senders, receivers, buffers, clocks (PHC, PTP, system), monitoring. Independent of any audio system. |
-| [`aes67-rs-sdp`](aes67-rs-sdp) | Serialization helpers for session descriptions (SDP). |
-| [`aes67-rs-discovery`](aes67-rs-discovery) | Session announcement and discovery: SAP, and RAVENNA's RTSP server and client and mDNS advertisement and browsing. |
-| [`aes67-rs-nmos`](aes67-rs-nmos) | An NMOS node: IS-04 Node API and registration, IS-05 Connection API (RTP), registry discovery (mDNS and unicast DNS-SD) and mDNS advertisement. Independent of the virtual sound card, which describes itself to it. |
-| [`aes67-rs-vsc-management-agent`](aes67-rs-vsc-management-agent) | Runs a virtual sound card in-process: its REST API, configuration storage and the state the web UI shows. |
-| [`aes67-rs-vsc-web-ui`](aes67-rs-vsc-web-ui) | The web UI (SolidJS). |
-| [`aes67-rs-vsc-io`](aes67-rs-vsc-io) | The audio engine shared by all audio backends: moves audio between the device channels and the streams according to the routing matrix, in the backend's real-time thread. |
-| [`aes67-rs-jack-vsc`](aes67-rs-jack-vsc) | The JACK virtual sound card application: one JACK client whose ports are the device channels. Works with JACK2 and with PipeWire's JACK implementation. |
-| [`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc) | The ALSA virtual sound card application, which drives the card of the kernel module from the PTP clock, and `aes67vsc-tick-test`, a test tool that drives the card without networking. |
-| [`snd-aes67vsc`](snd-aes67vsc) | The kernel module that provides the ALSA card (C, GPL-2.0). |
-| [`aes67-rs-c`](aes67-rs-c) | C API and headers for `aes67-rs`. |
-| [`ptp4l-wrapper`](ptp4l-wrapper) | Starts `ptp4l` from Rust (experimental, not used by the application). |
-| [`linuxptp`](linuxptp), [`systemd`](systemd), [`udev`](udev), [`wireplumber`](wireplumber) | Configuration files used by the install scripts. |
+| Crate / directory                                                                          | Purpose                                                                                                                                                                                                              |
+| ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`aes67-rs`](aes67-rs)                                                                     | The core library: senders, receivers, buffers, clocks (PHC, PTP, system), monitoring. Independent of any audio system.                                                                                               |
+| [`aes67-rs-sdp`](aes67-rs-sdp)                                                             | Serialization helpers for session descriptions (SDP).                                                                                                                                                                |
+| [`aes67-rs-discovery`](aes67-rs-discovery)                                                 | Session announcement and discovery: SAP, and RAVENNA's RTSP server and client and mDNS advertisement and browsing.                                                                                                   |
+| [`aes67-rs-nmos`](aes67-rs-nmos)                                                           | An NMOS node: IS-04 Node API and registration, IS-05 Connection API (RTP), registry discovery (mDNS and unicast DNS-SD) and mDNS advertisement. Independent of the virtual sound card, which describes itself to it. |
+| [`aes67-rs-vsc-management-agent`](aes67-rs-vsc-management-agent)                           | Runs a virtual sound card in-process: its REST API, configuration storage and the state the web UI shows.                                                                                                            |
+| [`aes67-rs-vsc-web-ui`](aes67-rs-vsc-web-ui)                                               | The web UI (SolidJS).                                                                                                                                                                                                |
+| [`aes67-rs-vsc-io`](aes67-rs-vsc-io)                                                       | The audio engine shared by all audio backends: moves audio between the device channels and the streams according to the routing matrix, in the backend's real-time thread.                                           |
+| [`aes67-rs-jack-vsc`](aes67-rs-jack-vsc)                                                   | The JACK virtual sound card application: one JACK client whose ports are the device channels. Works with JACK2 and with PipeWire's JACK implementation.                                                              |
+| [`aes67-rs-alsa-vsc`](aes67-rs-alsa-vsc)                                                   | The ALSA virtual sound card application, which drives the card of the kernel module from the PTP clock, and `aes67vsc-tick-test`, a test tool that drives the card without networking.                               |
+| [`snd-aes67vsc`](snd-aes67vsc)                                                             | The kernel module that provides the ALSA card (C, GPL-2.0).                                                                                                                                                          |
+| [`aes67-rs-c`](aes67-rs-c)                                                                 | C API and headers for `aes67-rs`.                                                                                                                                                                                    |
+| [`aes67-rs-license-info`](aes67-rs-license-info)                                           | Build script helper that collects the licences of the crates an application is built from, for the web UI's About page.                                                                                              |
+| [`ptp4l-wrapper`](ptp4l-wrapper)                                                           | Starts `ptp4l` from Rust (experimental, not used by the application).                                                                                                                                                |
+| [`linuxptp`](linuxptp), [`systemd`](systemd), [`udev`](udev), [`wireplumber`](wireplumber) | Configuration files used by the install scripts.                                                                                                                                                                     |
 
 ## Requirements
 
@@ -133,7 +132,7 @@ The mDNS responder runs inside the VSC, next to Avahi if that runs too. It annou
 
 ### RAVENNA
 
-The virtual sound card takes part in [RAVENNA](https://www.ravenna-network.com/) as its *Operating Principles* describe, in JACK and ALSA mode. It is on by default and configured on the **Config → RAVENNA** page; changes apply right away.
+The virtual sound card takes part in [RAVENNA](https://www.ravenna-network.com/) as its _Operating Principles_ describe, in JACK and ALSA mode. It is on by default and configured on the **Config → RAVENNA** page; changes apply right away.
 
 - **RTSP**: running senders are offered by an RTSP server (port 9090 by default) at `rtsp://<address>:<port>/by-name/<sender name>` and `/by-id/<session id>`. A client asks with `DESCRIBE` and keeps the connection; when the sender changes, its new SDP is pushed with `ANNOUNCE`. A session that does not exist yet is answered with `404`, and announced once it does. Players can also open these URLs: `SETUP` of a track answers with the stream's multicast group and port (each leg of a redundant stream is one track), and `PLAY`/`PAUSE`/`TEARDOWN` are acknowledged; the stream itself is sent regardless. Unicast `SETUP` is not offered, a stream sent to a fixed unicast address is answered with `461`. To listen: `vlc rtsp://<address>:9090/by-name/<sender name>`, or `ffplay -rtsp_transport udp_multicast rtsp://…` (ffmpeg asks for unicast unless told otherwise).
 - **mDNS advertisement** on the audio interfaces: the node's RTSP and HTTP (web UI) services under its vendor node ID (`AES67-VSC <hostname> <machine id>`, with the `_ravenna` subtype) and under its node name (the NMOS label or the host name unless set); each running sender as `<sender name>._rtsp._tcp` with the `_ravenna_session` subtype. Session names must be unique on the network: a name another device already uses is shown on the RAVENNA page and advertised with a suffix until it is changed.
@@ -176,19 +175,19 @@ When PipeWire uses the card (e.g. with its "Pro Audio" profile), the group devic
 
 [Merging Technologies' RAVENNA/AES67 ALSA driver](https://bitbucket.org/MergingTechnologies/ravenna-alsa-lkm) is the best-known other way to get AES67 into ALSA on Linux. It is a kernel module (GPLv2, about 20,000 lines of C) controlled by a userspace daemon, the "Butler", which Merging ships as a closed-source x86-64 binary under its own EULA; the open-source [AES67 Linux daemon](https://github.com/bondagit/aes67-linux-daemon) can replace the Butler. The two projects divide the work between kernel and userspace very differently:
 
-| | AES67 VSC (ALSA mode) | Merging RAVENNA ALSA driver |
-|---|---|---|
-| RTP send/receive | Userspace (Rust), ordinary UDP sockets | Kernel: a netfilter hook takes RTP packets at `PRE_ROUTING` before the IP stack, and packets are sent from the kernel |
-| PTP | Userspace: `ptp4l` disciplines the network interface's hardware clock (PHC); alternatively a built-in PTP client or the system clock | A PTP slave inside the kernel module, with software timestamps |
-| Audio clock / period timing | Userspace thread, woken by PTP time, drives the card with ticks | `hrtimer` in the kernel |
-| Kernel ↔ userspace interface | A character device: `ioctl`s to create and drive the card, shared `mmap` buffers | Netlink messages between the module and the daemon |
-| Kernel module size | Small: the ALSA card, its buffers and the character device | Large: packet handling, RTP streams and PTP in kernel code |
-| Stream management | Web UI and REST API of the management agent, SAP and RAVENNA (mDNS, RTSP) discovery, NMOS IS-04/IS-05 (registry or peer-to-peer) | Butler web UI, RAVENNA/AES67 sessions, mDNS (RAVENNA) and SAP |
-| Channels | Configurable (64/64 by default), streams patched to channels with a routing matrix | Up to 64 I/O, the public build is limited to 8 I/O without Merging hardware on the network |
-| Formats | L16/L24 at 44.1, 48 and 96 kHz | PCM up to 384 kHz, DSD 64/128/256 (playback) |
-| Redundancy | ST 2022-7 on two networks | ST 2022-7 on two networks (in the kernel module) |
-| Without the kernel module | Runs in userspace with JACK | — |
-| Licence | AGPL-3.0, all components | Kernel module GPLv2; Butler closed source |
+|                              | AES67 VSC (ALSA mode)                                                                                                                | Merging RAVENNA ALSA driver                                                                                           |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| RTP send/receive             | Userspace (Rust), ordinary UDP sockets                                                                                               | Kernel: a netfilter hook takes RTP packets at `PRE_ROUTING` before the IP stack, and packets are sent from the kernel |
+| PTP                          | Userspace: `ptp4l` disciplines the network interface's hardware clock (PHC); alternatively a built-in PTP client or the system clock | A PTP slave inside the kernel module, with software timestamps                                                        |
+| Audio clock / period timing  | Userspace thread, woken by PTP time, drives the card with ticks                                                                      | `hrtimer` in the kernel                                                                                               |
+| Kernel ↔ userspace interface | A character device: `ioctl`s to create and drive the card, shared `mmap` buffers                                                     | Netlink messages between the module and the daemon                                                                    |
+| Kernel module size           | Small: the ALSA card, its buffers and the character device                                                                           | Large: packet handling, RTP streams and PTP in kernel code                                                            |
+| Stream management            | Web UI and REST API of the management agent, SAP and RAVENNA (mDNS, RTSP) discovery, NMOS IS-04/IS-05 (registry or peer-to-peer)     | Butler web UI, RAVENNA/AES67 sessions, mDNS (RAVENNA) and SAP                                                         |
+| Channels                     | Configurable (64/64 by default), streams patched to channels with a routing matrix                                                   | Up to 64 I/O, the public build is limited to 8 I/O without Merging hardware on the network                            |
+| Formats                      | L16/L24 at 44.1, 48 and 96 kHz                                                                                                       | PCM up to 384 kHz, DSD 64/128/256 (playback)                                                                          |
+| Redundancy                   | ST 2022-7 on two networks                                                                                                            | ST 2022-7 on two networks (in the kernel module)                                                                      |
+| Without the kernel module    | Runs in userspace with JACK                                                                                                          | —                                                                                                                     |
+| Licence                      | AGPL-3.0, all components                                                                                                             | Kernel module GPLv2; Butler closed source                                                                             |
 
 **Advantages of moving the network and clock into userspace (this project)**
 
@@ -211,13 +210,13 @@ When PipeWire uses the card (e.g. with its "Pro Audio" profile), the group devic
 
 ```yaml
 webUi:
-  port: 43567          # port of the web UI and REST API
+  port: 43567 # port of the web UI and REST API
   # bindAddress: 0.0.0.0
-telemetry: null        # optional OpenTelemetry export
-alsa:                  # ALSA mode only, all optional
-  cardId: AES67        # the card's ALSA id, as in hw:AES67
-  cardName: AES67 VSC  # the card's name shown to users
-  ringMillis: 128      # the card's buffer
+telemetry: null # optional OpenTelemetry export
+alsa: # ALSA mode only, all optional
+  cardId: AES67 # the card's ALSA id, as in hw:AES67
+  cardName: AES67 VSC # the card's name shown to users
+  ringMillis: 128 # the card's buffer
   # aliasFile: …       # where the channel groups are written, default <data-dir>/alsa-aliases.conf
 ```
 

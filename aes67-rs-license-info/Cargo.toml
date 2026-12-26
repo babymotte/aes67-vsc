@@ -1,0 +1,10 @@
+[package]
+name = "aes67-rs-license-info"
+version = "5.0.0"
+edition = "2024"
+publish = false
+description = "Build script helper that collects the licences of the crates an application is built from"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

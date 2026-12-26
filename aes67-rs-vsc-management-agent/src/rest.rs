@@ -16,7 +16,7 @@
  */
 
 use crate::{
-    ManagementAgentApi, Sdp,
+    AppInfo, ManagementAgentApi, Sdp,
     error::{LogError, ManagementAgentResult},
     groups::ChannelGroups,
     netinf_watcher,
@@ -27,6 +27,21 @@ use axum::{Json, extract::State};
 
 pub(crate) async fn app_name(State(app_id): State<String>) -> String {
     app_id.clone()
+}
+
+/// The application's version and the libraries it is built from.
+#[derive(serde::Serialize)]
+pub(crate) struct About {
+    version: &'static str,
+    libraries: serde_json::Value,
+}
+
+pub(crate) async fn about(State(app): State<AppInfo>) -> ManagementAgentResult<Json<About>> {
+    let libraries = serde_json::from_str(app.libraries).map_err(std::io::Error::from)?;
+    Ok(Json(About {
+        version: app.version,
+        libraries,
+    }))
 }
 
 pub(crate) async fn refresh_netinfs(

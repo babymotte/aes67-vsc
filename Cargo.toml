@@ -9,6 +9,7 @@ members = [
     "aes67-rs-sdp",
     "aes67-rs-nmos",
     "aes67-rs-c",
+    "aes67-rs-license-info",
     "ptp4l-wrapper",
 ]
 resolver = "3"
@@ -19,6 +20,7 @@ aes67-rs = { version = "5.0.0", path = "aes67-rs" }
 aes67-rs-discovery = { version = "5.0.0", path = "aes67-rs-discovery" }
 aes67-rs-sdp = { version = "5.0.0", path = "aes67-rs-sdp" }
 aes67-rs-nmos = { version = "5.0.0", path = "aes67-rs-nmos" }
+aes67-rs-license-info = { version = "5.0.0", path = "aes67-rs-license-info" }
 aes67-rs-vsc-management-agent = { version = "5.0.0", path = "aes67-rs-vsc-management-agent" }
 aes67-rs-vsc-io = { version = "5.0.0", path = "aes67-rs-vsc-io" }
 

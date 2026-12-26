@@ -30,6 +30,23 @@ export async function fetchAppName(): Promise<string> {
   return await response.text();
 }
 
+/** An open source library the application or the web UI is built from. */
+export type Library = {
+  name: string;
+  version: string;
+  /** An SPDX expression, if the library declares one. */
+  license: string | null;
+  url: string;
+};
+
+export type AboutInfo = { version: string; libraries: Library[] };
+
+/** The application's version and the libraries it is built from. */
+export async function fetchAbout(): Promise<AboutInfo> {
+  const response = await request("/api/v1/backend/about", { method: "GET" });
+  return (await response.json()) as AboutInfo;
+}
+
 export async function stopVsc(): Promise<void> {
   await post("/api/v1/vsc/stop");
 }

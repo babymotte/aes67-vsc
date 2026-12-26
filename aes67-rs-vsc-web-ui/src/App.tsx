@@ -3,6 +3,7 @@ import Receivers from "./components/Receivers/Receivers";
 import Senders from "./components/Senders/Senders";
 import Config from "./components/Config/Config";
 import Overview from "./components/Overview/Overview";
+import About from "./components/About/About";
 import Clock from "./components/Clock/Clock";
 import Routing from "./components/Routing/Routing";
 import { ThemeToggle } from "./theme";
@@ -17,7 +18,14 @@ import { useNavigate } from "@solidjs/router";
 import { AddReceiverButton, AddSenderButton } from "./components/AddStream";
 import Notifications from "./components/Notifications";
 
-export type Page = "overview" | "tx" | "rx" | "routing" | "clock" | "config";
+export type Page =
+  | "overview"
+  | "tx"
+  | "rx"
+  | "routing"
+  | "clock"
+  | "config"
+  | "about";
 
 const pages: { page: Page; path: string; label: string }[] = [
   { page: "overview", path: "/", label: "Overview" },
@@ -26,6 +34,7 @@ const pages: { page: Page; path: string; label: string }[] = [
   { page: "routing", path: "/routing", label: "Routing" },
   { page: "clock", path: "/clock", label: "Clock" },
   { page: "config", path: "/config", label: "Config" },
+  { page: "about", path: "/about", label: "About" },
 ];
 
 /** The audio device's state; its reasons and name as the tooltip. */
@@ -98,6 +107,9 @@ export default function App(props: { page: Page; streamId?: string }) {
             </Match>
             <Match when={props.page === "config"}>
               <Config />
+            </Match>
+            <Match when={props.page === "about"}>
+              <About />
             </Match>
           </Switch>
         </Suspense>

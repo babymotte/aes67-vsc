@@ -35,7 +35,7 @@ use crate::{
     error::{IoHandlerResult, ManagementAgentError, ManagementAgentResult},
     groups::ChannelGroups,
     rest::{
-        app_name, refresh_netinfs, vsc_device_groups, vsc_routing_input, vsc_routing_sender,
+        about, app_name, refresh_netinfs, vsc_device_groups, vsc_routing_input, vsc_routing_sender,
         vsc_rx_config_create, vsc_rx_create, vsc_rx_delete, vsc_rx_update, vsc_start, vsc_stop,
         vsc_tx_config_create, vsc_tx_create, vsc_tx_delete, vsc_tx_update,
     },
@@ -142,6 +142,18 @@ enum VscApiMessage {
         ReceiverSetup,
         oneshot::Sender<Result<ReceiverSetup, String>>,
     ),
+}
+
+/// The application that runs the management agent.
+#[derive(Debug, Clone)]
+pub struct AppInfo {
+    /// Identifies the application, also as the root of its worterbuch keys.
+    pub id: String,
+    /// The version of the application's crate.
+    pub version: &'static str,
+    /// The third party crates the application is built from, as the JSON array that
+    /// `aes67-rs-license-info` generates.
+    pub libraries: &'static str,
 }
 
 /// Optional features of the management agent, which an application turns on.
@@ -2196,13 +2208,14 @@ async fn ptp_status_changed(
 
 pub async fn init_management_agent(
     subsys: &Subsystem,
-    app_id: String,
+    app: AppInfo,
     bind_address: IpAddr,
     port: u16,
     data_dir: impl AsRef<Path>,
     io_handler: impl IoHandler,
     options: ManagementAgentOptions,
 ) -> Result<()> {
+    let app_id = app.id.clone();
     let mut wb_config = worterbuch::Config::new(None).await?;
     wb_config.load_env_with_prefix("AES67_VSC")?;
     wb_config.persistence_mode = PersistenceMode::SQLite;
@@ -2236,7 +2249,7 @@ pub async fn init_management_agent(
 
     Aes67VscRestApi::create(
         subsys,
-        app_id,
+        app,
         bind_address,
         port,
         worterbuch,
@@ -2255,13 +2268,14 @@ pub struct Aes67VscRestApi {}
 impl Aes67VscRestApi {
     pub async fn create(
         subsys: &Subsystem,
-        app_id: String,
+        app: AppInfo,
         bind_address: IpAddr,
         port: u16,
         worterbuch: CloneableWbApi,
         io_handler: impl IoHandler,
         options: ManagementAgentOptions,
     ) -> Result<()> {
+        let app_id = app.id.clone();
         let wb = worterbuch_client::local_client_wrapper(worterbuch.clone());
 
         let wbc = wb.clone();
@@ -2281,7 +2295,7 @@ impl Aes67VscRestApi {
         info!("Starting VSC management agent REST API …");
         subsys.spawn(name, async move |s: Subsystem| {
             let address = SocketAddr::new(bind_address, port);
-            run_rest_api(s, app_id, address, worterbuch, wbc, api, nmos).await
+            run_rest_api(s, app, address, worterbuch, wbc, api, nmos).await
         });
 
         Ok(())
@@ -2290,7 +2304,7 @@ impl Aes67VscRestApi {
 
 async fn run_rest_api(
     subsys: Subsystem,
-    app_id: String,
+    app: AppInfo,
     address: SocketAddr,
     worterbuch: CloneableWbApi,
     wb: Worterbuch,
@@ -2298,6 +2312,7 @@ async fn run_rest_api(
     nmos: Option<axum::Router>,
 ) -> ManagementAgentResult<()> {
     info!("Starting AES67-VSC REST API …");
+    let app_id = app.id.clone();
     let port = address.port();
 
     let netinf_watcher =
@@ -2318,6 +2333,7 @@ async fn run_rest_api(
         "/api/v1/backend/app-name",
         get(app_name).with_state(app_id.clone()),
     )
+    .route("/api/v1/backend/about", get(about).with_state(app))
     .route(
         "/api/v1/refresh/netinf",
         post(refresh_netinfs).with_state(netinf_watcher),

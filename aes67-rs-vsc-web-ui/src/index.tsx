@@ -34,6 +34,7 @@ render(
         <Route path="/routing" component={() => <App page="routing" />} />
         <Route path="/clock" component={() => <App page="clock" />} />
         <Route path="/config" component={() => <App page="config" />} />
+        <Route path="/about" component={() => <App page="about" />} />
         <Route path="*" component={() => <App page="overview" />} />
       </Router>
     </>

@@ -493,6 +493,21 @@ select.invalid {
   max-width: 60em;
 }
 
+/* about page */
+
+.about-note {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+details.card summary {
+  cursor: pointer;
+}
+
+details.card[open] summary {
+  margin-bottom: 0.6em;
+}
+
 /* status panel below the stream editors */
 
 .stream-status {

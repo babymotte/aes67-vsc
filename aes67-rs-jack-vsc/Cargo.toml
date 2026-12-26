@@ -26,5 +26,8 @@ tracing-subscriber = { workspace = true }
 worterbuch = { workspace = true }
 worterbuch-client = { workspace = true }
 
+[build-dependencies]
+aes67-rs-license-info = { workspace = true }
+
 [features]
 default = []

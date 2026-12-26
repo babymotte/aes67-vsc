@@ -22,3 +22,6 @@ tokio = { workspace = true, features = ["full", "tracing"] }
 tosub = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[build-dependencies]
+aes67-rs-license-info = { workspace = true }

@@ -21,7 +21,7 @@ use aes67_rs::utils::prevent_deep_c_state;
 use aes67_rs_alsa_vsc::{aliases, config::AlsaOptions, device::AlsaBackend};
 use aes67_rs_vsc_io::handler::MatrixIoHandler;
 use aes67_rs_vsc_management_agent::{
-    ManagementAgentOptions,
+    AppInfo, ManagementAgentOptions,
     config::{AppConfig, Args},
     init_management_agent,
 };
@@ -79,7 +79,11 @@ async fn run(
 
     init_management_agent(
         &subsys,
-        id.clone(),
+        AppInfo {
+            id,
+            version: env!("CARGO_PKG_VERSION"),
+            libraries: include_str!(concat!(env!("OUT_DIR"), "/libraries.json")),
+        },
         config
             .web_ui
             .bind_address
