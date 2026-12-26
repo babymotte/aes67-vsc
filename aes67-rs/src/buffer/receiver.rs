@@ -51,6 +51,7 @@ pub fn receiver_buffer_channel(
             frames,
             latest_received_frame: latest_received_frame.clone(),
             written_until: None,
+            max_gap_fill: max_gap_fill(config.frames_in_link_offset(), frames),
         },
         ReceiverBufferConsumer {
             buffer,
@@ -75,6 +76,20 @@ pub struct ReceiverBufferProducer {
     latest_received_frame: Arc<AtomicU64>,
     /// The frame after the newest one written so far, `None` until the first write after a reset.
     written_until: Option<Frames>,
+    /// The most frames of a gap before a packet that are filled with silence, see [`max_gap_fill`].
+    max_gap_fill: Frames,
+}
+
+/// How many frames before a packet a gap is filled with silence at most: twice the link offset. Readers
+/// read at the playout time minus the link offset, so the frames of a gap further back than that have
+/// already been played out (or muted, while they were missing) when the packet after the gap arrives;
+/// the second link offset is a margin for packets arriving early and readers running late. Filling only
+/// these keeps the cost of a long outage, which would otherwise clear the whole buffer at once on the
+/// receiving thread, down to a few packets' worth.
+fn max_gap_fill(frames_in_link_offset: Frames, buffer_frames: usize) -> Frames {
+    frames_in_link_offset
+        .saturating_mul(2)
+        .min(buffer_frames as Frames)
 }
 
 #[derive(Debug, Clone)]
@@ -122,8 +137,9 @@ impl ReceiverBufferProducer {
     /// make up a complete frame are ignored.
     ///
     /// Frames between the newest data written so far and `ingress_time`, i.e. those of lost packets, are
-    /// filled with silence, so that a gap is never played out with the audio that was in the buffer one
-    /// buffer duration earlier. A packet arriving late still overwrites the silence of its gap.
+    /// filled with silence (at most twice the link offset back, the frames that may still be read), so
+    /// that a gap is never played out with the audio that was in the buffer one buffer duration earlier.
+    /// A packet arriving late still overwrites the silence of its gap.
     pub fn write(&mut self, payload: &[u8], ingress_time: Frames) {
         let bytes_per_frame = self.frame_format.bytes_per_frame();
         let frames = (payload.len() / bytes_per_frame).min(self.frames);
@@ -137,9 +153,7 @@ impl ReceiverBufferProducer {
 
         // all sample formats encode silence as zero bytes
         let gap = match self.written_until {
-            Some(until) if ingress_time > until => {
-                (ingress_time - until).min(self.frames as Frames)
-            }
+            Some(until) if ingress_time > until => (ingress_time - until).min(self.max_gap_fill),
             _ => 0,
         };
         if gap > 0 {
@@ -167,6 +181,11 @@ impl ReceiverBufferProducer {
         // data that has already been received
         self.latest_received_frame
             .fetch_max(ingress_time + frames as Frames - 1, Ordering::Release);
+    }
+
+    /// Take note of a new link offset, which decides how far back gaps are filled with silence.
+    pub fn set_link_offset(&mut self, frames_in_link_offset: Frames) {
+        self.max_gap_fill = max_gap_fill(frames_in_link_offset, self.frames);
     }
 
     /// Forget which data has been received, e.g. because the stream's timestamps have been recalibrated.
@@ -426,6 +445,47 @@ mod test {
             .read([Some(&mut buf[..])].into_iter(), INGRESS_TIME + 96, 48)
             .expect("read");
         assert!(matches!(res, ReadResult::Ok(48)));
+    }
+
+    /// Writes a long gap before `INGRESS_TIME + 800`, with old audio in the buffer at the positions of
+    /// `INGRESS_TIME` (far back in the gap) and `INGRESS_TIME + 600` (close to the packet after it).
+    /// Returns what is read at both positions afterwards.
+    fn read_after_long_gap(link_offset: Option<Frames>) -> (Vec<u8>, Vec<u8>) {
+        let (mut tx, mut rx) = receiver_buffer_channel(config(), Monitoring::disconnected());
+        if let Some(link_offset) = link_offset {
+            tx.set_link_offset(link_offset);
+        }
+        tx.write(&payload(), INGRESS_TIME - 1_000);
+        // one buffer duration earlier, the same buffer positions held audio
+        tx.write(&payload(), INGRESS_TIME - 48_000);
+        tx.write(&payload(), INGRESS_TIME + 600 - 48_000);
+        tx.write(&payload(), INGRESS_TIME + 800);
+
+        let mut read_at = |ingress_time| {
+            let mut raw = vec![0xFFu8; payload().len()];
+            assert!(matches!(
+                rx.read_raw(&mut raw, ingress_time),
+                ReadResult::Ok(48)
+            ));
+            raw
+        };
+        (read_at(INGRESS_TIME), read_at(INGRESS_TIME + 600))
+    }
+
+    #[test]
+    fn gaps_are_filled_up_to_twice_the_link_offset() {
+        // link offset 4 ms = 192 frames: the 384 frames before the packet after the gap are filled,
+        // what is further back has already been played out
+        let (far, near) = read_after_long_gap(None);
+        assert_eq!(far, payload());
+        assert!(near.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn a_new_link_offset_changes_how_far_gaps_are_filled() {
+        let (far, near) = read_after_long_gap(Some(1_000));
+        assert!(far.iter().all(|b| *b == 0));
+        assert!(near.iter().all(|b| *b == 0));
     }
 
     #[test]

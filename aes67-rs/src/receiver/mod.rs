@@ -710,6 +710,8 @@ impl Receiver {
             self.tx.reset();
         }
 
+        // the link offset may change without a new stream
+        self.tx.set_link_offset(config.frames_in_link_offset());
         self.config = config;
         self.label = label;
         self.report_receiver_updated();
