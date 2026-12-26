@@ -73,6 +73,12 @@ pub fn init_tcp_socket(bind_addr: IpAddr, port: u16, config: SocketConfig) -> Re
 /// receiving thread loses packets.
 pub const DEFAULT_RECEIVE_BUFFER_SIZE: usize = 1024 * 1024;
 
+/// The largest receive buffer requested for RTP receive sockets, in bytes; larger configured sizes are
+/// reduced to this. With `CAP_NET_ADMIN`, requests are not capped at `net.core.rmem_max`, so a mistyped
+/// size would otherwise tie up that much kernel memory per socket. 64 MiB hold seconds of the largest
+/// streams.
+pub const MAX_RECEIVE_BUFFER_SIZE: usize = 64 * 1024 * 1024;
+
 /// Create a socket for receiving from `source` on `iface` with a receive buffer of
 /// [`DEFAULT_RECEIVE_BUFFER_SIZE`].
 #[instrument]
@@ -108,12 +114,14 @@ fn try_create_rx_socket(
     };
 
     socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+    // a new socket already has the kernel default
     if receive_buffer_size > 0 {
         let reserved = set_receive_buffer_size(&socket, receive_buffer_size)?;
-        if reserved < receive_buffer_size.saturating_mul(2) {
+        let requested = receive_buffer_size.min(MAX_RECEIVE_BUFFER_SIZE);
+        if reserved < requested.saturating_mul(2) {
             warn!(
                 "Receive buffer for stream {source} capped at {reserved} bytes (kernel reservation), \
-                 requested {receive_buffer_size} bytes: raise net.core.rmem_max or grant CAP_NET_ADMIN"
+                 requested {requested} bytes: raise net.core.rmem_max or grant CAP_NET_ADMIN"
             );
         } else {
             info!("Receive buffer for stream {source}: {reserved} bytes (kernel reservation)");
@@ -328,8 +336,18 @@ pub(crate) fn rejoin_multicast(
 /// Request a receive buffer of `size` bytes and return what the kernel reports for it: Linux reserves
 /// twice the requested size, capped at twice `net.core.rmem_max`. If the request was capped, it is
 /// repeated with `SO_RCVBUFFORCE`, which ignores the cap for processes with `CAP_NET_ADMIN` and fails
-/// (ignored) for others.
+/// (ignored) for others. Sizes above [`MAX_RECEIVE_BUFFER_SIZE`] are reduced to it. A size of 0 restores
+/// the kernel default (`net.core.rmem_default`), e.g. after a configured size has been removed.
 pub fn set_receive_buffer_size(socket: &Socket, size: usize) -> io::Result<usize> {
+    if size == 0 {
+        return restore_default_receive_buffer_size(socket);
+    }
+    if size > MAX_RECEIVE_BUFFER_SIZE {
+        warn!(
+            "Requested receive buffer of {size} bytes reduced to the maximum of {MAX_RECEIVE_BUFFER_SIZE} bytes"
+        );
+    }
+    let size = size.min(MAX_RECEIVE_BUFFER_SIZE);
     socket.set_recv_buffer_size(size)?;
     let reserved = socket.recv_buffer_size()?;
     if reserved >= size.saturating_mul(2) {
@@ -351,6 +369,17 @@ pub fn set_receive_buffer_size(socket: &Socket, size: usize) -> io::Result<usize
     } else {
         Ok(reserved)
     }
+}
+
+/// Give the socket the receive buffer a new socket gets, `net.core.rmem_default`. The kernel reserves
+/// twice the requested size, so half of it is requested.
+fn restore_default_receive_buffer_size(socket: &Socket) -> io::Result<usize> {
+    let default: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_default")?
+        .trim()
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    socket.set_recv_buffer_size(default / 2)?;
+    socket.recv_buffer_size()
 }
 
 #[instrument]
@@ -677,6 +706,14 @@ mod test {
         let reserved = set_receive_buffer_size(&socket, DEFAULT_RECEIVE_BUFFER_SIZE).expect("set");
         assert_eq!(reserved, socket.recv_buffer_size().expect("size"));
         assert!(reserved > default, "{reserved} <= {default}");
+
+        // 0 restores what a new socket gets
+        assert_eq!(set_receive_buffer_size(&socket, 0).expect("set"), default);
+        assert_eq!(socket.recv_buffer_size().expect("size"), default);
+
+        // never more than the maximum, also where SO_RCVBUFFORCE succeeds
+        let reserved = set_receive_buffer_size(&socket, usize::MAX / 4).expect("set");
+        assert!(reserved <= 2 * MAX_RECEIVE_BUFFER_SIZE, "{reserved}");
     }
 
     #[test]

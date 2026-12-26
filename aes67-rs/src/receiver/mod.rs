@@ -672,9 +672,9 @@ impl Receiver {
             // the old sockets are closed here
             Some(new_legs) => *legs = new_legs,
             None => {
-                // the sockets stay, a new receive buffer size is applied to them
-                let resize = config.receive_buffer_size != self.config.receive_buffer_size
-                    && config.receive_buffer_size > 0;
+                // the sockets stay, a new receive buffer size is applied to them (0: the kernel
+                // default again)
+                let resize = config.receive_buffer_size != self.config.receive_buffer_size;
                 for leg in [Some(&mut legs.primary), legs.secondary.as_mut()]
                     .into_iter()
                     .flatten()
