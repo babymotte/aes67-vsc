@@ -26,6 +26,7 @@
 
 use crate::{
     aliases::{AliasCard, LINK, generate, linked, without_card, write_atomically},
+    channel_names::NamesFile,
     config::{AlsaOptions, SEND_DELAY_TICKS, TICK_MICROS, Timing},
     kernel::{Card, CardConfig, Direction, StreamStatus},
 };
@@ -41,6 +42,7 @@ use aes67_rs_vsc_io::{
 use aes67_rs_vsc_management_agent::{
     device::{DeviceInfo, DeviceMonitor, DeviceStream, DeviceTiming},
     groups::ChannelGroups,
+    names::ChannelNames,
     routing::DeviceConfig,
 };
 use miette::{IntoDiagnostic, miette};
@@ -93,6 +95,8 @@ impl Backend for AlsaBackend {
             monitor.setting(SEND_DELAY_TICKS).await,
         );
         let tick_frames = timing.tick_frames(sample_rate);
+        // WirePlumber reads the names as soon as the card appears
+        let names_file = NamesFile::write(device, &monitor.channel_names().borrow());
         let card = Card::create(&CardConfig {
             id: self.options.card_id.clone(),
             name: self.options.card_name.clone(),
@@ -159,16 +163,20 @@ impl Backend for AlsaBackend {
         subsys
             .spawn("alsa_device", move |s| async move {
                 let mut groups = monitor.groups();
+                let mut names = monitor.channel_names();
                 let mut publisher = Publisher::new(monitor, report, sample_rate);
                 let mut report_interval = interval(REPORT_INTERVAL);
                 if let Some(aliases) = &aliases {
-                    aliases.write(&groups.borrow_and_update());
+                    aliases.write(&groups.borrow_and_update(), &names.borrow_and_update());
                 }
                 loop {
                     select! {
                         _ = report_interval.tick() => publisher.publish().await,
                         Ok(()) = groups.changed() => if let Some(aliases) = &aliases {
-                            aliases.write(&groups.borrow_and_update());
+                            aliases.write(&groups.borrow_and_update(), &names.borrow());
+                        },
+                        Ok(()) = names.changed() => if let Some(aliases) = &aliases {
+                            aliases.write(&groups.borrow(), &names.borrow_and_update());
                         },
                         _ = s.shutdown_requested() => break,
                     }
@@ -178,6 +186,7 @@ impl Backend for AlsaBackend {
                 }
                 stop.store(true, Ordering::Release);
                 done_rx.await.ok();
+                drop(names_file);
                 info!("ALSA card removed.");
                 Ok::<(), miette::Error>(())
             })
@@ -192,8 +201,8 @@ struct Aliases {
 }
 
 impl Aliases {
-    fn write(&self, groups: &ChannelGroups) {
-        match write_atomically(&self.path, &generate(&self.card, groups)) {
+    fn write(&self, groups: &ChannelGroups, names: &ChannelNames) {
+        match write_atomically(&self.path, &generate(&self.card, groups, names)) {
             Ok(()) => {
                 info!(
                     "ALSA devices of {} input and {} output channel groups written to {}.",

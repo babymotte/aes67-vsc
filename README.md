@@ -89,7 +89,7 @@ It
 - installs the binary to `/usr/local/bin`, the web UI to `/usr/local/share/aes67-alsa-vsc/html` and [`config.yaml`](config.yaml) to `/etc/aes67-alsa-vsc`, unless a configuration is there already,
 - installs and starts the `aes67-alsa-vsc` system service ([`systemd/aes67-alsa-vsc.service`](systemd/aes67-alsa-vsc.service)). It runs as the `aes67vsc` system user with the capabilities it needs and keeps its data in `/var/lib/aes67-alsa-vsc`,
 - links the [channel groups](#channel-groups)' alias file into `/etc/alsa/conf.d`.
-- if PipeWire is installed, adds a WirePlumber rule ([`wireplumber`](wireplumber)) that gives the card the Pro Audio profile, which passes every channel through as it is (`AUX0` = device channel 1). With other profiles, PipeWire treats the first channels as surround speakers and mixes stereo into the center and rear channels. A profile chosen by hand, e.g. in pavucontrol, still takes precedence. The script restarts WirePlumber for the current user; other users get the rule when they next log in.
+- if PipeWire is installed, configures WirePlumber ([`wireplumber`](wireplumber)) to pass every channel of the card through as it is, instead of treating the first channels as surround speakers and mixing stereo into the center and rear channels. With WirePlumber 0.5 and later, a script creates the card's sink and source and [names their channels](#channel-names); the card has no profiles to choose from then. With 0.4, the card gets the Pro Audio profile. The script restarts WirePlumber for the current user; other users get the change when they next log in.
 
 [`uninstall-alsa.sh`](uninstall-alsa.sh) removes all of that again, but keeps the configuration, the data and the user; with `--purge` it removes those too.
 
@@ -104,6 +104,14 @@ Everything is configured in the web UI:
 5. **Clock** and **Overview** show the state of the PTP clock and of all streams.
 
 Senders and receivers that were running are started again with the virtual sound card.
+
+### Channel names
+
+Applications see patched device channels under the name of the sender or receiver and the label of its channel: if the channels `Left` and `Right` of the sender `Laptop` take the device outputs 1 and 2, these are called `playback_1 Laptop - Left` and `playback_2 Laptop - Right`. Channels that are not patched are just called `playback_3` etc.; the numbers keep the channels in order in applications that sort them by name. Colons in names are left out, because applications cut port names there. An output feeding several senders has all their names. The names are edited where they come from, in the senders' and receivers' configuration.
+
+- **JACK mode**: the ports themselves are renamed as soon as the routing or a label changes. Existing connections stay, and the VSC restores its saved connections whatever the ports are called. Other applications that save connections by port name lose them when the name changes.
+- **ALSA mode with PipeWire**: the ports have no `playback_` or `capture_` in front, e.g. `1 Laptop - Left`; the two directions are the devices `AES67 VSC Out` and `AES67 VSC In`. This needs WirePlumber 0.5 or later and the files `install-alsa.sh` installs. The names are those from when the VSC was started: restart it to apply changes, PipeWire would have to interrupt the audio for it.
+- **ALSA mode without PipeWire**: ALSA has no names for the channels of a device, but the descriptions of the [channel groups](#channel-groups)' devices contain those of the streams' channels, e.g. in `aplay -L`.
 
 ### Link offset
 
@@ -166,6 +174,8 @@ The virtual sound card writes these devices to `alsa-aliases.conf` in its data d
 ```sh
 sudo ln -s <data-dir>/alsa-aliases.conf /etc/alsa/conf.d/50-aes67vsc.conf
 ```
+
+There is one link for the whole system: with ALSA mode installed as a service, it points to the service's file, and the devices of an instance run from the repository are not listed. Point the link to that instance's file with `sudo ln -sfn` to use them.
 
 Changed groups apply to devices that applications open afterwards. While the card is stopped, the file holds only a comment. Never delete the file while the link exists: alsa-lib fails for every application if the link points nowhere.
 

@@ -24,7 +24,9 @@ use aes67_rs_alsa_vsc::{
     aliases::{AliasCard, generate, write_atomically},
     kernel::{Card, CardConfig, Direction, StreamStatus},
 };
-use aes67_rs_vsc_management_agent::{groups::ChannelGroups, routing::DeviceConfig};
+use aes67_rs_vsc_management_agent::{
+    groups::ChannelGroups, names::ChannelNames, routing::DeviceConfig,
+};
 use clap::Parser;
 use std::{
     f64::consts::TAU,
@@ -180,7 +182,10 @@ fn main() {
             tick_frames: args.tick,
             ring_frames: args.ring,
         };
-        if let Err(e) = write_atomically(path, &generate(&alias_card, &groups)) {
+        if let Err(e) = write_atomically(
+            path,
+            &generate(&alias_card, &groups, &ChannelNames::default()),
+        ) {
             eprintln!("could not write {}: {e}", path.display());
             std::process::exit(1);
         }

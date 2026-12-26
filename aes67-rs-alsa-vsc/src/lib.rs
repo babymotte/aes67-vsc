@@ -16,6 +16,7 @@
  */
 
 pub mod aliases;
+pub mod channel_names;
 pub mod config;
 pub mod device;
 pub mod kernel;

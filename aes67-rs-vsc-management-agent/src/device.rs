@@ -26,7 +26,7 @@
 //!
 //! Everything below `<app>/device` is removed when the device is closed.
 
-use crate::groups::ChannelGroups;
+use crate::{groups::ChannelGroups, names::ChannelNames};
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -91,12 +91,14 @@ pub struct DeviceTiming {
     pub max_late_micros: u64,
 }
 
-/// Publishes the state of the audio device, and tells it which channel groups to offer.
+/// Publishes the state of the audio device, and tells it which channel groups to offer and what its
+/// channels are called.
 #[derive(Clone)]
 pub struct DeviceMonitor {
     wb: Worterbuch,
     app_id: String,
     groups: watch::Receiver<ChannelGroups>,
+    channel_names: watch::Receiver<ChannelNames>,
 }
 
 impl DeviceMonitor {
@@ -104,13 +106,24 @@ impl DeviceMonitor {
         wb: Worterbuch,
         app_id: String,
         groups: watch::Receiver<ChannelGroups>,
+        channel_names: watch::Receiver<ChannelNames>,
     ) -> Self {
-        Self { wb, app_id, groups }
+        Self {
+            wb,
+            app_id,
+            groups,
+            channel_names,
+        }
     }
 
     /// The channel groups in effect, which change while the device is open.
     pub fn groups(&self) -> watch::Receiver<ChannelGroups> {
         self.groups.clone()
+    }
+
+    /// The names of the patched device channels, which change while the device is open.
+    pub fn channel_names(&self) -> watch::Receiver<ChannelNames> {
+        self.channel_names.clone()
     }
 
     pub async fn info(&self, info: &DeviceInfo) {

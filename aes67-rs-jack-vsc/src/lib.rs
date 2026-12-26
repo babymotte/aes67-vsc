@@ -17,4 +17,5 @@
 
 pub(crate) mod common;
 pub mod device;
+pub(crate) mod port_names;
 pub(crate) mod session_manager;

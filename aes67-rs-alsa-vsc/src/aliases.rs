@@ -29,13 +29,20 @@
 //! while the card is gone it holds only a comment. (Loading it with a `load` hook instead would
 //! tolerate a missing file, but alsa-lib does not list devices loaded that way in `aplay -L`.)
 
-use aes67_rs_vsc_management_agent::groups::{ChannelGroup, ChannelGroups};
+use aes67_rs_vsc_management_agent::{
+    groups::{ChannelGroup, ChannelGroups},
+    names::ChannelNames,
+};
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+
+/// The longest list of channel names in a description, in characters.
+const MAX_CHANNEL_NAMES_CHARS: usize = 160;
 
 /// The card the aliases open.
 #[derive(Debug, Clone)]
@@ -92,8 +99,9 @@ pub fn alias_name(card: &AliasCard, group: &ChannelGroup, playback: bool) -> Str
     }
 }
 
-/// The alias file for `groups` (outputs: playback, inputs: capture).
-pub fn generate(card: &AliasCard, groups: &ChannelGroups) -> String {
+/// The alias file for `groups` (outputs: playback, inputs: capture), described with the `names` of
+/// their channels.
+pub fn generate(card: &AliasCard, groups: &ChannelGroups, names: &ChannelNames) -> String {
     let mut out = String::new();
     writeln!(
         out,
@@ -102,15 +110,38 @@ pub fn generate(card: &AliasCard, groups: &ChannelGroups) -> String {
     )
     .ok();
     for group in &groups.outputs {
-        alias(&mut out, card, group, true);
+        alias(&mut out, card, group, &names.outputs, true);
     }
     for group in &groups.inputs {
-        alias(&mut out, card, group, false);
+        alias(&mut out, card, group, &names.inputs, false);
     }
     out
 }
 
-fn alias(out: &mut String, card: &AliasCard, group: &ChannelGroup, playback: bool) {
+/// The names of a group's channels, e.g. " (Laptop - Left, Laptop - Right)", or nothing if none of its
+/// channels is patched.
+fn channel_names(group: &ChannelGroup, names: &BTreeMap<usize, String>) -> String {
+    let list = names
+        .range(group.first..group.end())
+        .map(|(_, name)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if list.is_empty() {
+        return String::new();
+    }
+    match list.char_indices().nth(MAX_CHANNEL_NAMES_CHARS) {
+        Some((end, _)) => format!(" ({}…)", &list[..end]),
+        None => format!(" ({list})"),
+    }
+}
+
+fn alias(
+    out: &mut String,
+    card: &AliasCard,
+    group: &ChannelGroup,
+    names: &BTreeMap<usize, String>,
+    playback: bool,
+) {
     let (plugin, channels, direction, label) = if playback {
         (
             "dshare",
@@ -131,10 +162,11 @@ fn alias(out: &mut String, card: &AliasCard, group: &ChannelGroup, playback: boo
         .collect::<Vec<_>>()
         .join("  ");
     let description = format!(
-        "{} {}: {}",
+        "{} {}: {}{}",
         card.id,
         if playback { "out" } else { "in" },
-        group.name
+        group.name,
+        channel_names(group, names)
     );
     writeln!(
         out,
@@ -280,7 +312,7 @@ mod tests {
             outputs: 3,
         });
         groups.outputs[0].name = r#"Stage "L/R" \ main"#.to_owned();
-        let file = generate(&card(), &groups);
+        let file = generate(&card(), &groups, &ChannelNames::default());
         assert!(file.contains("pcm.aes67_1_out_1_2 {"));
         assert!(file.contains("type dshare"));
         assert!(file.contains("type dsnoop"));
@@ -290,6 +322,30 @@ mod tests {
         assert!(file.contains(r#"description "AES67_1 out: Stage \"L/R\" \\ main""#));
         assert!(file.contains("ipc_key 1785135110"));
         assert!(file.contains("ipc_key 1785135111"));
+    }
+
+    #[test]
+    fn descriptions_name_the_patched_channels() {
+        let groups = ChannelGroups::stereo_pairs(DeviceConfig {
+            inputs: 4,
+            outputs: 3,
+        });
+        let names = ChannelNames {
+            inputs: BTreeMap::from([(3, r#"The "X" - 1"#.to_owned())]),
+            outputs: BTreeMap::from([
+                (0, "Laptop - Left".to_owned()),
+                (1, "Laptop - Right".to_owned()),
+                (2, "x".repeat(500)),
+            ]),
+        };
+        let file = generate(&card(), &groups, &names);
+        assert!(
+            file.contains(r#"description "AES67_1 out: Out 1+2 (Laptop - Left, Laptop - Right)""#),
+            "{file}"
+        );
+        assert!(file.contains(r#"description "AES67_1 in: In 1+2""#));
+        assert!(file.contains(r#"description "AES67_1 in: In 3+4 (The \"X\" - 1)""#));
+        assert!(file.contains(&format!("({}…)", "x".repeat(MAX_CHANNEL_NAMES_CHARS))));
     }
 
     #[test]

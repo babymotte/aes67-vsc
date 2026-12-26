@@ -22,6 +22,7 @@ pub mod device;
 pub mod error;
 pub mod groups;
 pub mod multicast_addr_pool;
+pub mod names;
 mod netinf_watcher;
 mod nmos;
 mod ravenna;
@@ -34,6 +35,7 @@ use crate::{
     device::DeviceMonitor,
     error::{IoHandlerResult, ManagementAgentError, ManagementAgentResult},
     groups::ChannelGroups,
+    names::ChannelNames,
     rest::{
         about, app_name, license_texts, refresh_netinfs, std_licenses, vsc_device_groups,
         vsc_routing_input, vsc_routing_sender, vsc_rx_config_create, vsc_rx_create, vsc_rx_delete,
@@ -439,6 +441,8 @@ struct VscApiActor<IOH: IoHandler> {
     groups: Option<ChannelGroups>,
     /// The channel groups in effect, for the audio device
     groups_tx: watch::Sender<ChannelGroups>,
+    /// The names of the device channels, for the audio device
+    channel_names: watch::Sender<ChannelNames>,
     /// The session descriptions of the announced senders
     announced: BTreeMap<SessionId, String>,
     /// The announced senders with a secondary leg
@@ -592,6 +596,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         discovery: DiscoveryApi,
         nmos_runtime: watch::Sender<NmosRuntime>,
     ) -> Self {
+        let channel_names = names::start(&subsys, app_id.clone(), wb.clone());
         Self {
             subsys,
             rx,
@@ -611,6 +616,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             routing: Routing::default(),
             groups: None,
             groups_tx: watch::Sender::new(ChannelGroups::default()),
+            channel_names,
             announced: BTreeMap::new(),
             redundant_announced: BTreeSet::new(),
             nmos_runtime,
@@ -901,6 +907,8 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         self.prune_routing().await;
         self.publish_routing().await;
         self.publish_groups().await;
+        // the audio device may only be able to name its channels when it is opened
+        names::refresh(&self.wb, &self.app_id, &self.channel_names).await;
         if let Err(e) = self
             .io_handler
             .vsc_started(
@@ -1469,6 +1477,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             self.wb.clone(),
             self.app_id.clone(),
             self.groups_tx.subscribe(),
+            self.channel_names.subscribe(),
         )
     }
 

@@ -17,6 +17,9 @@ ExecStart=/usr/local/bin/aes67-rs-alsa-vsc --config /etc/aes67-alsa-vsc/config.y
 # alsa-lib reads the channel groups' alias file in here for every user, through /etc/alsa/conf.d
 StateDirectory=aes67-alsa-vsc
 StateDirectoryMode=0755
+# WirePlumber reads the channel names in here for every user
+RuntimeDirectory=aes67-alsa-vsc
+RuntimeDirectoryMode=0755
 UMask=0027
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_SYS_NICE CAP_SYS_TIME CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SYS_NICE CAP_SYS_TIME CAP_NET_ADMIN

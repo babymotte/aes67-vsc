@@ -17,10 +17,12 @@
 
 //! The virtual sound card's device as one JACK client: its inputs (audio from the network) are the
 //! client's `capture_*` output ports, its outputs (audio to the network) the `playback_*` input ports,
-//! named like the ports of JACK's own `system` client.
+//! named like the ports of JACK's own `system` client. Patched ports are
+//! named after the stream channels instead, see [`crate::port_names`].
 
 use crate::{
     common::{ClockState, JackClock, NoCancellation},
+    port_names::PortNames,
     session_manager::{GraphObserver, SessionManagerNotificationHandler, start_session_manager},
 };
 use aes67_rs::{formats::Frames, time::Clock};
@@ -30,6 +32,7 @@ use aes67_rs_vsc_io::{
 };
 use aes67_rs_vsc_management_agent::{
     device::{DeviceInfo, DeviceMonitor},
+    names::ChannelNames,
     routing::DeviceConfig,
 };
 use jack::{
@@ -41,7 +44,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tosub::Subsystem;
 #[cfg(debug_assertions)]
 use tracing::error;
@@ -60,7 +63,14 @@ impl Backend for JackBackend {
         engine: EngineRt,
         monitor: DeviceMonitor,
     ) -> miette::Result<Subsystem> {
-        let (subsys, info) = start_device(app_id, subsys, device, clock, engine)?;
+        let (subsys, info) = start_device(
+            app_id,
+            subsys,
+            device,
+            clock,
+            engine,
+            monitor.channel_names(),
+        )?;
         monitor.info(&info).await;
         Ok(subsys)
     }
@@ -86,6 +96,7 @@ fn start_device(
     device: DeviceConfig,
     clock: Clock,
     engine: EngineRt,
+    channel_names: watch::Receiver<ChannelNames>,
 ) -> miette::Result<(Subsystem, DeviceInfo)> {
     // the client is named after the application, so its ports, and the connections the session manager
     // persists for them, keep their names across restarts
@@ -105,24 +116,24 @@ fn start_device(
         cycle_frames: None,
     };
 
-    let capture = (1..=device.inputs)
-        .map(|i| client.register_port(&format!("capture_{i}"), AudioOut::default()))
+    let port_names = PortNames::new(client.name(), device.inputs, device.outputs, channel_names);
+    let capture = port_names
+        .capture()
+        .map(|name| client.register_port(name, AudioOut::default()))
         .collect::<Result<Vec<_>, _>>()
         .into_diagnostic()?;
-    let playback = (1..=device.outputs)
-        .map(|i| client.register_port(&format!("playback_{i}"), AudioIn::default()))
+    let playback = port_names
+        .playback()
+        .map(|name| client.register_port(name, AudioIn::default()))
         .collect::<Result<Vec<_>, _>>()
         .into_diagnostic()?;
 
     let capture_latency: Arc<[AtomicU32]> =
         (0..device.outputs).map(|_| AtomicU32::new(0)).collect();
-    let latency_observer = observe_capture_latency(
-        playback
-            .iter()
-            .filter_map(|port| port.name().ok())
-            .collect(),
-        capture_latency.clone(),
-    );
+    let observer = DeviceObserver {
+        capture_latency: capture_latency.clone(),
+        port_names,
+    };
 
     let (tx, notifications) = mpsc::channel(1024);
     let notification_handler = SessionManagerNotificationHandler {
@@ -151,25 +162,44 @@ fn start_device(
         notifications,
         app_id,
         "device".to_owned(),
-        Some(latency_observer),
+        Box::new(observer),
     )
     .map(|subsys| (subsys, info))
     .ok_or_else(|| miette!("the virtual sound card is shutting down"))
 }
 
-/// Keep each entry of `capture_latency` at the largest capture latency of the port with the same index.
-///
-/// Audio that software clients write into the ports is computed in the cycle it is handed over in and has
-/// no capture latency; audio from a hardware input was captured during earlier cycles, which JACK reports
-/// as the capture latency of the ports it flows through.
-fn observe_capture_latency(
-    port_names: Vec<String>,
+/// Keeps the capture latencies up to date with the JACK graph and the port names with the routing.
+struct DeviceObserver {
     capture_latency: Arc<[AtomicU32]>,
-) -> GraphObserver {
-    Box::new(move |client: &Client| {
-        for (name, latency) in port_names.iter().zip(capture_latency.iter()) {
+    port_names: PortNames,
+}
+
+impl GraphObserver for DeviceObserver {
+    fn observe(&mut self, client: &Client) {
+        self.port_names.update(client);
+        self.update_capture_latency(client);
+    }
+
+    fn stable_name(&self, port: &str) -> String {
+        self.port_names.stable_name(port)
+    }
+
+    fn current_name(&self, port: &str) -> String {
+        self.port_names.current_name(port)
+    }
+}
+
+impl DeviceObserver {
+    /// Keep each entry of `capture_latency` at the largest capture latency of the port with the same
+    /// index.
+    ///
+    /// Audio that software clients write into the ports is computed in the cycle it is handed over in and
+    /// has no capture latency; audio from a hardware input was captured during earlier cycles, which JACK
+    /// reports as the capture latency of the ports it flows through.
+    fn update_capture_latency(&self, client: &Client) {
+        for (name, latency) in self.port_names.playback().zip(self.capture_latency.iter()) {
             let current = client
-                .port_by_name(name)
+                .port_by_name(&self.port_names.full(name))
                 .and_then(|port| port.get_latency_range(LatencyType::Capture).ok())
                 .map(|(_, max)| max)
                 .unwrap_or(0);
@@ -178,7 +208,7 @@ fn observe_capture_latency(
                 info!("Capture latency of '{name}' changed from {previous} to {current} frames.");
             }
         }
-    })
+    }
 }
 
 fn buffer_change(_: &mut State, _client: &Client, _buffer_len: jack::Frames) -> Control {

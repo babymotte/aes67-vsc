@@ -32,9 +32,20 @@ use tracing::{debug, error, info, instrument, warn};
 /// about, such as a changed latency of a port further upstream.
 const OBSERVE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Called outside the realtime thread when the client becomes active, after every notification and once
-/// every [`OBSERVE_INTERVAL`], to keep track of properties of the JACK graph such as port latencies.
-pub type GraphObserver = Box<dyn FnMut(&Client) + Send>;
+/// Keeps track of properties of the JACK graph, such as port latencies, and keeps those of the client's
+/// own ports up to date. Called outside the realtime thread.
+pub trait GraphObserver: Send + Sync {
+    /// Called when the client becomes active, after every notification and once every
+    /// [`OBSERVE_INTERVAL`].
+    fn observe(&mut self, client: &Client);
+
+    /// The full name to save connections of a port under. The client's own ports may be renamed, their
+    /// stable names never change; other ports are saved under the name they have.
+    fn stable_name(&self, port: &str) -> String;
+
+    /// The full name the port with a stable name currently has.
+    fn current_name(&self, port: &str) -> String;
+}
 
 pub enum Notification {
     ThreadInit,
@@ -136,7 +147,7 @@ pub fn start_session_manager<N, P>(
     notifications: mpsc::Receiver<Notification>,
     app_id: String,
     transceiver_id: String,
-    observer: Option<GraphObserver>,
+    observer: Box<dyn GraphObserver>,
 ) -> Option<Subsystem>
 where
     N: 'static + Send + Sync + NotificationHandler,
@@ -152,13 +163,13 @@ async fn run<N, P>(
     client: AsyncClient<N, P>,
     mut notifications: mpsc::Receiver<Notification>,
     app_id: String,
-    mut observer: Option<GraphObserver>,
+    mut observer: Box<dyn GraphObserver>,
 ) -> miette::Result<()>
 where
     N: 'static + Send + Sync + NotificationHandler,
     P: 'static + Send + ProcessHandler,
 {
-    restore_connections(client.as_client(), &app_id).await;
+    restore_connections(client.as_client(), &app_id, &*observer).await;
 
     let mut notification_handler =
         JackNotificationHandler::new(client.as_client().name().to_owned());
@@ -168,16 +179,12 @@ where
     loop {
         select! {
             recv = notifications.recv() => if let Some(notification) = recv {
-                notification_handler.handle_notification(client.as_client(), notification, &app_id).await?;
-                if let Some(observer) = &mut observer {
-                    observer(client.as_client());
-                }
+                notification_handler.handle_notification(client.as_client(), notification, &app_id, &*observer).await?;
+                observer.observe(client.as_client());
             } else {
                 break;
             },
-            _ = observe.tick() => if let Some(observer) = &mut observer {
-                observer(client.as_client());
-            },
+            _ = observe.tick() => observer.observe(client.as_client()),
             _ = subsys.shutdown_requested() => break,
         }
     }
@@ -223,6 +230,7 @@ impl JackNotificationHandler {
         client: &Client,
         notification: Notification,
         app_id: &str,
+        observer: &dyn GraphObserver,
     ) -> miette::Result<()> {
         match notification {
             Notification::ThreadInit => {
@@ -255,14 +263,15 @@ impl JackNotificationHandler {
                 {
                     info!("{}: JACK port '{port_name}' registered", self.client_name);
                     self.registered_ports.insert(port_id);
-                    restore_connections(client, app_id).await;
+                    restore_connections(client, app_id, observer).await;
                 } else if !is_registered {
                     info!("{}: JACK port '{port_id}' unregistered", self.client_name);
                     self.registered_ports.remove(&port_id);
                 }
             }
             Notification::PortRename(_port_id, _old_name, _new_name) => {
-                // TODO check if this affects our persisted connection table
+                // our own ports are persisted under their stable names
+                // TODO check if renamed ports of others affect our persisted connection table
             }
             Notification::PortConnected(port_id_a, port_id_b, are_connected) => {
                 let Some(port_a) = client.port_by_id(port_id_a) else {
@@ -293,7 +302,15 @@ impl JackNotificationHandler {
                         "{}: JACK ports connected: {port_id_a} -> {port_id_b}",
                         self.client_name
                     );
-                    store_connection(client, port_id_a, port_id_b, are_connected, app_id).await;
+                    store_connection(
+                        client,
+                        port_id_a,
+                        port_id_b,
+                        are_connected,
+                        app_id,
+                        observer,
+                    )
+                    .await;
                 } else {
                     info!(
                         "{}: JACK ports disconnected: {port_id_a} -/> {port_id_b}",
@@ -301,7 +318,15 @@ impl JackNotificationHandler {
                     );
 
                     if self.is_registered(&other_port_id) {
-                        store_connection(client, port_id_a, port_id_b, are_connected, app_id).await;
+                        store_connection(
+                            client,
+                            port_id_a,
+                            port_id_b,
+                            are_connected,
+                            app_id,
+                            observer,
+                        )
+                        .await;
                     } else {
                         debug!(
                             "{}: Port {} is not registered, not persisting removed connection.",
@@ -323,13 +348,14 @@ impl JackNotificationHandler {
     }
 }
 
-#[instrument(skip(client))]
+#[instrument(skip(client, observer))]
 async fn store_connection(
     client: &Client,
     port_id_a: u32,
     port_id_b: u32,
     are_connected: bool,
     app_id: &str,
+    observer: &dyn GraphObserver,
 ) {
     info!("Persisting port connections …");
 
@@ -347,6 +373,9 @@ async fn store_connection(
         warn!("Could not get name of port {port_id_b}");
         return;
     };
+
+    let this_port_name = observer.stable_name(&this_port_name);
+    let other_port_name = observer.stable_name(&other_port_name);
 
     let mut config = match load_client_config(client, app_id).await {
         Ok(it) => it,
@@ -400,8 +429,8 @@ fn remove_connection(config: &mut ClientConfig, port_name: String, other_port: S
     }
 }
 
-#[instrument(skip(client))]
-async fn restore_connections(client: &Client, app_id: &str) {
+#[instrument(skip(client, observer))]
+async fn restore_connections(client: &Client, app_id: &str, observer: &dyn GraphObserver) {
     info!("Restoring port connections from persistence …");
 
     let config = match load_client_config(client, app_id).await {
@@ -413,8 +442,10 @@ async fn restore_connections(client: &Client, app_id: &str) {
     };
 
     for (port_name, connections) in config.connections {
+        let port_name = observer.current_name(&port_name);
         if let Some(port) = client.port_by_name(&port_name) {
             for other_port_name in connections {
+                let other_port_name = observer.current_name(&other_port_name);
                 if let Some(other_port) = client.port_by_name(&other_port_name) {
                     if let Err(e) = client
                         .connect_ports(&port, &other_port)
