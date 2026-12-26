@@ -31,6 +31,7 @@ clap = { version = "4", features = ["derive", "env"] }
 dashmap = "6"
 dirs = "7"
 dotenvy = "0.15"
+flate2 = "1"
 futures-lite = "2"
 hex = "0.4"
 jack = "0.14"
@@ -65,14 +66,15 @@ timerfd = "1.6.0"
 timestamped-socket = "0.2"
 tokio = "1"
 tosub = "4"
+totils = "1"
 tower-http = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = "1"
-worterbuch = { version = "1.7.0-rc.21", default-features = false, features = [
+worterbuch = { version = "1.7.0-rc.22", default-features = false, features = [
     "sqlite",
 ] }
-worterbuch-client = "1.7.0-rc.21"
+worterbuch-client = "1.7.0-rc.22"
 
 [patch.crates-io]
 aes67-rs = { path = "./aes67-rs" }

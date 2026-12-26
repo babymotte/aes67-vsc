@@ -57,13 +57,25 @@ function Libraries(props: {
                 </td>
                 <td>{library.version}</td>
                 <td>
-                  <button
-                    class="link-button"
-                    title="Show the licence texts"
-                    onClick={() => setSelected(library)}
+                  <Show
+                    when={library.textsUrl}
+                    fallback={
+                      <button
+                        class="link-button"
+                        title="Show the licence texts"
+                        onClick={() => setSelected(library)}
+                      >
+                        {library.license ?? "not specified"}
+                      </button>
+                    }
                   >
-                    {library.license ?? "not specified"}
-                  </button>
+                    {(url) => (
+                      <Link
+                        href={url()}
+                        label={library.license ?? "not specified"}
+                      />
+                    )}
+                  </Show>
                 </td>
               </tr>
             )}

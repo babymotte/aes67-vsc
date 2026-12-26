@@ -23,7 +23,12 @@ use crate::{
     routing::ReceiverChannel,
 };
 use aes67_rs::formats::SessionId;
-use axum::{Json, extract::State, http::header::CONTENT_TYPE, response::IntoResponse};
+use axum::{
+    Json,
+    extract::State,
+    http::header::{CONTENT_ENCODING, CONTENT_TYPE},
+    response::IntoResponse,
+};
 
 pub(crate) async fn app_name(State(app_id): State<String>) -> String {
     app_id.clone()
@@ -47,6 +52,14 @@ pub(crate) async fn about(State(app): State<AppInfo>) -> ManagementAgentResult<J
 /// Apart from [`about`] because of their size.
 pub(crate) async fn license_texts(State(app): State<AppInfo>) -> impl IntoResponse {
     ([(CONTENT_TYPE, "application/json")], app.license_texts)
+}
+
+pub(crate) async fn std_licenses(State(app): State<AppInfo>) -> impl IntoResponse {
+    let headers = [
+        (CONTENT_TYPE, "text/html; charset=utf-8"),
+        (CONTENT_ENCODING, "gzip"),
+    ];
+    (headers, app.std_licenses)
 }
 
 pub(crate) async fn refresh_netinfs(

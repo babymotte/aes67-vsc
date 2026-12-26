@@ -140,6 +140,7 @@ dependencies = [
 name = "aes67-rs-license-info"
 version = "5.0.0"
 dependencies = [
+ "flate2",
  "serde",
  "serde_json",
 ]
@@ -4245,9 +4246,9 @@ dependencies = [
 
 [[package]]
 name = "totils"
-version = "1.5.2"
+version = "1.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2680a07e3be0a8ec7964a222c938bb64afc853a0f4a9b631ad99c722ccc0c944"
+checksum = "656e3151af17ac868be5fdcc94b89a50955a42d4d38a42935820eb55d6b4fb01"
 dependencies = [
  "tokio",
 ]
@@ -4988,9 +4989,9 @@ dependencies = [
 
 [[package]]
 name = "worterbuch"
-version = "1.7.0-rc.21"
+version = "1.7.0-rc.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "573b281e0967b93cc36efbd7b4efcef80bd9314eb4b308676d5c79241bf49699"
+checksum = "8f1d0405c4b74c6e4c1ae3c55a33d6d45caf84feadb954ee500211569548fb55"
 dependencies = [
  "axum",
  "axum-extra",
@@ -5032,9 +5033,9 @@ dependencies = [
 
 [[package]]
 name = "worterbuch-client"
-version = "1.7.0-rc.21"
+version = "1.7.0-rc.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ee1dc3827c825d7356b0f0f7bd1c75bc9e3ce6a52840e72d401015df78ad668"
+checksum = "4c829dd4fbf5e786d5a540db1fb6a394d0300a51f3b6433b2cdf33889624b235"
 dependencies = [
  "futures-util",
  "hashbrown 0.17.2",
@@ -5053,9 +5054,9 @@ dependencies = [
 
 [[package]]
 name = "worterbuch-common"
-version = "1.7.0-rc.21"
+version = "1.7.0-rc.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a20fbfa654a5cd7eaf966690494099db61bf79485fb90a888cf1637736ca37c"
+checksum = "688fcf84c98fc44b806c25bc73160e69b229bf255ca89c2c3187b13086cdac43"
 dependencies = [
  "axum",
  "gethostname",

@@ -35,9 +35,10 @@ use crate::{
     error::{IoHandlerResult, ManagementAgentError, ManagementAgentResult},
     groups::ChannelGroups,
     rest::{
-        about, app_name, license_texts, refresh_netinfs, vsc_device_groups, vsc_routing_input,
-        vsc_routing_sender, vsc_rx_config_create, vsc_rx_create, vsc_rx_delete, vsc_rx_update,
-        vsc_start, vsc_stop, vsc_tx_config_create, vsc_tx_create, vsc_tx_delete, vsc_tx_update,
+        about, app_name, license_texts, refresh_netinfs, std_licenses, vsc_device_groups,
+        vsc_routing_input, vsc_routing_sender, vsc_rx_config_create, vsc_rx_create, vsc_rx_delete,
+        vsc_rx_update, vsc_start, vsc_stop, vsc_tx_config_create, vsc_tx_create, vsc_tx_delete,
+        vsc_tx_update,
     },
     routing::{DeviceConfig, ReceiverChannel, Routing},
 };
@@ -157,6 +158,8 @@ pub struct AppInfo {
     /// The licence texts `libraries` refers to by index, as a JSON array of strings from the same
     /// source.
     pub license_texts: &'static str,
+    /// The licence notices of the Rust standard library, a gzipped HTML page from the same source.
+    pub std_licenses: &'static [u8],
 }
 
 /// Optional features of the management agent, which an application turns on.
@@ -2339,7 +2342,11 @@ async fn run_rest_api(
     .route("/api/v1/backend/about", get(about).with_state(app.clone()))
     .route(
         "/api/v1/backend/license-texts",
-        get(license_texts).with_state(app),
+        get(license_texts).with_state(app.clone()),
+    )
+    .route(
+        "/api/v1/backend/std-licenses",
+        get(std_licenses).with_state(app),
     )
     .route(
         "/api/v1/refresh/netinf",

@@ -39,6 +39,8 @@ export type Library = {
   url: string;
   /** The licence files in the library's package, `text` is an index into the licence texts. */
   texts: { file: string; text: number }[];
+  /** A page with the licence texts, for libraries that have one instead of `texts`. */
+  textsUrl?: string;
 };
 
 export type AboutInfo = { version: string; libraries: Library[] };

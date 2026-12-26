@@ -17,13 +17,20 @@
 
 //! Collects the licences of the third party crates an application is built from. To be called from
 //! the application's build script.
+//!
+//! A crate without a licence file at the top of its package gets the text in `licenses/<crate>.txt`
+//! if there is one, otherwise the standard text of Apache-2.0 if it can be used under that licence.
+//! Apache-2.0 has no crate specific parts, unlike licences with a copyright line. If neither
+//! applies, the build fails: add the text from the crate's repository to `licenses` then.
 
+use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     env,
     error::Error,
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -33,6 +40,14 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// The files [`generate`] writes to the build script's `OUT_DIR`.
 const LIBRARIES_FILE: &str = "libraries.json";
 const TEXTS_FILE: &str = "license-texts.json";
+const STD_LICENSES_FILE: &str = "std-licenses.html.gz";
+
+/// Where the management agent serves the contents of [`STD_LICENSES_FILE`].
+const STD_LICENSES_URL: &str = "/api/v1/backend/std-licenses";
+
+/// Texts for crates that are published without theirs.
+const FALLBACKS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/licenses");
+const APACHE_2_0: &str = include_str!("../licenses/Apache-2.0.txt");
 
 /// How the names of files with licence texts and copyright notices start, in lower case.
 const LICENSE_FILE_PREFIXES: [&str; 6] = [
@@ -54,6 +69,9 @@ struct Library {
     license: Option<String>,
     url: String,
     texts: Vec<LicenseFile>,
+    /// A page with the licence texts, for libraries that come with one instead of `texts`.
+    #[serde(rename = "textsUrl", skip_serializing_if = "Option::is_none")]
+    texts_url: Option<&'static str>,
 }
 
 /// A file with a licence text or notice in a library's package.
@@ -130,6 +148,12 @@ struct DependencyKind {
 /// build and dev dependencies, to `libraries.json` in `OUT_DIR`: a JSON array of objects with
 /// `name`, `version`, `license`, `url` and `texts`, the licence files in the crate's package. Their
 /// contents are in `license-texts.json`, a JSON array of strings.
+///
+/// The Rust standard library is the first entry. The page with its notices, which it refers to with
+/// `textsUrl`, is written to `std-licenses.html.gz`. That file is empty if the toolchain comes
+/// without the page.
+///
+/// Fails if there is no licence text for a crate.
 pub fn generate() -> Result<()> {
     let manifest_path = Path::new(&env::var("CARGO_MANIFEST_DIR")?).join("Cargo.toml");
 
@@ -150,6 +174,7 @@ pub fn generate() -> Result<()> {
 
     let lock_file = metadata.workspace_root.join("Cargo.lock");
     println!("cargo::rerun-if-changed={}", lock_file.display());
+    println!("cargo::rerun-if-changed={FALLBACKS_DIR}");
     for package in metadata.packages.iter().filter(|it| it.source.is_none()) {
         println!(
             "cargo::rerun-if-changed={}",
@@ -163,9 +188,32 @@ pub fn generate() -> Result<()> {
         .find(|it| it.manifest_path == manifest_path)
         .ok_or("the package being built is missing in the cargo metadata")?;
     let mut texts = Texts::default();
-    let libraries = libraries(&metadata, &root.id, &mut texts)?;
+    let mut libraries = libraries(&metadata, &root.id, &mut texts)?;
+
+    let missing: Vec<String> = libraries
+        .iter()
+        .filter(|it| it.texts.is_empty())
+        .map(|it| format!("{} {} ({})", it.name, it.version, it.url))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "no licence text found for {}; add it as {FALLBACKS_DIR}/<crate>.txt",
+            missing.join(", ")
+        )
+        .into());
+    }
+
+    let std_licenses = std_licenses()?;
+    libraries.insert(0, std_library(std_licenses.is_some(), &mut texts)?);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    fs::write(
+        out_dir.join(STD_LICENSES_FILE),
+        std_licenses
+            .map(|it| gzip(&it))
+            .transpose()?
+            .unwrap_or_default(),
+    )?;
     fs::write(
         out_dir.join(LIBRARIES_FILE),
         serde_json::to_string(&libraries)?,
@@ -176,6 +224,58 @@ pub fn generate() -> Result<()> {
     )?;
 
     Ok(())
+}
+
+fn rustc(args: &[&str]) -> Result<String> {
+    let output = Command::new(env::var("RUSTC")?).args(args).output()?;
+    if !output.status.success() {
+        return Err(format!("rustc {} failed", args.join(" ")).into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// The page with the notices of the standard library and the crates it is built from, if the
+/// toolchain comes with it.
+fn std_licenses() -> Result<Option<Vec<u8>>> {
+    let sysroot = rustc(&["--print", "sysroot"])?;
+    let path = Path::new(sysroot.trim()).join("share/doc/rust/COPYRIGHT-library.html");
+    match fs::read(&path) {
+        Ok(page) => Ok(Some(page)),
+        Err(e) => {
+            println!(
+                "cargo::warning=The licence notices of the Rust standard library are incomplete, \
+                 could not read {}: {e}",
+                path.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn std_library(has_page: bool, texts: &mut Texts) -> Result<Library> {
+    let version = rustc(&["-vV"])?
+        .lines()
+        .find_map(|it| it.strip_prefix("release: "))
+        .ok_or("rustc does not tell its release")?
+        .to_owned();
+    Ok(Library {
+        name: "Rust standard library".to_owned(),
+        version,
+        license: Some("MIT OR Apache-2.0".to_owned()),
+        url: "https://github.com/rust-lang/rust".to_owned(),
+        texts: if has_page {
+            vec![]
+        } else {
+            vec![apache_2_0(texts)]
+        },
+        texts_url: has_page.then_some(STD_LICENSES_URL),
+    })
+}
+
+fn gzip(data: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(data)?;
+    Ok(encoder.finish()?)
 }
 
 /// The third party packages `root` depends on, directly or not, sorted by name and version.
@@ -213,6 +313,7 @@ fn libraries(metadata: &Metadata, root: &str, texts: &mut Texts) -> Result<Vec<L
                     .filter(|it| it.starts_with("https://") || it.starts_with("http://"))
                     .unwrap_or_else(|| format!("https://crates.io/crates/{}", it.name)),
                 texts: license_files(it, texts)?,
+                texts_url: None,
             })
         })
         .collect::<Result<_>>()?;
@@ -237,7 +338,16 @@ fn license_files(package: &Package, texts: &mut Texts) -> Result<Vec<LicenseFile
     }
     paths.sort();
 
-    paths
+    // a licence in a subdirectory only covers that part of the crate
+    let covered =
+        package.license_file.is_some() || paths.iter().any(|it| it.parent() == Some(root));
+    let fallback = if covered {
+        None
+    } else {
+        fallback(package, texts)?
+    };
+
+    let files = paths
         .iter()
         .map(|path| {
             Ok(LicenseFile {
@@ -249,7 +359,35 @@ fn license_files(package: &Package, texts: &mut Texts) -> Result<Vec<LicenseFile
                 text: texts.add(&String::from_utf8_lossy(&fs::read(path)?)),
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+
+    if !covered && fallback.is_none() {
+        // reported as missing, even if there are licences of parts of the crate
+        return Ok(vec![]);
+    }
+    Ok(fallback.into_iter().chain(files).collect())
+}
+
+/// The licence of a package that comes without its text.
+fn fallback(package: &Package, texts: &mut Texts) -> Result<Option<LicenseFile>> {
+    let path = Path::new(FALLBACKS_DIR).join(format!("{}.txt", package.name));
+    if path.is_file() {
+        return Ok(Some(LicenseFile {
+            file: "LICENSE".to_owned(),
+            text: texts.add(&fs::read_to_string(path)?),
+        }));
+    }
+    let license = package.license.as_deref().map(normalize_license);
+    // an expression with AND or parentheses does not split into single licences
+    let apache = license.is_some_and(|it| it.split(" OR ").any(|it| it.trim() == "Apache-2.0"));
+    Ok(apache.then(|| apache_2_0(texts)))
+}
+
+fn apache_2_0(texts: &mut Texts) -> LicenseFile {
+    LicenseFile {
+        file: "Apache-2.0 (standard text)".to_owned(),
+        text: texts.add(APACHE_2_0),
+    }
 }
 
 fn find_license_files(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
@@ -349,8 +487,28 @@ mod tests {
                 license: Some("MIT OR Apache-2.0".to_owned()),
                 url: "https://crates.io/crates/used".to_owned(),
                 texts: vec![file("LICENSE-MIT"), file("vendored/COPYING")],
+                texts_url: None,
             }]
         );
+    }
+
+    #[test]
+    fn apache_2_0_is_the_fallback_only_where_it_can_be_chosen() {
+        for (license, expected) in [
+            ("MIT OR Apache-2.0", true),
+            ("MIT/Apache-2.0", true),
+            ("Apache-2.0", true),
+            ("MIT", false),
+            ("Apache-2.0 AND ISC", false),
+            ("(MIT OR Apache-2.0) AND Unicode-3.0", false),
+            ("Apache-2.0 WITH LLVM-exception", false),
+        ] {
+            let mut package = package("some-crate", Some("registry"));
+            package["license"] = json!(license);
+            let package = serde_json::from_value(package).unwrap();
+            let fallback = fallback(&package, &mut Texts::default()).unwrap();
+            assert_eq!(fallback.is_some(), expected, "{license}");
+        }
     }
 
     #[test]

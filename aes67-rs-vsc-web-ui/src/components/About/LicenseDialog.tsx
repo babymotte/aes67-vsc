@@ -23,12 +23,6 @@ export default function LicenseDialog(props: {
           {props.library.name} {props.library.version}
         </h3>
         <Switch>
-          <Match when={props.library.texts.length === 0}>
-            <div>
-              The library's package contains no licence text. Its declared
-              licence: {props.library.license ?? "not specified"}
-            </div>
-          </Match>
           <Match when={texts.error}>
             <div class="dialog-error">{String(texts.error?.message)}</div>
           </Match>
