@@ -1648,6 +1648,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 // the buffer after the consumer is destroyed.
                 self.io_handler.sender_deleted(id).await?;
                 self.running_senders.remove(&id);
+                // its published conflicts are removed along with it, so they are to be reported again
+                // should it be restarted before the next check
+                self.address_conflicts.remove(&id);
                 info!("Revoking session {} …", id);
                 self.announced.remove(&id);
                 self.redundant_announced.remove(&id);

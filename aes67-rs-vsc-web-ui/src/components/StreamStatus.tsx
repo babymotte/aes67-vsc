@@ -168,6 +168,23 @@ export function SenderStatus(props: { id: string }) {
       stream={
         <>
           <StatusRow status={senderStatus(sender(), now())} />
+          <Show when={sender()?.addressConflicts?.length}>
+            <Row label="Address conflicts">
+              <td
+                class="level-warn"
+                title="Receivers that do not filter by source address will mix both streams. Change the destination address of one of the senders."
+              >
+                <For each={sender()?.addressConflicts}>
+                  {(conflict) => (
+                    <div>
+                      {conflict.address} is also used by "{conflict.name}" from{" "}
+                      {conflict.origin}
+                    </div>
+                  )}
+                </For>
+              </td>
+            </Row>
+          </Show>
           <PacketTimeRow stream={sender()} />
           <Show when={sdp()}>
             <Row label="Session">

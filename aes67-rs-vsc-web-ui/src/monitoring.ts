@@ -79,6 +79,15 @@ export type ReceiverStats = {
   legSkew?: Duration;
 };
 
+/** Another sender on the network that announces the multicast address a sender sends to. */
+export type AddressConflict = {
+  address: string;
+  sessionId: string;
+  name: string;
+  /** The address the other sender announces its session from. */
+  origin: string;
+};
+
 /** A running sender or receiver. Streams that are not running are not published. */
 export type Stream<S> = {
   label?: string;
@@ -92,6 +101,8 @@ export type Stream<S> = {
   };
   /** Senders only: the receivers that send RTCP reports, by leg and SSRC (hex). */
   rtcp?: Legs<Record<string, RtcpReceiver>>;
+  /** Senders only; missing while there are none. */
+  addressConflicts?: AddressConflict[];
 };
 
 export type PtpStatus = {

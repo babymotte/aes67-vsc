@@ -101,6 +101,9 @@ export function senderStatus(
       reasons.push({ level: "warn", text: `packets dropped on ${leg} leg` });
     }
   }
+  if (sender.addressConflicts?.length) {
+    reasons.push({ level: "warn", text: "multicast address conflict" });
+  }
   return assess(reasons);
 }
 
