@@ -35,9 +35,9 @@ use crate::{
     error::{IoHandlerResult, ManagementAgentError, ManagementAgentResult},
     groups::ChannelGroups,
     rest::{
-        about, app_name, refresh_netinfs, vsc_device_groups, vsc_routing_input, vsc_routing_sender,
-        vsc_rx_config_create, vsc_rx_create, vsc_rx_delete, vsc_rx_update, vsc_start, vsc_stop,
-        vsc_tx_config_create, vsc_tx_create, vsc_tx_delete, vsc_tx_update,
+        about, app_name, license_texts, refresh_netinfs, vsc_device_groups, vsc_routing_input,
+        vsc_routing_sender, vsc_rx_config_create, vsc_rx_create, vsc_rx_delete, vsc_rx_update,
+        vsc_start, vsc_stop, vsc_tx_config_create, vsc_tx_create, vsc_tx_delete, vsc_tx_update,
     },
     routing::{DeviceConfig, ReceiverChannel, Routing},
 };
@@ -154,6 +154,9 @@ pub struct AppInfo {
     /// The third party crates the application is built from, as the JSON array that
     /// `aes67-rs-license-info` generates.
     pub libraries: &'static str,
+    /// The licence texts `libraries` refers to by index, as a JSON array of strings from the same
+    /// source.
+    pub license_texts: &'static str,
 }
 
 /// Optional features of the management agent, which an application turns on.
@@ -2333,7 +2336,11 @@ async fn run_rest_api(
         "/api/v1/backend/app-name",
         get(app_name).with_state(app_id.clone()),
     )
-    .route("/api/v1/backend/about", get(about).with_state(app))
+    .route("/api/v1/backend/about", get(about).with_state(app.clone()))
+    .route(
+        "/api/v1/backend/license-texts",
+        get(license_texts).with_state(app),
+    )
     .route(
         "/api/v1/refresh/netinf",
         post(refresh_netinfs).with_state(netinf_watcher),

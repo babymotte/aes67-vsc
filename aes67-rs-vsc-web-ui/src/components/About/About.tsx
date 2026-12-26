@@ -1,10 +1,21 @@
-import { createResource, For, Match, Show, Switch } from "solid-js";
-import { fetchAbout, type Library } from "../../api";
+import {
+  createResource,
+  createSignal,
+  For,
+  Match,
+  Show,
+  Switch,
+} from "solid-js";
+import { fetchAbout, fetchLicenseTexts, type Library } from "../../api";
 import { connected } from "../../worterbuch";
 import { Row } from "../DetailsTable";
+import LicenseDialog from "./LicenseDialog";
 
 /** Generated from package-lock.json when the web UI is built, see vite.config.ts. */
-declare const __WEB_UI_LIBRARIES__: Library[];
+declare const __WEB_UI_LIBRARIES__: { libraries: Library[]; texts: string[] };
+
+// the constant is replaced by its value wherever it is used, so only here
+const WEB_UI = __WEB_UI_LIBRARIES__;
 
 const SOURCE_URL = "https://github.com/babymotte/aes67-vsc";
 const LICENSE_URL = "https://www.gnu.org/licenses/agpl-3.0.html";
@@ -17,7 +28,13 @@ function Link(props: { href: string; label: string }) {
   );
 }
 
-function Libraries(props: { title: string; libraries: Library[] }) {
+function Libraries(props: {
+  title: string;
+  libraries: Library[];
+  /** Called when a licence is opened. */
+  loadTexts: () => Promise<string[]>;
+}) {
+  const [selected, setSelected] = createSignal<Library | null>(null);
   return (
     <details class="card">
       <summary>
@@ -39,12 +56,29 @@ function Libraries(props: { title: string; libraries: Library[] }) {
                   <Link href={library.url} label={library.name} />
                 </td>
                 <td>{library.version}</td>
-                <td>{library.license ?? "not specified"}</td>
+                <td>
+                  <button
+                    class="link-button"
+                    title="Show the licence texts"
+                    onClick={() => setSelected(library)}
+                  >
+                    {library.license ?? "not specified"}
+                  </button>
+                </td>
               </tr>
             )}
           </For>
         </tbody>
       </table>
+      <Show when={selected()} keyed>
+        {(library) => (
+          <LicenseDialog
+            library={library}
+            loadTexts={props.loadTexts}
+            onClose={() => setSelected(null)}
+          />
+        )}
+      </Show>
     </details>
   );
 }
@@ -93,9 +127,19 @@ export default function About() {
         The virtual sound card is built from these open source libraries:
       </p>
       <Show when={info()}>
-        {(it) => <Libraries title="Application" libraries={it().libraries} />}
+        {(it) => (
+          <Libraries
+            title="Application"
+            libraries={it().libraries}
+            loadTexts={fetchLicenseTexts}
+          />
+        )}
       </Show>
-      <Libraries title="Web UI" libraries={__WEB_UI_LIBRARIES__} />
+      <Libraries
+        title="Web UI"
+        libraries={WEB_UI.libraries}
+        loadTexts={async () => WEB_UI.texts}
+      />
     </div>
   );
 }

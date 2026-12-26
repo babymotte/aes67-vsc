@@ -83,6 +83,7 @@ async fn run(
             id,
             version: env!("CARGO_PKG_VERSION"),
             libraries: include_str!(concat!(env!("OUT_DIR"), "/libraries.json")),
+            license_texts: include_str!(concat!(env!("OUT_DIR"), "/license-texts.json")),
         },
         config
             .web_ui

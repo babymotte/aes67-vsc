@@ -37,6 +37,8 @@ export type Library = {
   /** An SPDX expression, if the library declares one. */
   license: string | null;
   url: string;
+  /** The licence files in the library's package, `text` is an index into the licence texts. */
+  texts: { file: string; text: number }[];
 };
 
 export type AboutInfo = { version: string; libraries: Library[] };
@@ -45,6 +47,14 @@ export type AboutInfo = { version: string; libraries: Library[] };
 export async function fetchAbout(): Promise<AboutInfo> {
   const response = await request("/api/v1/backend/about", { method: "GET" });
   return (await response.json()) as AboutInfo;
+}
+
+/** The licence texts the application's libraries refer to. */
+export async function fetchLicenseTexts(): Promise<string[]> {
+  const response = await request("/api/v1/backend/license-texts", {
+    method: "GET",
+  });
+  return (await response.json()) as string[];
 }
 
 export async function stopVsc(): Promise<void> {

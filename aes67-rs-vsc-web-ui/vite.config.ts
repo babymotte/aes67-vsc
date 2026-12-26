@@ -1,7 +1,7 @@
 import { defineConfig } from "vite";
 import solid from "vite-plugin-solid";
 import { VitePWA } from "vite-plugin-pwa";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 
 /** Development dependencies whose code still ends up in the build: the service worker. */
 const BUNDLED_DEV_DEPENDENCIES = [
@@ -11,7 +11,9 @@ const BUNDLED_DEV_DEPENDENCIES = [
   "workbox-strategies",
 ];
 
-/** The libraries the web UI is built from, for the About page. */
+const LICENSE_FILE = /^(un)?licen[sc]e|^copying|^copyright|^notice/i;
+
+/** The libraries the web UI is built from and their licence texts, for the About page. */
 function libraries() {
   const lock = JSON.parse(
     readFileSync(new URL("./package-lock.json", import.meta.url), "utf8"),
@@ -21,18 +23,36 @@ function libraries() {
       { version: string; license?: string; dev?: boolean }
     >;
   };
-  return Object.entries(lock.packages)
+  const texts: string[] = [];
+  const licenseFiles = (path: string) => {
+    const dir = new URL(`./${path}/`, import.meta.url);
+    return readdirSync(dir)
+      .filter((file) => LICENSE_FILE.test(file))
+      .sort()
+      .map((file) => {
+        const content = readFileSync(new URL(file, dir), "utf8");
+        if (!texts.includes(content)) {
+          texts.push(content);
+        }
+        return { file, text: texts.indexOf(content) };
+      });
+  };
+  const libraries = Object.entries(lock.packages)
     .filter(([path]) => path !== "")
     .map(([path, { version, license, dev }]) => {
       const name = path.slice(
         path.lastIndexOf("node_modules/") + "node_modules/".length,
       );
       const url = `https://www.npmjs.com/package/${name}`;
-      return { name, version, license: license ?? null, url, dev };
+      return { path, name, version, license: license ?? null, url, dev };
     })
     .filter((it) => !it.dev || BUNDLED_DEV_DEPENDENCIES.includes(it.name))
-    .map(({ dev: _, ...library }) => library)
+    .map(({ path, dev: _, ...library }) => ({
+      ...library,
+      texts: licenseFiles(path),
+    }))
     .sort((a, b) => a.name.localeCompare(b.name));
+  return { libraries, texts };
 }
 
 export default defineConfig({

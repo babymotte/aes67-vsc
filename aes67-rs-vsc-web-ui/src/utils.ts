@@ -78,3 +78,19 @@ export function invalidPacketTime(value: string): boolean {
 export function invalidSampleFormat(value: string): boolean {
   return value != "L16" && value != "L24";
 }
+
+/** For a modal dialog's `onClick`: closes it when the click was outside of it. */
+export function closeOnBackdropClick(
+  e: MouseEvent & { currentTarget: HTMLDialogElement },
+) {
+  // a click on the backdrop targets the dialog, but lies outside its box
+  const box = e.currentTarget.getBoundingClientRect();
+  const outside =
+    e.clientX < box.left ||
+    e.clientX > box.right ||
+    e.clientY < box.top ||
+    e.clientY > box.bottom;
+  if (e.target === e.currentTarget && outside) {
+    e.currentTarget.close();
+  }
+}

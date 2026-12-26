@@ -1,9 +1,8 @@
-import { Suspense, Switch, Match, For } from "solid-js";
+import { Suspense, Switch, Match, For, lazy } from "solid-js";
 import Receivers from "./components/Receivers/Receivers";
 import Senders from "./components/Senders/Senders";
 import Config from "./components/Config/Config";
 import Overview from "./components/Overview/Overview";
-import About from "./components/About/About";
 import Clock from "./components/Clock/Clock";
 import Routing from "./components/Routing/Routing";
 import { ThemeToggle } from "./theme";
@@ -17,6 +16,9 @@ import Indicator from "./components/Indicator";
 import { useNavigate } from "@solidjs/router";
 import { AddReceiverButton, AddSenderButton } from "./components/AddStream";
 import Notifications from "./components/Notifications";
+
+// loaded on demand: it contains the licence texts of the web UI's libraries
+const About = lazy(() => import("./components/About/About"));
 
 export type Page =
   | "overview"

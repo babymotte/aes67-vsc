@@ -16,7 +16,7 @@ import {
   type Stream,
 } from "../monitoring";
 import { legsOf, receiverStatus, senderStatus } from "../status";
-import { createWbSignal } from "../utils";
+import { closeOnBackdropClick, createWbSignal } from "../utils";
 import { appName } from "../vscState";
 import {
   fixed,
@@ -391,18 +391,7 @@ function SdpDialog(props: {
       class="sdp-dialog"
       ref={dialog}
       onClose={props.onClose}
-      onClick={(e) => {
-        // a click on the backdrop targets the dialog, but lies outside its box
-        const box = e.currentTarget.getBoundingClientRect();
-        const outside =
-          e.clientX < box.left ||
-          e.clientX > box.right ||
-          e.clientY < box.top ||
-          e.clientY > box.bottom;
-        if (e.target === e.currentTarget && outside) {
-          e.currentTarget.close();
-        }
-      }}
+      onClick={closeOnBackdropClick}
     >
       <form method="dialog">
         <h3>Session description</h3>
