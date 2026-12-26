@@ -512,6 +512,7 @@ mod test {
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
             rtcp: false,
+            receive_buffer_size: aes67_rs::socket::DEFAULT_RECEIVE_BUFFER_SIZE,
         };
         let (producer, consumer) =
             receiver_buffer_channel(config.clone(), Monitoring::disconnected());

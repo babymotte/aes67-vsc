@@ -37,12 +37,16 @@ use crate::{
         stats::{SourceStats, SourceTracker},
     },
     seq_window::{Reception, SeqWindow, packet_index},
-    socket::{create_rx_socket, rejoin_multicast, wait_readable},
+    socket::{
+        create_rx_socket_with_receive_buffer, rejoin_multicast, set_receive_buffer_size,
+        wait_readable,
+    },
     time::{Clock, MediaClock},
     utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority},
 };
 use pnet::datalink::NetworkInterface;
 use rtp_rs::{RtpReader, Seq};
+use socket2::SockRef;
 use std::{
     fmt, io,
     net::{IpAddr, SocketAddr, UdpSocket},
@@ -371,13 +375,23 @@ fn open_legs(
     nics: Legs<NetworkInterface>,
 ) -> ReceiverInternalResult<Legs<ReceiverLegState>> {
     let redundant = config.legs.is_redundant();
-    let primary =
-        ReceiverLegState::open(Leg::Primary, config.legs.primary, nics.primary, redundant)?;
+    let buffer = config.receive_buffer_size;
+    let primary = ReceiverLegState::open(
+        Leg::Primary,
+        config.legs.primary,
+        nics.primary,
+        redundant,
+        buffer,
+    )?;
     let secondary = match (config.legs.secondary, nics.secondary) {
         (None, _) => None,
-        (Some(leg), Some(nic)) => {
-            Some(ReceiverLegState::open(Leg::Secondary, leg, nic, redundant)?)
-        }
+        (Some(leg), Some(nic)) => Some(ReceiverLegState::open(
+            Leg::Secondary,
+            leg,
+            nic,
+            redundant,
+            buffer,
+        )?),
         (Some(_), None) => return Err(ConfigError::NoSecondaryNic.into()),
     };
     Ok(Legs { primary, secondary })
@@ -468,10 +482,11 @@ impl ReceiverLegState {
         config: ReceiverLeg,
         nic: NetworkInterface,
         redundant: bool,
+        receive_buffer_size: usize,
     ) -> ReceiverInternalResult<Self> {
         let interface = nic.name.clone();
         let interface_index = nic.index;
-        let socket = create_rx_socket(config.source, nic)?;
+        let socket = create_rx_socket_with_receive_buffer(config.source, nic, receive_buffer_size)?;
         if redundant {
             // readiness of the sockets of a redundant receiver is checked with poll, receiving must
             // then never block
@@ -657,12 +672,26 @@ impl Receiver {
             // the old sockets are closed here
             Some(new_legs) => *legs = new_legs,
             None => {
+                // the sockets stay, a new receive buffer size is applied to them
+                let resize = config.receive_buffer_size != self.config.receive_buffer_size
+                    && config.receive_buffer_size > 0;
                 for leg in [Some(&mut legs.primary), legs.secondary.as_mut()]
                     .into_iter()
                     .flatten()
                 {
                     if let Some(leg_config) = config.legs.get(leg.leg) {
                         leg.origin_ip = leg_config.origin_ip;
+                    }
+                    if resize
+                        && let Err(e) = set_receive_buffer_size(
+                            &SockRef::from(&leg.socket),
+                            config.receive_buffer_size,
+                        )
+                    {
+                        warn!(
+                            "Could not change the receive buffer of receiver '{}' on {} leg: {e}",
+                            self.id, leg.leg
+                        );
                     }
                 }
             }
@@ -1154,6 +1183,7 @@ mod test {
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
             rtcp: false,
+            receive_buffer_size: crate::socket::DEFAULT_RECEIVE_BUFFER_SIZE,
         };
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -1385,6 +1415,7 @@ mod test {
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
             rtcp: false,
+            receive_buffer_size: crate::socket::DEFAULT_RECEIVE_BUFFER_SIZE,
         };
 
         let mut clock = Clock::System(UnixMediaClock::system_clock(48_000));
@@ -1523,6 +1554,7 @@ mod test {
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
             rtcp: false,
+            receive_buffer_size: crate::socket::DEFAULT_RECEIVE_BUFFER_SIZE,
         };
         // what the reading side holds on to
         let reader_config = config.clone();
@@ -1653,6 +1685,7 @@ mod test {
             link_offset: "4".parse().expect("valid link offset"),
             delay_calculation_interval: None,
             rtcp: false,
+            receive_buffer_size: crate::socket::DEFAULT_RECEIVE_BUFFER_SIZE,
         };
         // opening both legs needs both interfaces
         assert!(matches!(
