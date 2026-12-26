@@ -26,9 +26,9 @@
 
 use crate::{
     aliases::{AliasCard, LINK, generate, linked, without_card, write_atomically},
-    channel_names::NamesFile,
+    channel_names::{Interruptible, NamesFile},
     config::{AlsaOptions, SEND_DELAY_TICKS, TICK_MICROS, Timing},
-    kernel::{Card, CardConfig, Direction, StreamStatus},
+    kernel::{Card, CardConfig, Direction, StreamState, StreamStatus},
 };
 use aes67_rs::{
     formats::Frames,
@@ -96,7 +96,7 @@ impl Backend for AlsaBackend {
         );
         let tick_frames = timing.tick_frames(sample_rate);
         // WirePlumber reads the names as soon as the card appears
-        let names_file = NamesFile::write(device, &monitor.channel_names().borrow());
+        let mut names_file = NamesFile::create(device, &monitor.channel_names().borrow());
         let card = Card::create(&CardConfig {
             id: self.options.card_id.clone(),
             name: self.options.card_name.clone(),
@@ -164,14 +164,18 @@ impl Backend for AlsaBackend {
             .spawn("alsa_device", move |s| async move {
                 let mut groups = monitor.groups();
                 let mut names = monitor.channel_names();
-                let mut publisher = Publisher::new(monitor, report, sample_rate);
+                let mut apply_names = monitor.apply_channel_names();
+                let mut publisher = Publisher::new(monitor.clone(), report, sample_rate);
+                let mut names_outdated = false;
                 let mut report_interval = interval(REPORT_INTERVAL);
                 if let Some(aliases) = &aliases {
                     aliases.write(&groups.borrow_and_update(), &names.borrow_and_update());
                 }
                 loop {
+                    let mut apply = false;
                     select! {
                         _ = report_interval.tick() => publisher.publish().await,
+                        Ok(()) = apply_names.changed() => apply = true,
                         Ok(()) = groups.changed() => if let Some(aliases) = &aliases {
                             aliases.write(&groups.borrow_and_update(), &names.borrow());
                         },
@@ -179,6 +183,18 @@ impl Backend for AlsaBackend {
                             aliases.write(&groups.borrow(), &names.borrow_and_update());
                         },
                         _ = s.shutdown_requested() => break,
+                    }
+                    if let Some(file) = &mut names_file {
+                        // interrupting a direction that no application has open does no harm
+                        let interruptible = Interruptible {
+                            inputs: apply || publisher.is_closed(Direction::Capture),
+                            outputs: apply || publisher.is_closed(Direction::Playback),
+                        };
+                        let outdated = file.update(&names.borrow(), interruptible);
+                        if outdated != names_outdated {
+                            names_outdated = outdated;
+                            monitor.channel_names_outdated(outdated).await;
+                        }
                     }
                 }
                 if let Some(aliases) = &aliases {
@@ -303,6 +319,8 @@ struct Publisher {
     streams: [Option<DeviceStream>; 2],
     timing: DeviceTiming,
     late_frames_to_micros: f64,
+    /// by direction
+    closed: [bool; 2],
 }
 
 impl Publisher {
@@ -313,7 +331,13 @@ impl Publisher {
             streams: [None, None],
             timing: DeviceTiming::default(),
             late_frames_to_micros: 1_000_000.0 / sample_rate as f64,
+            closed: [false; 2],
         }
+    }
+
+    /// Whether no application had the direction open at the last report.
+    fn is_closed(&self, direction: Direction) -> bool {
+        self.closed[direction as usize]
     }
 
     async fn publish(&mut self) {
@@ -332,6 +356,7 @@ impl Publisher {
             let Some(status) = status[*direction as usize] else {
                 continue;
             };
+            self.closed[*direction as usize] = matches!(status.state, StreamState::Closed);
             let previous = &mut self.streams[i];
             let mut stream = previous.clone().unwrap_or_default();
             stream.state = status.state.name().to_owned();

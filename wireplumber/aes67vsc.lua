@@ -5,15 +5,20 @@
 -- the Pro Audio profile does: every channel is passed through as it is. Patched channels are named
 -- after the AES67 streams, e.g. "1 Laptop - Left", the others are just "2" etc.
 --
--- The virtual sound card writes the names to a file right before it creates the card. PipeWire applies
--- them when it opens the card, so later changes show when the virtual sound card is started again.
+-- The virtual sound card writes the names to a file right before it creates the card. PipeWire only
+-- applies them when it opens the card, so when the names of a direction change in the file, its node is
+-- replaced. That interrupts audio, so the virtual sound card only changes them when nothing uses the
+-- direction or when the user asks for it.
 -- Installed to /usr/local/share/wireplumber/scripts/ by install-alsa.sh.
 
 local log = Log.open_topic ("s-aes67vsc")
 
 local CARD_PATTERN = "_sys_devices_virtual_misc_aes67vsc_card"
 
--- the nodes of each card, by the monitor's object ID
+-- how often the names file is checked for changes
+local CHECK_INTERVAL_MS = 1000
+
+-- the cards by the monitor's object ID: their properties, and the node and names of each direction
 local cards = {}
 
 -- the names file of the service, or that of an instance run by this user; only one of them runs
@@ -41,8 +46,7 @@ local function readNames ()
       log:warning ("Could not read " .. path .. ": " .. tostring (names))
     end
   end
-  log:notice ("No channel names found")
-  return {}
+  return nil
 end
 
 local function createNode (props, name, stream, names)
@@ -102,6 +106,48 @@ local function createNode (props, name, stream, names)
   return node
 end
 
+local function destroyNode (node)
+  -- a node that is still being created has no global object yet
+  pcall (function () node:request_destroy () end)
+end
+
+local function sameNames (a, b)
+  return table.concat (a or {}, "\n") == table.concat (b or {}, "\n")
+end
+
+local function updateNames (card, stream, names)
+  local current = card[stream]
+  if names and not sameNames (current.names, names) then
+    log:info ("Channel names changed, replacing the " .. stream .. " node of " .. card.name)
+    destroyNode (current.node)
+    card[stream] = { node = createNode (card.props, card.name, stream, names), names = names }
+  end
+end
+
+-- check the names file for changes for as long as there are cards
+local watching = false
+local function watchNames ()
+  if watching then
+    return
+  end
+  watching = true
+  Core.timeout_add (CHECK_INTERVAL_MS, function ()
+    if next (cards) == nil then
+      watching = false
+      return false
+    end
+    -- the file is gone while the virtual sound card stops
+    local names = readNames ()
+    if names then
+      for _, card in pairs (cards) do
+        updateNames (card, "playback", names.outputs)
+        updateNames (card, "capture", names.inputs)
+      end
+    end
+    return true
+  end)
+end
+
 -- global, so that it outlives this chunk
 aes67vsc_monitor = SpaDevice ("api.alsa.enum.udev", {})
 if not aes67vsc_monitor then
@@ -116,18 +162,26 @@ aes67vsc_monitor:connect ("create-object", function (_, id, _, _, props)
     return
   end
   local names = readNames ()
+  if not names then
+    log:notice ("No channel names found")
+    names = {}
+  end
   cards[id] = {
-    createNode (props, name, "playback", names.outputs),
-    createNode (props, name, "capture", names.inputs),
+    props = props,
+    name = name,
+    playback = { node = createNode (props, name, "playback", names.outputs), names = names.outputs },
+    capture = { node = createNode (props, name, "capture", names.inputs), names = names.inputs },
   }
+  watchNames ()
 end)
 
 aes67vsc_monitor:connect ("object-removed", function (_, id)
-  for _, node in ipairs (cards[id] or {}) do
-    -- a node that is still being created has no global object yet
-    pcall (function () node:request_destroy () end)
+  local card = cards[id]
+  if card then
+    destroyNode (card.playback.node)
+    destroyNode (card.capture.node)
+    cards[id] = nil
   end
-  cards[id] = nil
 end)
 
 aes67vsc_monitor:activate (Feature.SpaDevice.ENABLED)

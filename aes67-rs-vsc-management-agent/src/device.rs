@@ -22,6 +22,8 @@
 //! - `streams/playback`, `streams/capture`: [`DeviceStream`], for devices that applications open
 //!   (playback carries audio to the network, capture from it)
 //! - `timing`: [`DeviceTiming`], for devices that are driven by the virtual sound card's own cycles
+//! - `channelNamesOutdated`: whether applications see outdated channel names until told otherwise, see
+//!   [`DeviceMonitor::apply_channel_names`]
 //! - `groups`: the [`ChannelGroups`] in effect, published by the management agent
 //!
 //! Everything below `<app>/device` is removed when the device is closed.
@@ -99,6 +101,7 @@ pub struct DeviceMonitor {
     app_id: String,
     groups: watch::Receiver<ChannelGroups>,
     channel_names: watch::Receiver<ChannelNames>,
+    apply_channel_names: watch::Receiver<()>,
 }
 
 impl DeviceMonitor {
@@ -107,12 +110,14 @@ impl DeviceMonitor {
         app_id: String,
         groups: watch::Receiver<ChannelGroups>,
         channel_names: watch::Receiver<ChannelNames>,
+        apply_channel_names: watch::Receiver<()>,
     ) -> Self {
         Self {
             wb,
             app_id,
             groups,
             channel_names,
+            apply_channel_names,
         }
     }
 
@@ -124,6 +129,22 @@ impl DeviceMonitor {
     /// The names of the patched device channels, which change while the device is open.
     pub fn channel_names(&self) -> watch::Receiver<ChannelNames> {
         self.channel_names.clone()
+    }
+
+    /// Changes when the user asks for the current channel names to be applied even though that interrupts
+    /// audio. Only of interest to devices that can't always apply them right away, which tell with
+    /// [`channel_names_outdated`](Self::channel_names_outdated).
+    pub fn apply_channel_names(&self) -> watch::Receiver<()> {
+        self.apply_channel_names.clone()
+    }
+
+    /// Whether applying the current channel names has to wait for the user, as it interrupts audio.
+    pub async fn channel_names_outdated(&self, outdated: bool) {
+        self.publish(
+            topic!(self.app_id, "device", "channelNamesOutdated"),
+            &outdated,
+        )
+        .await;
     }
 
     pub async fn info(&self, info: &DeviceInfo) {

@@ -221,3 +221,13 @@ pub(crate) async fn vsc_device_groups(
         .log_error("Failed to set the channel groups")?;
     Ok(())
 }
+
+/// Has the audio device apply the current channel names even though that interrupts audio.
+pub(crate) async fn vsc_device_channel_names(
+    State(api): State<ManagementAgentApi>,
+) -> ManagementAgentResult<()> {
+    api.apply_channel_names()
+        .await
+        .log_error("Failed to apply the channel names")?;
+    Ok(())
+}

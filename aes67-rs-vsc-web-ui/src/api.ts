@@ -152,3 +152,8 @@ export async function setChannelGroups(
 ): Promise<void> {
   await post("/api/v1/vsc/device/groups", { groups });
 }
+
+/** Shows applications the current channel names, which briefly interrupts their audio. */
+export async function applyChannelNames(): Promise<void> {
+  await post("/api/v1/vsc/device/channel-names/apply");
+}

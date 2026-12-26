@@ -16,6 +16,7 @@ import Indicator from "./components/Indicator";
 import { useNavigate } from "@solidjs/router";
 import { AddReceiverButton, AddSenderButton } from "./components/AddStream";
 import Notifications from "./components/Notifications";
+import ChannelNamesBanner from "./components/ChannelNamesBanner";
 
 // loaded on demand: it contains the licence texts of the web UI's libraries
 const About = lazy(() => import("./components/About/About"));
@@ -89,6 +90,7 @@ export default function App(props: { page: Page; streamId?: string }) {
           <ThemeToggle />
         </div>
       </div>
+      <ChannelNamesBanner />
       <div class="tab">
         <Suspense fallback={<div class="loader">Loading...</div>}>
           <Switch>

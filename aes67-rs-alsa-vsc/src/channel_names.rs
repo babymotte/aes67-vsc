@@ -19,15 +19,19 @@
 //!
 //! ALSA has no names for the channels of a card, but PipeWire names its ports after them if it is told
 //! to when it opens the card. That is done by the WirePlumber script `aes67vsc.lua` of this repository,
-//! which reads the names from the file written here. The names are those from when the card was created:
-//! PipeWire would have to close and open the card again to change them.
+//! which reads the names from the file written here.
+//!
+//! PipeWire can't rename the ports of a card while it has the card open. The script therefore watches the
+//! file and has PipeWire open a direction of the card again when its names change, which interrupts the
+//! audio of whatever uses it and drops its connections. So the file only gets new names for a direction
+//! while no application has it open, or when the user asks for it.
 
 use crate::aliases::write_atomically;
 use aes67_rs_vsc_management_agent::{
     names::{ChannelNames, numbered},
     routing::DeviceConfig,
 };
-use serde_json::json;
+use serde::Serialize;
 use std::{collections::BTreeMap, env, fs, path::PathBuf};
 use tracing::{debug, info, warn};
 
@@ -35,31 +39,97 @@ use tracing::{debug, info, warn};
 /// instance). The script knows both.
 const DIR: &str = "aes67-alsa-vsc";
 
+/// The port names of one direction, by device channel.
+type PortNames = Vec<String>;
+
 /// The names file, which is removed when this is dropped.
 pub struct NamesFile {
     path: PathBuf,
+    device: DeviceConfig,
+    written: Names,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Names {
+    inputs: PortNames,
+    outputs: PortNames,
+}
+
+/// Which directions of the card may be interrupted.
+#[derive(Debug, Clone, Copy)]
+pub struct Interruptible {
+    pub inputs: bool,
+    pub outputs: bool,
 }
 
 impl NamesFile {
     /// Write the names for the card that is about to be created.
-    pub fn write(device: DeviceConfig, names: &ChannelNames) -> Option<Self> {
+    pub fn create(device: DeviceConfig, names: &ChannelNames) -> Option<Self> {
         let Some(dir) = dir() else {
             debug!("No runtime directory, PipeWire gets no channel names.");
             return None;
         };
-        let path = dir.join("channel-names.json");
-        match write_atomically(&path, &content(device, names)) {
+        let file = Self {
+            path: dir.join("channel-names.json"),
+            device,
+            written: Names::new(device, names),
+        };
+        file.write(&file.written).then_some(file)
+    }
+
+    /// Write the names of the directions that may be interrupted, if they changed. Returns whether any
+    /// names in the file are outdated afterwards.
+    pub fn update(&mut self, names: &ChannelNames, interruptible: Interruptible) -> bool {
+        let current = Names::new(self.device, names);
+        let next = self.written.updated(&current, interruptible);
+        if next != self.written && self.write(&next) {
+            self.written = next;
+        }
+        self.written != current
+    }
+
+    fn write(&self, names: &Names) -> bool {
+        let written = serde_json::to_string(names)
+            .map_err(std::io::Error::from)
+            .and_then(|content| write_atomically(&self.path, &content));
+        match written {
             Ok(()) => {
-                info!("Channel names for PipeWire written to {}.", path.display());
-                Some(Self { path })
+                info!(
+                    "Channel names for PipeWire written to {}.",
+                    self.path.display()
+                );
+                true
             }
             Err(e) => {
                 warn!(
                     "Could not write the channel names for PipeWire to {}: {e}",
-                    path.display()
+                    self.path.display()
                 );
-                None
+                false
             }
+        }
+    }
+}
+
+impl Names {
+    fn new(device: DeviceConfig, names: &ChannelNames) -> Self {
+        let list = |channels: usize, names: &BTreeMap<usize, String>| {
+            (0..channels)
+                .map(|channel| numbered(channel, names.get(&channel)))
+                .collect()
+        };
+        Self {
+            inputs: list(device.inputs, &names.inputs),
+            outputs: list(device.outputs, &names.outputs),
+        }
+    }
+
+    fn updated(&self, current: &Self, interruptible: Interruptible) -> Self {
+        let pick =
+            |may: bool, new: &PortNames, old: &PortNames| if may { new } else { old }.clone();
+        Self {
+            inputs: pick(interruptible.inputs, &current.inputs, &self.inputs),
+            outputs: pick(interruptible.outputs, &current.outputs, &self.outputs),
         }
     }
 }
@@ -79,23 +149,10 @@ fn dir() -> Option<PathBuf> {
         .or_else(|| env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join(DIR)))
 }
 
-/// One name per device channel, which the script makes the whole port name.
-fn content(device: DeviceConfig, names: &ChannelNames) -> String {
-    let list = |channels: usize, names: &BTreeMap<usize, String>| {
-        (0..channels)
-            .map(|channel| numbered(channel, names.get(&channel)))
-            .collect::<Vec<_>>()
-    };
-    json!({
-        "inputs": list(device.inputs, &names.inputs),
-        "outputs": list(device.outputs, &names.outputs),
-    })
-    .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn has_one_name_per_channel() {
@@ -107,7 +164,7 @@ mod tests {
             inputs: 3,
             outputs: 2,
         };
-        let content: serde_json::Value = serde_json::from_str(&content(device, &names)).unwrap();
+        let content = serde_json::to_value(Names::new(device, &names)).unwrap();
         assert_eq!(
             content,
             json!({
@@ -115,5 +172,48 @@ mod tests {
                 "outputs": ["1 Laptop - Left", "2"],
             })
         );
+    }
+
+    #[test]
+    fn directions_in_use_keep_their_names_until_they_may_be_interrupted() {
+        let device = DeviceConfig {
+            inputs: 1,
+            outputs: 1,
+        };
+        let names = |name: &str| ChannelNames {
+            inputs: BTreeMap::from([(0, name.to_owned())]),
+            outputs: BTreeMap::from([(0, name.to_owned())]),
+        };
+        let dir = env::temp_dir().join(format!("aes67vsc-names-{}", std::process::id()));
+        let mut file = NamesFile {
+            path: dir.join("channel-names.json"),
+            device,
+            written: Names::new(device, &names("old")),
+        };
+        let content = |file: &NamesFile| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap()
+        };
+        let interruptible = |inputs, outputs| Interruptible { inputs, outputs };
+
+        assert!(!file.update(&names("old"), interruptible(true, true)));
+        assert!(!file.path.exists(), "written without a change");
+        assert!(file.update(&names("new"), interruptible(false, false)));
+        assert!(!file.path.exists(), "written while in use");
+        assert!(file.update(&names("new"), interruptible(true, false)));
+        assert_eq!(
+            content(&file),
+            json!({ "inputs": ["1 new"], "outputs": ["1 old"] })
+        );
+        // changed back: nothing left to apply for the outputs
+        assert!(file.update(&names("old"), interruptible(false, false)));
+        assert!(!file.update(&names("new"), interruptible(true, true)));
+        assert_eq!(
+            content(&file),
+            json!({ "inputs": ["1 new"], "outputs": ["1 new"] })
+        );
+        assert!(!file.update(&names("new"), interruptible(false, false)));
+
+        drop(file);
+        fs::remove_dir(&dir).unwrap();
     }
 }

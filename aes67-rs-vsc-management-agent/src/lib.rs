@@ -37,10 +37,10 @@ use crate::{
     groups::ChannelGroups,
     names::ChannelNames,
     rest::{
-        about, app_name, license_texts, refresh_netinfs, std_licenses, vsc_device_groups,
-        vsc_routing_input, vsc_routing_sender, vsc_rx_config_create, vsc_rx_create, vsc_rx_delete,
-        vsc_rx_update, vsc_start, vsc_stop, vsc_tx_config_create, vsc_tx_create, vsc_tx_delete,
-        vsc_tx_update,
+        about, app_name, license_texts, refresh_netinfs, std_licenses, vsc_device_channel_names,
+        vsc_device_groups, vsc_routing_input, vsc_routing_sender, vsc_rx_config_create,
+        vsc_rx_create, vsc_rx_delete, vsc_rx_update, vsc_start, vsc_stop, vsc_tx_config_create,
+        vsc_tx_create, vsc_tx_delete, vsc_tx_update,
     },
     routing::{DeviceConfig, ReceiverChannel, Routing},
 };
@@ -135,6 +135,7 @@ enum VscApiMessage {
         Option<ChannelGroups>,
         oneshot::Sender<ManagementAgentResult<()>>,
     ),
+    ApplyChannelNames(oneshot::Sender<ManagementAgentResult<()>>),
     NmosActivateSender(
         SessionId,
         SenderSetup,
@@ -395,6 +396,15 @@ impl ManagementAgentApi {
         rx.await?
     }
 
+    /// Have the audio device apply the current channel names even though that interrupts audio.
+    pub async fn apply_channel_names(&self) -> ManagementAgentResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.api_tx
+            .send(VscApiMessage::ApplyChannelNames(tx))
+            .await?;
+        rx.await?
+    }
+
     /// Patch a sender channel to a device output, or unpatch it.
     pub async fn set_sender_output(
         &self,
@@ -443,6 +453,8 @@ struct VscApiActor<IOH: IoHandler> {
     groups_tx: watch::Sender<ChannelGroups>,
     /// The names of the device channels, for the audio device
     channel_names: watch::Sender<ChannelNames>,
+    /// Tells the audio device to apply the names even though that interrupts audio
+    apply_channel_names: watch::Sender<()>,
     /// The session descriptions of the announced senders
     announced: BTreeMap<SessionId, String>,
     /// The announced senders with a secondary leg
@@ -617,6 +629,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             groups: None,
             groups_tx: watch::Sender::new(ChannelGroups::default()),
             channel_names,
+            apply_channel_names: watch::Sender::new(()),
             announced: BTreeMap::new(),
             redundant_announced: BTreeSet::new(),
             nmos_runtime,
@@ -738,6 +751,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             }
             VscApiMessage::SetSenderOutput(sender, channel, output, tx) => {
                 let _ = tx.send(self.set_sender_output(sender, channel, output).await);
+            }
+            VscApiMessage::ApplyChannelNames(tx) => {
+                let _ = tx.send(self.apply_channel_names().await);
             }
             VscApiMessage::SetGroups(groups, tx) => {
                 let _ = tx.send(self.set_groups(groups).await);
@@ -1478,6 +1494,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             self.app_id.clone(),
             self.groups_tx.subscribe(),
             self.channel_names.subscribe(),
+            self.apply_channel_names.subscribe(),
         )
     }
 
@@ -1518,6 +1535,15 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         }
         self.groups = groups;
         self.publish_groups().await;
+        Ok(())
+    }
+
+    async fn apply_channel_names(&mut self) -> ManagementAgentResult<()> {
+        if self.vsc_api.is_none() {
+            return Err(VscApiError::NotRunning.into());
+        }
+        names::refresh(&self.wb, &self.app_id, &self.channel_names).await;
+        self.apply_channel_names.send_replace(());
         Ok(())
     }
 
@@ -2411,6 +2437,10 @@ async fn run_rest_api(
         .route(
             "/api/v1/vsc/device/groups",
             post(vsc_device_groups).with_state(api.clone()),
+        )
+        .route(
+            "/api/v1/vsc/device/channel-names/apply",
+            post(vsc_device_channel_names).with_state(api.clone()),
         );
     // the NMOS APIs below /x-nmos, ahead of the web UI, which serves every other path
     let app = match nmos {
