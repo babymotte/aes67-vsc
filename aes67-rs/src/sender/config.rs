@@ -21,6 +21,7 @@ use crate::{
         SessionId, SessionVersion,
     },
     legs::Legs,
+    socket::DEFAULT_MULTICAST_TTL,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -36,6 +37,9 @@ pub struct PartialSenderConfig {
     pub packet_time: Option<MilliSeconds>,
     pub version: Option<SessionVersion>,
     pub rtcp: Option<bool>,
+    /// See [`SenderConfig::multicast_ttl`].
+    #[serde(default)]
+    pub multicast_ttl: Option<u8>,
 }
 
 impl Default for PartialSenderConfig {
@@ -57,6 +61,7 @@ impl Default for PartialSenderConfig {
             packet_time: Some(1.0),
             version: Some(1),
             rtcp: Some(true),
+            multicast_ttl: None,
         }
     }
 }
@@ -74,6 +79,14 @@ pub struct SenderConfig {
     /// Whether to take part in RTCP: send sender reports and collect the receivers' reports.
     #[serde(default)]
     pub rtcp: bool,
+    /// The TTL (IPv4) or hop limit (IPv6) of the stream's multicast packets, also announced in its
+    /// session description.
+    #[serde(default = "default_multicast_ttl")]
+    pub multicast_ttl: u8,
+}
+
+fn default_multicast_ttl() -> u8 {
+    DEFAULT_MULTICAST_TTL
 }
 
 /// Where one leg of a stream is sent to.

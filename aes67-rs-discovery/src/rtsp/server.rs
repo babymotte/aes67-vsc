@@ -50,8 +50,6 @@ pub type Sessions = HashMap<u64, SessionInfo>;
 
 /// The methods the server supports.
 const PUBLIC: &str = "OPTIONS, DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN, GET_PARAMETER";
-/// The TTL of multicast streams, as in their session descriptions.
-const MULTICAST_TTL: u8 = 32;
 /// How long an RTSP session lasts without requests, as told to clients; nothing happens when it ends.
 const SESSION_TIMEOUT_SECS: u32 = 60;
 
@@ -233,16 +231,16 @@ fn respond(
         "SETUP" => {
             let leg = parse_request_path(uri).and_then(|(path, track)| {
                 // without a track: the first one, as for a session with a single stream
-                find(sessions, &path)?
-                    .legs
+                let info = find(sessions, &path)?;
+                info.legs
                     .iter()
                     .nth(track.unwrap_or(0))
-                    .map(|(_, leg)| leg.clone())
+                    .map(|(_, leg)| (leg.clone(), info.multicast_ttl))
             });
-            let Some(leg) = leg else {
+            let Some((leg, ttl)) = leg else {
                 return (Message::response(404, "Not Found", cseq), None);
             };
-            let Some(transport) = multicast_transport(&leg) else {
+            let Some(transport) = multicast_transport(&leg, ttl) else {
                 return (Message::response(461, "Unsupported Transport", cseq), None);
             };
             let id = rtsp_session.get_or_insert_with(new_session_id).clone();
@@ -288,8 +286,9 @@ fn served_sdp(info: &SessionInfo) -> String {
     sd.marshal()
 }
 
-/// The `Transport` of a leg sent to a multicast group (RFC 2326), `None` for a unicast leg.
-fn multicast_transport(leg: &SessionLeg) -> Option<String> {
+/// The `Transport` of a leg sent to a multicast group with the session's TTL (RFC 2326), `None` for a
+/// unicast leg.
+fn multicast_transport(leg: &SessionLeg, ttl: u8) -> Option<String> {
     if !leg.destination_ip.is_multicast() {
         return None;
     }
@@ -298,7 +297,7 @@ fn multicast_transport(leg: &SessionLeg) -> Option<String> {
         .rtcp_port
         .unwrap_or_else(|| aes67_rs::rtcp::rtcp_port(rtp));
     let ttl = match leg.destination_ip {
-        IpAddr::V4(_) => format!(";ttl={MULTICAST_TTL}"),
+        IpAddr::V4(_) => format!(";ttl={ttl}"),
         IpAddr::V6(_) => String::new(),
     };
     Some(format!(
@@ -361,6 +360,7 @@ mod test {
             rtp_offset: 0,
             payload_type: 98,
             rtcp: Some(true),
+            multicast_ttl: aes67_rs::socket::DEFAULT_MULTICAST_TTL,
         }
     }
 
@@ -395,6 +395,18 @@ mod test {
 
     fn url(port: u16, path: &str) -> RtspUrl {
         RtspUrl::new("127.0.0.1", port, path)
+    }
+
+    #[test]
+    fn the_transport_carries_the_ttl_of_the_session() {
+        let info = session(1, 1, "a");
+        let leg = &info.legs.primary;
+        assert_eq!(
+            multicast_transport(leg, 7).as_deref(),
+            Some(
+                "RTP/AVP;multicast;destination=239.69.1.1;source=192.168.1.10;port=5004-5005;ttl=7"
+            )
+        );
     }
 
     #[tokio::test]

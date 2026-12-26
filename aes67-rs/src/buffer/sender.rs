@@ -379,6 +379,7 @@ mod test {
             payload_type: 98,
             channel_labels: vec!["Left".to_owned(), "Right".to_owned()],
             rtcp: false,
+            multicast_ttl: crate::socket::DEFAULT_MULTICAST_TTL,
         }
     }
 

@@ -24,6 +24,7 @@ use aes67_rs::{
     legs::{Leg, Legs},
     receiver::config::{PartialReceiverConfig, ReceiverConfig, ReceiverLeg},
     sender::config::{PartialSenderConfig, SenderConfig, SenderLeg},
+    socket::DEFAULT_MULTICAST_TTL,
 };
 use serde::de::DeserializeOwned;
 use std::net::SocketAddr;
@@ -114,6 +115,14 @@ impl<'a> ConfigStore<'a> {
                 .set_async(topic!(self.app_id, "config", "tx", id, "rtcp"), rtcp)
                 .await?;
         }
+        if let Some(multicast_ttl) = config.multicast_ttl {
+            self.wb
+                .set_async(
+                    topic!(self.app_id, "config", "tx", id, "multicastTtl"),
+                    multicast_ttl,
+                )
+                .await?;
+        }
         Ok(())
     }
 
@@ -185,6 +194,11 @@ impl<'a> ConfigStore<'a> {
             .get(topic!(self.app_id, "config", "tx", id, "rtcp"))
             .await?
             .unwrap_or(false);
+        let multicast_ttl = self
+            .wb
+            .get(topic!(self.app_id, "config", "tx", id, "multicastTtl"))
+            .await?
+            .unwrap_or(DEFAULT_MULTICAST_TTL);
 
         Ok(SenderConfig {
             id,
@@ -195,6 +209,7 @@ impl<'a> ConfigStore<'a> {
             channel_labels,
             packet_time,
             rtcp,
+            multicast_ttl,
         })
     }
 

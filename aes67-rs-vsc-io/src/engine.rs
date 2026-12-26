@@ -531,6 +531,7 @@ mod test {
             payload_type: 98,
             channel_labels: vec!["L".to_owned(), "R".to_owned()],
             rtcp: false,
+            multicast_ttl: aes67_rs::socket::DEFAULT_MULTICAST_TTL,
         };
         let (producer, consumer) = sender_buffer_channel(config.clone(), 5);
         let (api_tx, _) = mpsc::channel(1);
