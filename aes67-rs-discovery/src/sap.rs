@@ -22,11 +22,21 @@ use crate::{
 use aes67_rs::legs::Leg;
 use aes67_rs_sdp::SdpWrapper;
 use sap_rs::{Event, Sap, SapConfig};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::select;
 use tosub::Subsystem;
 use tracing::{debug, info};
 use worterbuch_client::{Value, Worterbuch, topic};
+
+/// The longest time between two announcements of a session announced with the SAP configuration used
+/// here. Once SAP has listened this long, every session announced on the network has been seen at least
+/// once.
+pub fn max_announcement_interval() -> Duration {
+    let config = SapConfig::default();
+    config
+        .announcement_interval
+        .mul_f64(1.0 + config.announcement_jitter)
+}
 
 /// SAP on one of the audio network interfaces: announces sessions and stores the ones it discovers.
 pub struct SapLeg {
@@ -156,4 +166,17 @@ async fn process_event(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn max_announcement_interval_covers_the_jitter() {
+        let config = SapConfig::default();
+        let max = max_announcement_interval();
+        assert!(max > config.announcement_interval);
+        assert!(max < config.announcement_interval * 2);
+    }
 }
