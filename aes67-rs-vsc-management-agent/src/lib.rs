@@ -103,10 +103,6 @@ const ADDRESS_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// announce via SAP.
 const ADDRESS_CONFLICT_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Extra time to wait after SAP has listened for one announcement interval, until what was discovered is
-/// published as a session.
-const SAP_SETTLE_MARGIN: Duration = Duration::from_secs(1);
-
 enum VscApiMessage {
     StartVsc(oneshot::Sender<ManagementAgentResult<()>>),
     StopVsc(oneshot::Sender<ManagementAgentResult<()>>),
@@ -431,8 +427,6 @@ struct VscApiActor<IOH: IoHandler> {
     redundant_announced: BTreeSet<SessionId>,
     /// What the NMOS node needs to know about the running virtual sound card
     nmos_runtime: watch::Sender<NmosRuntime>,
-    /// Since when SAP discovery has been listening, while the virtual sound card runs
-    sap_listening_since: Option<Instant>,
     /// Running senders whose multicast address another sender announces via SAP, as last reported
     address_conflicts: BTreeMap<SessionId, Vec<AddressConflict>>,
 }
@@ -602,7 +596,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             announced: BTreeMap::new(),
             redundant_announced: BTreeSet::new(),
             nmos_runtime,
-            sap_listening_since: None,
             address_conflicts: BTreeMap::new(),
         }
     }
@@ -817,7 +810,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         if let Err(e) = self.start_vsc_in(&subsys, config).await {
             // undo what has been started so far
             self.discovery.stop_sap_discovery().await;
-            self.sap_listening_since = None;
             subsys.request_local_shutdown();
             subsys.join().await.ok();
             self.ptp_status = None;
@@ -876,7 +868,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         self.discovery
             .start_sap_discovery(config.audio.nic.clone())
             .await?;
-        self.sap_listening_since = Some(Instant::now());
 
         let vsc_api = VirtualSoundCardApi::new(
             name,
@@ -1019,7 +1010,6 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             warn!("Could not stop the virtual sound card: {e}");
         }
         self.discovery.stop_sap_discovery().await;
-        self.sap_listening_since = None;
         // whatever else ran for the virtual sound card, e.g. the clock
         session.subsys.request_local_shutdown();
         session.subsys.join().await.ok();
@@ -1231,20 +1221,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     async fn do_create_sender_config(&self) -> ManagementAgentResult<SessionId> {
         let id = self.next_id(true);
 
-        // right after SAP started, the other senders on the network have not been announced yet, so their
-        // multicast addresses would look free
-        if let Some(since) = self.sap_listening_since {
-            let settle = aes67_rs_discovery::sap::max_announcement_interval() + SAP_SETTLE_MARGIN;
-            let wait = settle.saturating_sub(since.elapsed());
-            if !wait.is_zero() {
-                info!(
-                    "Waiting {} ms for the SAP announcements of other senders before picking a multicast address …",
-                    wait.as_millis()
-                );
-                tokio::time::sleep(wait).await;
-            }
-        }
-
+        // Right after SAP started, other senders on the network may not have been announced yet, so their
+        // multicast addresses look free. Waiting for their announcements here would block the agent, so
+        // a sender that ends up on an address someone else uses is reported by check_address_conflicts.
         let mut config = PartialSenderConfig::default();
 
         let port = config

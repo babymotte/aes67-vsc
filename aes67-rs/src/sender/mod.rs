@@ -264,8 +264,8 @@ impl SenderUpdater {
         check_restartless_change(&self.config, &config)?;
         check_packet_size(&config)?;
 
-        let legs_changed = config.legs != self.config.legs;
-        let legs = if sockets_change(&self.config, &config) {
+        let sockets_changed = sockets_change(&self.config, &config);
+        let legs = if sockets_changed {
             Some(open_legs(&config, self.nics.clone(), self.dscp)?)
         } else {
             None
@@ -289,7 +289,8 @@ impl SenderUpdater {
             .await
             .map_err(|_| SenderInternalError::SenderStopped)?;
 
-        let restart_rtcp = config.rtcp != self.config.rtcp || (config.rtcp && legs_changed);
+        // RTCP sockets use the same destinations and multicast TTL as the stream's
+        let restart_rtcp = config.rtcp != self.config.rtcp || (config.rtcp && sockets_changed);
         self.config = config;
         if restart_rtcp {
             self.restart_rtcp(s).await;
@@ -353,10 +354,11 @@ fn open_rtcp_legs(
     config: &SenderConfig,
     nics: Legs<NetworkInterface>,
 ) -> SenderInternalResult<Legs<RtcpLeg>> {
-    let primary = RtcpLeg::for_sender(Leg::Primary, config.legs.primary.target, nics.primary)?;
+    let ttl = config.multicast_ttl;
+    let primary = RtcpLeg::for_sender(Leg::Primary, config.legs.primary.target, nics.primary, ttl)?;
     let secondary = match (config.legs.secondary, nics.secondary) {
         (None, _) => None,
-        (Some(leg), Some(nic)) => Some(RtcpLeg::for_sender(Leg::Secondary, leg.target, nic)?),
+        (Some(leg), Some(nic)) => Some(RtcpLeg::for_sender(Leg::Secondary, leg.target, nic, ttl)?),
         (Some(_), None) => return Err(ConfigError::NoSecondaryNic.into()),
     };
     Ok(Legs { primary, secondary })

@@ -176,10 +176,11 @@ pub fn create_tx_socket_with_ttl(
 
 /// Create a non-blocking socket for RTCP on `iface`, bound to `bind`: a multicast group (which is joined),
 /// a local unicast address or the unspecified address. Multicast sent through the socket leaves through
-/// `iface`.
+/// `iface` with the given TTL (IPv4) or hop limit (IPv6).
 pub(crate) fn create_rtcp_socket(
     bind: SocketAddr,
     iface: NetworkInterface,
+    multicast_ttl: u8,
 ) -> ConfigResult<UdpSocket> {
     let index = iface.index;
     let socket = match bind {
@@ -194,6 +195,7 @@ pub(crate) fn create_rtcp_socket(
                 create_ipv4_rx_socket(*addr.ip(), iface, addr.port())?
             };
             set_multicast_if_by_index_v4(&socket, index)?;
+            socket.set_multicast_ttl_v4(multicast_ttl.into())?;
             socket
         }
         SocketAddr::V6(addr) => {
@@ -207,6 +209,7 @@ pub(crate) fn create_rtcp_socket(
                 create_ipv6_rx_socket(*addr.ip(), iface, addr.port())?
             };
             socket.set_multicast_if_v6(index)?;
+            socket.set_multicast_hops_v6(multicast_ttl.into())?;
             socket
         }
     };
@@ -622,6 +625,19 @@ mod test {
 
         let socket =
             create_tx_socket_with_ttl(v6, loopback(), Dscp::default(), 7).expect("socket created");
+        assert_eq!(SockRef::from(&socket).multicast_hops_v6().expect("hops"), 7);
+    }
+
+    #[test]
+    fn rtcp_socket_uses_the_multicast_ttl() {
+        // unspecified addresses: no multicast group needs to be joined on the loopback interface
+        let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+
+        let socket = create_rtcp_socket(v4, loopback(), 5).expect("socket created");
+        assert_eq!(SockRef::from(&socket).multicast_ttl_v4().expect("ttl"), 5);
+
+        let socket = create_rtcp_socket(v6, loopback(), 7).expect("socket created");
         assert_eq!(SockRef::from(&socket).multicast_hops_v6().expect("hops"), 7);
     }
 

@@ -35,7 +35,7 @@ use crate::{
         packet::{ReportBlock, RtcpPacket, SenderInfo, parse_compound, write_compound},
         stats::{ReportState, SenderCounters, SourceStats},
     },
-    socket::create_rtcp_socket,
+    socket::{DEFAULT_MULTICAST_TTL, create_rtcp_socket},
     time::{Clock, MediaClock, Timestamp},
     utils::{RepeatedErrorLog, U32_WRAP},
 };
@@ -123,11 +123,13 @@ pub(crate) struct RtcpLeg {
 }
 
 impl RtcpLeg {
-    /// The RTCP socket of a leg of a sender that sends RTP to `rtp_target`.
+    /// The RTCP socket of a leg of a sender that sends RTP to `rtp_target`. Multicast reports are sent
+    /// with the stream's TTL, so that they reach as far as the stream.
     pub(crate) fn for_sender(
         leg: Leg,
         rtp_target: SocketAddr,
         nic: NetworkInterface,
+        multicast_ttl: u8,
     ) -> ConfigResult<Self> {
         let destination = SocketAddr::new(rtp_target.ip(), rtcp_port(rtp_target.port()));
         let bind = if rtp_target.ip().is_multicast() {
@@ -141,11 +143,12 @@ impl RtcpLeg {
             };
             SocketAddr::new(any, destination.port())
         };
-        Self::open(leg, bind, destination, false, nic)
+        Self::open(leg, bind, destination, false, nic, multicast_ttl)
     }
 
     /// The RTCP socket of a leg of a receiver that receives RTP on `rtp_source` from `origin_ip`. RTCP
-    /// uses `port`, if given, otherwise the RTP port + 1.
+    /// uses `port`, if given, otherwise the RTP port + 1. Multicast reports are sent with
+    /// [`DEFAULT_MULTICAST_TTL`], the TTL senders announce unless configured otherwise.
     pub(crate) fn for_receiver(
         leg: Leg,
         rtp_source: SocketAddr,
@@ -156,10 +159,10 @@ impl RtcpLeg {
         let port = port.unwrap_or(rtcp_port(rtp_source.port()));
         let bind = SocketAddr::new(rtp_source.ip(), port);
         if rtp_source.ip().is_multicast() {
-            Self::open(leg, bind, bind, false, nic)
+            Self::open(leg, bind, bind, false, nic, DEFAULT_MULTICAST_TTL)
         } else {
             let destination = SocketAddr::new(origin_ip, bind.port());
-            Self::open(leg, bind, destination, true, nic)
+            Self::open(leg, bind, destination, true, nic, DEFAULT_MULTICAST_TTL)
         }
     }
 
@@ -169,8 +172,9 @@ impl RtcpLeg {
         destination: SocketAddr,
         follow_peer: bool,
         nic: NetworkInterface,
+        multicast_ttl: u8,
     ) -> ConfigResult<Self> {
-        let socket = UdpSocket::from_std(create_rtcp_socket(bind, nic)?)?;
+        let socket = UdpSocket::from_std(create_rtcp_socket(bind, nic, multicast_ttl)?)?;
         Ok(RtcpLeg {
             leg,
             socket,
@@ -946,7 +950,8 @@ mod test {
         let group: IpAddr = [239, 69, 251, 99].into();
         let rtp: SocketAddr = (group, 46_000).into();
 
-        let sender_leg = RtcpLeg::for_sender(Leg::Primary, rtp, lo.clone()).expect("sender leg");
+        let sender_leg = RtcpLeg::for_sender(Leg::Primary, rtp, lo.clone(), DEFAULT_MULTICAST_TTL)
+            .expect("sender leg");
         let mut receiver_leg =
             RtcpLeg::for_receiver(Leg::Primary, rtp, [127, 0, 0, 1].into(), None, lo)
                 .expect("receiver leg");
@@ -1015,8 +1020,9 @@ mod test {
 
         let mut sender = sender_participant();
         sender.monitoring = tx_monitoring;
-        let sender_legs =
-            Legs::single(RtcpLeg::for_sender(Leg::Primary, rtp, lo.clone()).expect("leg"));
+        let sender_legs = Legs::single(
+            RtcpLeg::for_sender(Leg::Primary, rtp, lo.clone(), DEFAULT_MULTICAST_TTL).expect("leg"),
+        );
 
         let source = Arc::new(SourceStats::default());
         let mut tracker = SourceTracker::new(source.clone());
