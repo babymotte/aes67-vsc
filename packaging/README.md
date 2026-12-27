@@ -34,6 +34,26 @@ docker run --rm -v "$PWD:/repo:ro" debian:stable /repo/packaging/deb/test.sh /re
 
 Debian 12 and Ubuntu 24.04 have WirePlumber 0.4, which does not start with the configuration for 0.5. The package therefore contains both, and `package-setup` links the right one into `/etc/wireplumber`, also when WirePlumber is installed or upgraded later.
 
+## apt repository
+
+After a release, the workflow [`apt-repository.yml`](../.github/workflows/apt-repository.yml) builds an apt repository from the Debian packages of the latest ten releases and deploys it to GitHub Pages. It can also be run by hand, e.g. after changing the key or deleting a release. The repository keeps no state of its own: [`deb/fetch-releases.sh`](deb/fetch-releases.sh) downloads the packages and [`deb/repo.sh`](deb/repo.sh) creates and signs the index.
+
+Setting it up, once:
+
+1. Create a key that is only used for this, without a passphrase:
+
+   ```sh
+   export GNUPGHOME=$(mktemp -d)
+   gpg --batch --passphrase '' --quick-generate-key "AES67 VSC apt repository" rsa4096 sign never
+   gpg --armor --export-secret-keys > aes67-vsc-apt-private.asc
+   ```
+
+2. Store it as the repository secret `APT_SIGNING_KEY`: `gh secret set APT_SIGNING_KEY < aes67-vsc-apt-private.asc`
+3. Keep the file as a backup somewhere safe and offline, and delete it here. Without it, no update can be signed any more, and every user has to add a new key by hand.
+4. On GitHub, choose **Settings → Pages → Source: GitHub Actions**.
+
+The module's version must be increased whenever its source changes: the repository keeps the first package of each version.
+
 ## Releasing to the AUR
 
 Once the release's archives are on GitHub:

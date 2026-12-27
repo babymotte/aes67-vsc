@@ -104,13 +104,30 @@ The binaries need glibc 2.34 or newer (Debian 12, Ubuntu 22.04). On older distri
 
 #### Installing ALSA mode on Debian and Ubuntu
 
-The [releases](https://github.com/babymotte/aes67-vsc/releases) also contain Debian packages, tested on Debian 12 and 13 and Ubuntu 24.04. Download `snd-aes67vsc-dkms_…_all.deb` and the `aes67-alsa-vsc_….deb` for your architecture (`amd64` or `arm64`) and install both:
+The packages are tested on Debian 12 and 13 and Ubuntu 24.04, for `amd64` and `arm64`. Add the apt repository, which also provides updates, and install ALSA mode:
 
 ```sh
-sudo apt install ./snd-aes67vsc-dkms_*_all.deb ./aes67-alsa-vsc_*.deb
+sudo install -d /etc/apt/keyrings
+curl -fsSL https://babymotte.github.io/aes67-vsc/key.asc | sudo tee /etc/apt/keyrings/aes67-vsc.asc >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/aes67-vsc.asc] https://babymotte.github.io/aes67-vsc stable main" | sudo tee /etc/apt/sources.list.d/aes67-vsc.list
+sudo apt update
+sudo apt install aes67-alsa-vsc
+```
+
+Then start it:
+
+```sh
 sudo systemctl enable --now aes67-alsa-vsc
 sudo systemctl enable --now aes67-ptp4l@<interface>   # PTP, for each audio interface with hardware timestamping
 ```
+
+New versions are installed by `sudo apt upgrade`. That does not interrupt audio: the old version keeps running until `sudo systemctl restart aes67-alsa-vsc`, which also loads a new kernel module if there is one. `unattended-upgrades` ignores the repository unless it is allowed, e.g. in `/etc/apt/apt.conf.d/52aes67-vsc`:
+
+```
+Unattended-Upgrade::Origins-Pattern { "origin=aes67-vsc"; };
+```
+
+Without the repository, download `snd-aes67vsc-dkms_…_all.deb` and the `aes67-alsa-vsc_….deb` for your architecture from the [releases](https://github.com/babymotte/aes67-vsc/releases) and install both with `sudo apt install ./*.deb`.
 
 Installing the packages starts nothing by itself. If ALSA mode was installed with `install-alsa.sh` before, [remove that first](packaging/README.md#switching-from-install-alsash). `sudo apt remove aes67-alsa-vsc snd-aes67vsc-dkms` removes the packages again; `apt purge` also deletes the configuration and data.
 

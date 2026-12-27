@@ -12,7 +12,9 @@ User=aes67vsc
 Group=aes67vsc
 # audio: /dev/aes67vsc and /dev/cpu_dma_latency; ptp: the network interfaces' PTP hardware clocks
 SupplementaryGroups=audio ptp
-ExecStartPre=+modprobe snd-aes67vsc
+# After an update the old module is still loaded, and it may not work with the new application. Replace
+# it if the installed one is different; that fails while an application still has the card open.
+ExecStartPre=+/bin/sh -c 'new=$$(modinfo -F srcversion snd-aes67vsc); old=$$(cat /sys/module/snd_aes67vsc/srcversion 2>/dev/null); if [ -n "$$new" ] && [ -n "$$old" ] && [ "$$new" != "$$old" ]; then rmmod snd_aes67vsc || echo "The old snd-aes67vsc module is still in use"; fi; modprobe snd-aes67vsc'
 ExecStart=/usr/local/bin/aes67-rs-alsa-vsc --config /etc/aes67-alsa-vsc/config.yaml --data-dir /var/lib/aes67-alsa-vsc
 # alsa-lib reads the channel groups' alias file in here for every user, through /etc/alsa/conf.d
 StateDirectory=aes67-alsa-vsc

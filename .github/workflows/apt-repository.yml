@@ -1,0 +1,47 @@
+name: apt repository
+
+# Rebuilds the apt repository on GitHub Pages from the Debian packages of the releases. The release
+# workflow starts this one on main, because GitHub only lets the default branch deploy to Pages
+# unless the repository's settings say otherwise.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apt-repository
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install apt-ftparchive
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apt-utils
+
+      - name: Download packages of the releases
+        run: packaging/deb/fetch-releases.sh debs
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Create repository
+        run: packaging/deb/repo.sh debs site
+        env:
+          APT_SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
