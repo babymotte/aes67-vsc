@@ -38,7 +38,7 @@ for rules in "$ARCHIVE"/udev/*.rules; do
 done >"$DEST/usr/lib/udev/rules.d/99-aes67-alsa-vsc.rules"
 chmod 644 "$DEST/usr/lib/udev/rules.d/99-aes67-alsa-vsc.rules"
 
-# WirePlumber 0.5 and later; packages for distributions with 0.4 need 51-aes67vsc.lua instead
+# WirePlumber 0.5 and later; the Debian packages also support 0.4, see deb/build.sh
 install -Dm644 "$ARCHIVE/wireplumber/aes67vsc.lua" "$DEST/usr/share/wireplumber/scripts/aes67vsc.lua"
 install -Dm644 "$ARCHIVE/wireplumber/50-aes67vsc.conf" "$DEST/usr/share/wireplumber/wireplumber.conf.d/50-aes67vsc.conf"
 

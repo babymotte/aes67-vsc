@@ -23,7 +23,7 @@ source=('stage.sh'
         'aes67-ptp4l@.service')
 source_x86_64=("$url/releases/download/v$pkgver/aes67-rs-alsa-vsc-v$pkgver-x86_64-unknown-linux-gnu.tar.gz")
 source_aarch64=("$url/releases/download/v$pkgver/aes67-rs-alsa-vsc-v$pkgver-aarch64-unknown-linux-gnu.tar.gz")
-sha256sums=('4accc0c7f85f423384eec77d0f6b17c10d1330b3981ef105090c0e5189475b1a' '1d4525526615fe0d1c44b39f7a9e9edbf9de9d6cccf2c9cfcbc3c6ba69f98f92' 'bd4f5be0c74e046d6f35956d2a6e4b9d393f1363624571c43d9d7230d2b8e0cd' '94c8c12be0cfdca548231b8147cdb51cfe1b19dd5f8e9518b55ac0f8db65b444' 'fcccecc73624ced4258e86045b5a0081c1b7204e008b9486d4fe27e082bbb3b3')
+sha256sums=('c7b60e274bf486441975562826ba2d8260c14466dc501e7d4321b823a4285c19' 'eaf2e7713cf3921a718f8cd56354a42f617882ba4e1a3e1c8ca73e74ef5fc0fb' 'bd4f5be0c74e046d6f35956d2a6e4b9d393f1363624571c43d9d7230d2b8e0cd' '94c8c12be0cfdca548231b8147cdb51cfe1b19dd5f8e9518b55ac0f8db65b444' 'c8d598c8e6362e0727ec9130cabce34e26844d83c45f98833ef3487892167b5b')
 sha256sums_x86_64=('0cf143cd41430028d0e400676106f6c21e17f033a577cdfe1ad16505ce1deb79')
 sha256sums_aarch64=('2b9cbdb57af82b88d83e3296d9d0e8eca5d36380ae999c1b57ac3157bcfe80a8')
 

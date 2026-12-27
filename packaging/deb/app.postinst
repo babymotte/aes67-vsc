@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+SETUP=/usr/lib/aes67-alsa-vsc/package-setup
+
+case "$1" in
+configure)
+	$SETUP install
+	$SETUP wireplumber
+	if [ -z "$2" ]; then
+		echo "Start the virtual sound card:    systemctl enable --now aes67-alsa-vsc.service"
+		echo "Synchronize a network interface: systemctl enable --now aes67-ptp4l@<interface>.service"
+		echo "The web UI is then at http://localhost:43567. PipeWire users: log out and back in."
+	else
+		echo "Restart the virtual sound card to use the new version: systemctl restart aes67-alsa-vsc.service"
+	fi
+	;;
+triggered)
+	$SETUP wireplumber
+	;;
+esac

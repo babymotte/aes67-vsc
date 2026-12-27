@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+	# adds the module and builds it for the running and the newest kernel
+	/usr/lib/dkms/common.postinst snd-aes67vsc @MODULE_VERSION@ "" "" "$2"
+fi

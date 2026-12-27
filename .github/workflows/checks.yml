@@ -60,6 +60,9 @@ jobs:
           - image: ubuntu:24.04
             runner: ubuntu-24.04-arm
             install: apt-get update && apt-get install -y --no-install-recommends dkms linux-headers-generic linux-headers-generic-hwe-24.04
+          - image: debian:12
+            runner: ubuntu-24.04
+            install: apt-get update && apt-get install -y --no-install-recommends dkms linux-headers-amd64
           - image: debian:stable
             runner: ubuntu-24.04
             install: apt-get update && apt-get install -y --no-install-recommends dkms linux-headers-amd64

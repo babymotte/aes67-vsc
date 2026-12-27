@@ -40,7 +40,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 | [`aes67-rs-c`](aes67-rs-c)                                                                 | C API and headers for `aes67-rs`.                                                                                                                                                                                    |
 | [`aes67-rs-license-info`](aes67-rs-license-info)                                           | Build script helper that collects the licences of the crates an application is built from, for the web UI's About page.                                                                                              |
 | [`ptp4l-wrapper`](ptp4l-wrapper)                                                           | Starts `ptp4l` from Rust (experimental, not used by the application).                                                                                                                                                |
-| [`packaging`](packaging)                                                                  | Packages for Linux distributions (AUR; not published yet).                                                                                                                                                          |
+| [`packaging`](packaging)                                                                  | Packages for Linux distributions: Debian packages and AUR.                                                                                                                                                          |
 | [`linuxptp`](linuxptp), [`systemd`](systemd), [`udev`](udev), [`wireplumber`](wireplumber) | Configuration files used by the install scripts.                                                                                                                                                                     |
 
 ## Requirements
@@ -100,11 +100,23 @@ The [releases](https://github.com/babymotte/aes67-vsc/releases) contain ALSA mod
 
 The kernel module is included as source, because a compiled module only works with the exact kernel it was built for. DKMS and the kernel headers are therefore needed here too (see [Requirements](#requirements)).
 
-The binaries are built on Ubuntu 24.04 and may not start on distributions with a glibc older than 2.39. Install from the repository there.
+The binaries need glibc 2.34 or newer (Debian 12, Ubuntu 22.04). On older distributions, install from the repository.
+
+#### Installing ALSA mode on Debian and Ubuntu
+
+The [releases](https://github.com/babymotte/aes67-vsc/releases) also contain Debian packages, tested on Debian 12 and 13 and Ubuntu 24.04. Download `snd-aes67vsc-dkms_…_all.deb` and the `aes67-alsa-vsc_….deb` for your architecture (`amd64` or `arm64`) and install both:
+
+```sh
+sudo apt install ./snd-aes67vsc-dkms_*_all.deb ./aes67-alsa-vsc_*.deb
+sudo systemctl enable --now aes67-alsa-vsc
+sudo systemctl enable --now aes67-ptp4l@<interface>   # PTP, for each audio interface with hardware timestamping
+```
+
+Installing the packages starts nothing by itself. If ALSA mode was installed with `install-alsa.sh` before, [remove that first](packaging/README.md#switching-from-install-alsash). `sudo apt remove aes67-alsa-vsc snd-aes67vsc-dkms` removes the packages again; `apt purge` also deletes the configuration and data.
 
 #### Secure Boot
 
-With Secure Boot enabled, the kernel only loads modules signed with a key the machine trusts. DKMS signs the module with a key of its own, which has to be enrolled once: run `sudo mokutil --import <key>`, choose a password, reboot and confirm the enrolment in the screen that appears. The key is usually `/var/lib/dkms/mok.pub`, on Ubuntu `/var/lib/shim-signed/mok/MOK.der`. If the key is not enrolled, `modprobe` fails with "Key was rejected by service"; run `install-alsa.sh` again after enrolling it.
+With Secure Boot enabled, the kernel only loads modules signed with a key the machine trusts. DKMS signs the module with a key of its own, which has to be enrolled once: run `sudo mokutil --import <key>`, choose a password, reboot and confirm the enrolment in the screen that appears. The key is usually `/var/lib/dkms/mok.pub`, on Ubuntu `/var/lib/shim-signed/mok/MOK.der`. If the key is not enrolled, `modprobe` fails with "Key was rejected by service"; load the module with `sudo modprobe snd-aes67vsc` after enrolling it, or run `install-alsa.sh` again.
 
 ## Usage
 

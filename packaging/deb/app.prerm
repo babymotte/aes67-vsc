@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ]; then
+	/usr/lib/aes67-alsa-vsc/package-setup remove
+fi

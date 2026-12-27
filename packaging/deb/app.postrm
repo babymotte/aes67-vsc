@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+fi
+if [ "$1" = purge ]; then
+	# prerm removed the link to the alias file in here. The user stays, as is usual in Debian.
+	rm -rf /var/lib/aes67-alsa-vsc
+fi

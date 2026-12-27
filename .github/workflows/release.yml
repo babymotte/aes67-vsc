@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*.*.*"
+  # builds and tests everything without publishing it
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,6 +19,7 @@ jobs:
     uses: ./.github/workflows/checks.yml
 
   publish:
+    if: github.ref_type == 'tag'
     needs: checks
     runs-on: ubuntu-24.04
     steps:
@@ -31,6 +34,11 @@ jobs:
   build:
     needs: checks
     runs-on: ${{ matrix.runner }}
+    # an older distribution than the runner's, so that the binaries run with older glibc versions
+    container: rust:1-bookworm
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -52,7 +60,7 @@ jobs:
 
       - name: Install system dependencies
         if: matrix.app == 'jack'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjack-jackd2-dev
+        run: apt-get update && apt-get install -y --no-install-recommends libjack-jackd2-dev
 
       - name: Build
         run: cargo build --locked --release -p "$BIN"
@@ -68,6 +76,7 @@ jobs:
       - name: Add install scripts and kernel module source
         if: matrix.app == 'alsa'
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git archive --prefix="$PKG/" HEAD \
             install-alsa.sh install-system.sh uninstall-alsa.sh \
             snd-aes67vsc linuxptp udev wireplumber \
@@ -87,17 +96,55 @@ jobs:
           path: ${{ env.PKG }}.tar.gz
           retention-days: 7
 
-  release:
+      - name: Build Debian packages
+        if: matrix.app == 'alsa'
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="${GITHUB_REF_NAME#v}"; else version="0~test"; fi
+          packaging/deb/build.sh "$PKG" "$version" debs
+          # the module's package is the same for every architecture; one of them is enough
+          if [ "${{ matrix.target }}" != x86_64-unknown-linux-gnu ]; then rm debs/*_all.deb; fi
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.app == 'alsa'
+        with:
+          name: deb-${{ matrix.target }}
+          path: debs/*.deb
+          retention-days: 7
+
+  test-deb:
+    name: test-deb (${{ matrix.image }}, ${{ matrix.runner }})
     needs: build
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12", "debian:stable", "ubuntu:24.04"]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: deb-*
+          merge-multiple: true
+          path: debs
+      - name: Install, reinstall and remove the packages
+        run: ./packaging/deb/test.sh debs
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [build, test-deb]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: aes67-rs-*-vsc-*
+          pattern: "{aes67-rs-*-vsc-*,deb-*}"
           merge-multiple: true
 
       - uses: softprops/action-gh-release@v3
         with:
-          files: "*.tar.gz"
+          files: |
+            *.tar.gz
+            *.deb

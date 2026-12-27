@@ -6,6 +6,7 @@ Packages of ALSA mode for Linux distributions. The kernel module and the applica
 | -------------- | -------------------------------------------------------------------------------------------- |
 | [`alsa`](alsa) | What the application's package has in common on every distribution                           |
 | [`aur`](aur)   | `PKGBUILD`s for the [AUR](https://aur.archlinux.org): `snd-aes67vsc-dkms`, `aes67-alsa-vsc-bin` |
+| [`deb`](deb)   | Debian packages: `snd-aes67vsc-dkms`, `aes67-alsa-vsc`                                       |
 
 ## Differences from `install-alsa.sh`
 
@@ -21,6 +22,17 @@ Both can't be installed at once. Remove the script's installation first; the con
 ./uninstall-alsa.sh
 sudo systemctl disable --now 'ptp4l@<interface>.service'   # for each interface; replaced by aes67-ptp4l@
 ```
+
+## Debian packages
+
+The release workflow builds them with [`deb/build.sh`](deb/build.sh) from the release archives, tests them in containers with [`deb/test.sh`](deb/test.sh) and attaches them to the release. Run the workflow by hand on GitHub (**Actions → Release → Run workflow**) to build and test everything without publishing. To build and test them locally:
+
+```sh
+packaging/deb/build.sh <unpacked aes67-rs-alsa-vsc archive> 5.0.4 target/deb
+docker run --rm -v "$PWD:/repo:ro" debian:stable /repo/packaging/deb/test.sh /repo/target/deb
+```
+
+Debian 12 and Ubuntu 24.04 have WirePlumber 0.4, which does not start with the configuration for 0.5. The package therefore contains both, and `package-setup` links the right one into `/etc/wireplumber`, also when WirePlumber is installed or upgraded later.
 
 ## Releasing to the AUR
 
