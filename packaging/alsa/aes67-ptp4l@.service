@@ -1,0 +1,15 @@
+[Unit]
+Description=ptp4l for the AES67 virtual sound card on %i
+StartLimitIntervalSec=0
+After=network.target
+# the unit of install-system.sh uses the same sockets
+Conflicts=ptp4l@%i.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=1
+ExecStart=/usr/bin/ptp4l -f /etc/aes67-alsa-vsc/ptp4l.conf -i %i --uds_address /run/ptp4l-%i --uds_ro_address /run/ptp4lro-%i
+
+[Install]
+WantedBy=multi-user.target

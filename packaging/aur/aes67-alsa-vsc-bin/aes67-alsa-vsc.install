@@ -1,0 +1,17 @@
+post_install() {
+  /usr/lib/aes67-alsa-vsc/package-setup install
+  cat <<MSG
+Start the virtual sound card:    systemctl enable --now aes67-alsa-vsc.service
+Synchronize a network interface: systemctl enable --now aes67-ptp4l@<interface>.service
+The web UI is then at http://localhost:43567. The kernel module needs the headers of your kernel.
+MSG
+}
+
+post_upgrade() {
+  /usr/lib/aes67-alsa-vsc/package-setup install
+  echo "Restart the virtual sound card to use the new version: systemctl restart aes67-alsa-vsc.service"
+}
+
+pre_remove() {
+  /usr/lib/aes67-alsa-vsc/package-setup remove
+}
