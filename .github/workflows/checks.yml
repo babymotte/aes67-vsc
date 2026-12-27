@@ -43,6 +43,37 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+  # users build the module with DKMS for whatever kernel they run, so changes of the kernel's API
+  # should show up here first; this only compiles it, loading it would need a VM
+  kernel-module:
+    name: kernel-module (${{ matrix.image }}, ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the release's original kernel and the current hardware enablement one
+          - image: ubuntu:24.04
+            runner: ubuntu-24.04
+            install: apt-get update && apt-get install -y --no-install-recommends dkms linux-headers-generic linux-headers-generic-hwe-24.04
+          - image: ubuntu:24.04
+            runner: ubuntu-24.04-arm
+            install: apt-get update && apt-get install -y --no-install-recommends dkms linux-headers-generic linux-headers-generic-hwe-24.04
+          - image: debian:stable
+            runner: ubuntu-24.04
+            install: apt-get update && apt-get install -y --no-install-recommends dkms linux-headers-amd64
+          # the newest stable kernel and the newest LTS one
+          - image: archlinux:latest
+            runner: ubuntu-24.04
+            install: pacman -Syu --noconfirm dkms linux-headers linux-lts-headers
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install DKMS and kernel headers
+        run: ${{ matrix.install }}
+      - name: Build the module
+        run: ./snd-aes67vsc/check-dkms.sh
+
   web-ui:
     runs-on: ubuntu-24.04
     defaults:

@@ -34,6 +34,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        app: [jack, alsa]
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+        # adds the runner to each target
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
@@ -41,16 +44,18 @@ jobs:
             runner: ubuntu-24.04-arm
 
     env:
-      PKG: aes67-rs-jack-vsc-${{ github.ref_name }}-${{ matrix.target }}
+      BIN: aes67-rs-${{ matrix.app }}-vsc
+      PKG: aes67-rs-${{ matrix.app }}-vsc-${{ github.ref_name }}-${{ matrix.target }}
 
     steps:
       - uses: actions/checkout@v7
 
       - name: Install system dependencies
+        if: matrix.app == 'jack'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjack-jackd2-dev
 
       - name: Build
-        run: cargo build --locked --release -p aes67-rs-jack-vsc
+        run: cargo build --locked --release -p "$BIN"
 
       - name: Download web UI
         uses: actions/download-artifact@v8
@@ -58,10 +63,21 @@ jobs:
           name: web-ui
           path: ${{ env.PKG }}/html
 
+      # what install-alsa.sh needs, laid out as in the repository; the kernel module is included as
+      # source, because DKMS has to build it for the user's kernel
+      - name: Add install scripts and kernel module source
+        if: matrix.app == 'alsa'
+        run: |
+          git archive --prefix="$PKG/" HEAD \
+            install-alsa.sh install-system.sh uninstall-alsa.sh \
+            snd-aes67vsc linuxptp udev wireplumber \
+            systemd/aes67-alsa-vsc.service systemd/ptp4l@.service |
+            tar x
+
       - name: Package
         run: |
-          cp target/release/aes67-rs-jack-vsc "$PKG/"
-          strip "$PKG/aes67-rs-jack-vsc"
+          cp "target/release/$BIN" "$PKG/"
+          strip "$PKG/$BIN"
           cp config.yaml LICENSE "$PKG/"
           tar czf "$PKG.tar.gz" "$PKG"
 
@@ -79,7 +95,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: aes67-rs-jack-vsc-*
+          pattern: aes67-rs-*-vsc-*
           merge-multiple: true
 
       - uses: softprops/action-gh-release@v3

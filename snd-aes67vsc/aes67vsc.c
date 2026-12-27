@@ -623,8 +623,8 @@ static int vsc_create_card(struct vsc_file *vf, struct aes67vsc_card_config __us
 	vc->buf = buf;
 	card->private_free = vsc_card_private_free;
 
-	strscpy(card->driver, "AES67VSC");
-	strscpy(card->shortname, cfg.name);
+	strscpy(card->driver, "AES67VSC", sizeof(card->driver));
+	strscpy(card->shortname, cfg.name, sizeof(card->shortname));
 	snprintf(card->longname, sizeof(card->longname), "%s (AES67 virtual sound card)",
 		 cfg.name);
 
@@ -633,7 +633,7 @@ static int vsc_create_card(struct vsc_file *vf, struct aes67vsc_card_config __us
 	if (err < 0)
 		goto free_card;
 	pcm->private_data = vc;
-	strscpy(pcm->name, cfg.name);
+	strscpy(pcm->name, cfg.name, sizeof(pcm->name));
 	if (cfg.playback_channels)
 		snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &vsc_pcm_ops);
 	if (cfg.capture_channels)
@@ -648,7 +648,7 @@ static int vsc_create_card(struct vsc_file *vf, struct aes67vsc_card_config __us
 	vf->created = true;
 
 	cfg.card_index = card->number;
-	strscpy(cfg.id, card->id);
+	strscpy(cfg.id, card->id, sizeof(cfg.id));
 	cfg.mmap_size = buf->size;
 	cfg.control_offset = 0;
 	cfg.capture_offset = buf->ring_offset[AES67VSC_CAPTURE];

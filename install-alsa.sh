@@ -2,9 +2,22 @@
 # Installs ALSA mode system-wide: the kernel module (built by DKMS, also for future kernels), the
 # aes67-rs-alsa-vsc binary and web UI, and the aes67-alsa-vsc system service, which runs as the
 # aes67vsc user. Replaces JACK mode if that is installed for the current user.
+#
+# In the repository it builds the application and the web UI first; in a release archive it installs
+# the ones that came with it, so neither Rust nor Node.js is needed.
 
-BIN="./target/release/aes67-rs-alsa-vsc"
-WEB_APP="./aes67-rs-vsc-web-ui/dist"
+cd "$(dirname "$0")" || exit $?
+
+# a release archive has the binary where the repository has the crate's directory
+if [ -f ./aes67-rs-alsa-vsc ]; then
+	PREBUILT=1
+	BIN="./aes67-rs-alsa-vsc"
+	WEB_APP="./html"
+else
+	PREBUILT=
+	BIN="./target/release/aes67-rs-alsa-vsc"
+	WEB_APP="./aes67-rs-vsc-web-ui/dist"
+fi
 MODULE_SRC="./snd-aes67vsc"
 MODULE_NAME="snd-aes67vsc"
 BIN_DIR="/usr/local/bin"
@@ -26,9 +39,13 @@ command -v dkms >/dev/null || fail "dkms is missing; install it (Arch: dkms, Deb
 MODULE_VERSION=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "$MODULE_SRC/dkms.conf")
 grep -q "MODULE_VERSION(\"$MODULE_VERSION\")" "$MODULE_SRC/aes67vsc.c" || fail "PACKAGE_VERSION in $MODULE_SRC/dkms.conf ($MODULE_VERSION) differs from MODULE_VERSION in aes67vsc.c."
 
-# build the application
-cargo build --package aes67-rs-alsa-vsc --release || exit $?
-cd aes67-rs-vsc-web-ui && npm install && npm run build && cd .. || exit $?
+if [ -n "$PREBUILT" ]; then
+	"$BIN" --help >/dev/null || fail "$BIN does not run on this system: it is for another architecture, or this system's glibc is too old. Install from the source repository instead."
+else
+	# build the application
+	cargo build --package aes67-rs-alsa-vsc --release || exit $?
+	cd aes67-rs-vsc-web-ui && npm install && npm run build && cd .. || exit $?
+fi
 
 # the modes are mutually exclusive
 systemctl --user disable --now aes67-jack-vsc.service 2>/dev/null

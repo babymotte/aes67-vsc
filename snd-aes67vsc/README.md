@@ -24,6 +24,9 @@ sudo modprobe snd-aes67vsc
 
 `PACKAGE_VERSION` in [`dkms.conf`](dkms.conf) must match `MODULE_VERSION` in `aes67vsc.c`.
 
+CI builds the module with DKMS against the kernels of several distributions
+([`check-dkms.sh`](check-dkms.sh)), to notice changes of the kernel's API early.
+
 ## Building and loading for development
 
 Needs the headers of the running kernel (`linux-headers` on Arch, `linux-headers-$(uname -r)` on

@@ -45,7 +45,7 @@ The AES67 implementation itself is a standalone library, `aes67-rs`, that knows 
 ## Requirements
 
 - Linux
-- Rust (edition 2024, i.e. Rust 1.85 or newer) and Node.js with npm, to build
+- Rust (edition 2024, i.e. Rust 1.85 or newer) and Node.js with npm, to build (not needed with a [release archive](#installing-alsa-mode-from-a-release-archive))
 - For JACK mode: JACK2, or PipeWire with its JACK support (`pipewire-jack`)
 - For ALSA mode: DKMS and the headers of the running kernel, to build the module (Arch: `dkms linux-headers`, Debian/Ubuntu: `dkms linux-headers-$(uname -r)`)
 - For the PHC clock source: a network interface with hardware timestamping (check with `ethtool -T <interface>`) and linuxptp
@@ -92,6 +92,18 @@ It
 - if PipeWire is installed, configures WirePlumber ([`wireplumber`](wireplumber)) to pass every channel of the card through as it is, instead of treating the first channels as surround speakers and mixing stereo into the center and rear channels. With WirePlumber 0.5 and later, a script creates the card's sink and source and [names their channels](#channel-names); the card has no profiles to choose from then. With 0.4, the card gets the Pro Audio profile. The script restarts WirePlumber for the current user; other users get the change when they next log in.
 
 [`uninstall-alsa.sh`](uninstall-alsa.sh) removes all of that again, but keeps the configuration, the data and the user; with `--purge` it removes those too.
+
+#### Installing ALSA mode from a release archive
+
+The [releases](https://github.com/babymotte/aes67-vsc/releases) contain ALSA mode with the application and the web UI already built, for x86-64 and aarch64. Unpack the `aes67-rs-alsa-vsc-…` archive for your architecture and run the `install-alsa.sh` in it. It does the same as above, but needs neither Rust nor Node.js.
+
+The kernel module is included as source, because a compiled module only works with the exact kernel it was built for. DKMS and the kernel headers are therefore needed here too (see [Requirements](#requirements)).
+
+The binaries are built on Ubuntu 24.04 and may not start on distributions with a glibc older than 2.39. Install from the repository there.
+
+#### Secure Boot
+
+With Secure Boot enabled, the kernel only loads modules signed with a key the machine trusts. DKMS signs the module with a key of its own, which has to be enrolled once: run `sudo mokutil --import <key>`, choose a password, reboot and confirm the enrolment in the screen that appears. The key is usually `/var/lib/dkms/mok.pub`, on Ubuntu `/var/lib/shim-signed/mok/MOK.der`. If the key is not enrolled, `modprobe` fails with "Key was rejected by service"; run `install-alsa.sh` again after enrolling it.
 
 ## Usage
 
@@ -197,7 +209,7 @@ When PipeWire uses the card (e.g. with its "Pro Audio" profile), the group devic
 | Formats                      | L16/L24 at 44.1, 48 and 96 kHz                                                                                                       | PCM up to 384 kHz, DSD 64/128/256 (playback)                                                                          |
 | Redundancy                   | ST 2022-7 on two networks                                                                                                            | ST 2022-7 on two networks (in the kernel module)                                                                      |
 | Without the kernel module    | Runs in userspace with JACK                                                                                                          | —                                                                                                                     |
-| Licence                      | AGPL-3.0, all components                                                                                                             | Kernel module GPLv2; Butler closed source                                                                             |
+| Licence                      | AGPL-3.0; kernel module GPL-2.0                                                                                                      | Kernel module GPLv2; Butler closed source                                                                             |
 
 **Advantages of moving the network and clock into userspace (this project)**
 
@@ -256,4 +268,4 @@ Before submitting changes, run [`check.sh`](check.sh) (formatting, clippy, tests
 
 ## License
 
-[GNU Affero General Public License v3.0](LICENSE) or later.
+[GNU Affero General Public License v3.0](LICENSE) or later, except for the kernel module in [`snd-aes67vsc`](snd-aes67vsc), which is licensed under the [GNU General Public License v2.0](snd-aes67vsc/LICENSE) only. Its interface header, `aes67vsc_uapi.h`, may alternatively be used under the MIT license.
