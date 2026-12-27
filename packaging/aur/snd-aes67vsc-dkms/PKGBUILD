@@ -5,26 +5,26 @@ pkgname=snd-aes67vsc-dkms
 pkgver=0.3.0
 pkgrel=1
 # the release of aes67-vsc the source is taken from
-_release=5.0.3
+_release=5.0.4
 pkgdesc="Kernel module of the AES67 virtual sound card (DKMS)"
 arch=('any')
 url="https://github.com/babymotte/aes67-vsc"
 license=('GPL-2.0-only')
 depends=('dkms')
 optdepends=('linux-headers: build the module for the linux kernel'
-            'linux-lts-headers: build the module for the linux-lts kernel'
-            'linux-zen-headers: build the module for the linux-zen kernel'
-            'linux-rt-headers: build the module for the linux-rt kernel')
+	'linux-lts-headers: build the module for the linux-lts kernel'
+	'linux-zen-headers: build the module for the linux-zen kernel'
+	'linux-rt-headers: build the module for the linux-rt kernel')
 source=("aes67-vsc-$_release.tar.gz::$url/archive/refs/tags/v$_release.tar.gz")
 sha256sums=('6138ef37a1a5c9ed1f8b69f5e36f927de8902800c6f81a4f22c1d3195c5355cb')
 
 prepare() {
-  # DKMS finds the source by this version
-  grep -qx "PACKAGE_VERSION=\"$pkgver\"" "aes67-vsc-$_release/snd-aes67vsc/dkms.conf"
+	# DKMS finds the source by this version
+	grep -qx "PACKAGE_VERSION=\"$pkgver\"" "aes67-vsc-$_release/snd-aes67vsc/dkms.conf"
 }
 
 package() {
-  cd "aes67-vsc-$_release/snd-aes67vsc"
-  install -Dm644 -t "$pkgdir/usr/src/snd-aes67vsc-$pkgver" \
-    aes67vsc.c aes67vsc_uapi.h Kbuild Makefile dkms.conf
+	cd "aes67-vsc-$_release/snd-aes67vsc"
+	install -Dm644 -t "$pkgdir/usr/src/snd-aes67vsc-$pkgver" \
+		aes67vsc.c aes67vsc_uapi.h Kbuild Makefile dkms.conf
 }

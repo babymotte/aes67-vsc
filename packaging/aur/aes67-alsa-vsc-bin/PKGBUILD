@@ -1,7 +1,7 @@
 # Maintainer: Michael Bachmann
 
 pkgname=aes67-alsa-vsc-bin
-pkgver=5.0.3
+pkgver=5.0.4
 pkgrel=1
 pkgdesc="AES67 virtual sound card for Linux, as an ALSA card"
 arch=('x86_64' 'aarch64')
@@ -12,15 +12,15 @@ optdepends=('wireplumber: use the card with PipeWire')
 provides=("aes67-alsa-vsc=$pkgver")
 conflicts=('aes67-alsa-vsc')
 backup=('etc/aes67-alsa-vsc/config.yaml'
-        'etc/aes67-alsa-vsc/ptp4l.conf')
+	'etc/aes67-alsa-vsc/ptp4l.conf')
 # the binary is stripped already
 options=('!strip' '!debug')
 install=aes67-alsa-vsc.install
 source=('stage.sh'
-        'package-setup.sh'
-        'sysusers.conf'
-        'tmpfiles.conf'
-        'aes67-ptp4l@.service')
+	'package-setup.sh'
+	'sysusers.conf'
+	'tmpfiles.conf'
+	'aes67-ptp4l@.service')
 source_x86_64=("$url/releases/download/v$pkgver/aes67-rs-alsa-vsc-v$pkgver-x86_64-unknown-linux-gnu.tar.gz")
 source_aarch64=("$url/releases/download/v$pkgver/aes67-rs-alsa-vsc-v$pkgver-aarch64-unknown-linux-gnu.tar.gz")
 sha256sums=('c7b60e274bf486441975562826ba2d8260c14466dc501e7d4321b823a4285c19' 'eaf2e7713cf3921a718f8cd56354a42f617882ba4e1a3e1c8ca73e74ef5fc0fb' 'bd4f5be0c74e046d6f35956d2a6e4b9d393f1363624571c43d9d7230d2b8e0cd' '94c8c12be0cfdca548231b8147cdb51cfe1b19dd5f8e9518b55ac0f8db65b444' 'c8d598c8e6362e0727ec9130cabce34e26844d83c45f98833ef3487892167b5b')
@@ -28,5 +28,5 @@ sha256sums_x86_64=('0cf143cd41430028d0e400676106f6c21e17f033a577cdfe1ad16505ce1d
 sha256sums_aarch64=('2b9cbdb57af82b88d83e3296d9d0e8eca5d36380ae999c1b57ac3157bcfe80a8')
 
 package() {
-  bash "$srcdir/stage.sh" "$srcdir/aes67-rs-alsa-vsc-v$pkgver-$CARCH-unknown-linux-gnu" "$pkgdir"
+	bash "$srcdir/stage.sh" "$srcdir/aes67-rs-alsa-vsc-v$pkgver-$CARCH-unknown-linux-gnu" "$pkgdir"
 }
