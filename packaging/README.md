@@ -48,7 +48,7 @@ Setting it up, once:
    gpg --armor --export-secret-keys > aes67-vsc-apt-private.asc
    ```
 
-2. Store it as the repository secret `APT_SIGNING_KEY`: `gh secret set APT_SIGNING_KEY < aes67-vsc-apt-private.asc`
+2. Store it as the repository secret `SIGNING_KEY`: `gh secret set SIGNING_KEY < aes67-vsc-apt-private.asc`
 3. Keep the file as a backup somewhere safe and offline, and delete it here. Without it, no update can be signed any more, and every user has to add a new key by hand.
 4. On GitHub, choose **Settings → Pages → Source: GitHub Actions**.
 

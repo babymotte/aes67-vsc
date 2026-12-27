@@ -28,6 +28,14 @@ export GNUPGHOME
 trap 'gpgconf --kill all; rm -r "$GNUPGHOME"' EXIT
 gpg --batch --quiet --import <<<"$APT_SIGNING_KEY"
 KEY=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+if [ -z "$KEY" ]; then
+	echo "APT_SIGNING_KEY contains no private key" >&2
+	exit 1
+fi
+if ! gpg --batch --pinentry-mode error --local-user "$KEY" --sign </dev/null >/dev/null 2>&1; then
+	echo "Can't sign with key $KEY. It probably has a passphrase; the key must not have one, see packaging/README.md" >&2
+	exit 1
+fi
 
 mkdir -p "$OUT/pool/$COMPONENT"
 cp "$DEBS"/*.deb "$OUT/pool/$COMPONENT/"
