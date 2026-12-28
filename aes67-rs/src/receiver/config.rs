@@ -292,7 +292,9 @@ pub struct ReceiverLeg {
     /// The address the stream is sent to, i.e. the multicast group (or the local unicast address)
     /// and port to receive from.
     pub source: SocketAddr,
-    /// The IP address of the sender. Packets from other senders are ignored.
+    /// The IP address of the sender. Packets from other senders are ignored. If it is unspecified
+    /// (`0.0.0.0`), any sender is accepted, but only one at a time: the first one received, until its
+    /// stream stops.
     pub origin_ip: IpAddr,
     /// The RTCP port, if it is not the RTP port + 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -464,7 +464,10 @@ struct ReceiverLegState {
     interface_index: u32,
     /// When the multicast group is joined again at the earliest, while nothing is received.
     next_rejoin: Instant,
+    /// The configured sender, unspecified for any sender.
     origin_ip: IpAddr,
+    /// The sender whose stream is being received, if any sender is accepted.
+    current_sender: Option<IpAddr>,
     last_timestamp: Option<u32>,
     last_sequence_number: Option<Seq>,
     /// The number of frames in the last packet, the timestamp of the next one is this much later.
@@ -501,6 +504,7 @@ impl ReceiverLegState {
             interface_index,
             next_rejoin: Instant::now() + REJOIN_INTERVAL,
             origin_ip: config.origin_ip,
+            current_sender: None,
             last_timestamp: None,
             last_sequence_number: None,
             last_frames: None,
@@ -511,7 +515,18 @@ impl ReceiverLegState {
         })
     }
 
+    /// Whether packets from `ip` belong to the stream. Streams of different senders must not be mixed,
+    /// so if any sender is accepted, the first one is kept until the sequence tracking is reset.
+    fn accepts(&self, ip: IpAddr) -> bool {
+        if self.origin_ip.is_unspecified() {
+            self.current_sender.is_none_or(|current| current == ip)
+        } else {
+            self.origin_ip == ip
+        }
+    }
+
     fn reset_sequence_tracking(&mut self) {
+        self.current_sender = None;
         self.last_sequence_number = None;
         self.last_timestamp = None;
         self.last_frames = None;
@@ -805,7 +820,7 @@ impl Receiver {
         addr: SocketAddr,
         media_time_at_reception: u64,
     ) -> ReceiverInternalResult<()> {
-        if addr.ip() != leg.origin_ip {
+        if !leg.accepts(addr.ip()) {
             self.report_packet_from_wrong_sender(leg.leg, addr);
             return Ok(());
         }
@@ -871,6 +886,7 @@ impl Receiver {
             self.calibrate_timestamp_offset(ts)?;
         }
 
+        leg.current_sender = Some(addr.ip());
         leg.last_sequence_number = Some(seq);
         leg.last_timestamp = Some(ts);
         leg.last_frames = Some(frames_in_packet);
@@ -1655,6 +1671,37 @@ mod test {
         done_rx
             .try_recv()
             .expect("test body completed without panicking");
+    }
+
+    #[tokio::test]
+    async fn receivers_of_any_sender_keep_the_current_one() {
+        let iface = pnet::datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let open = |origin_ip| {
+            let config = ReceiverLeg {
+                source: ([127, 0, 0, 1], 0).into(),
+                origin_ip,
+                rtcp_port: None,
+            };
+            ReceiverLegState::open(Leg::Primary, config, iface.clone(), false, 0).expect("leg")
+        };
+        let [first, second] = [[10, 0, 0, 1], [10, 0, 0, 2]].map(IpAddr::from);
+
+        let leg = open(first);
+        assert!(leg.accepts(first));
+        assert!(!leg.accepts(second));
+
+        let mut leg = open([0, 0, 0, 0].into());
+        assert!(leg.accepts(first));
+        assert!(leg.accepts(second));
+        leg.current_sender = Some(first);
+        assert!(leg.accepts(first));
+        assert!(!leg.accepts(second));
+        // the stream stopped
+        leg.reset_sequence_tracking();
+        assert!(leg.accepts(second));
     }
 
     #[tokio::test]

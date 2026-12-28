@@ -373,8 +373,10 @@ fn address_constraint(leg: &LegDescription) -> Value {
 }
 
 impl ReceiverSetup {
-    /// The setup the receiver actually has.
+    /// The setup the receiver actually has. A receiver that was never given a source is ready to receive
+    /// from any sender on its first leg, so that a controller can activate it right away.
     pub fn derive(node: &NodeDescription, receiver: &ReceiverDescription) -> Self {
+        let blank = receiver.sources.iter().all(Option::is_none);
         let transport_params = node
             .legs
             .iter()
@@ -387,8 +389,11 @@ impl ReceiverSetup {
                         .map(|it| it.destination_ip)
                         .filter(IpAddr::is_multicast),
                     interface_ip: leg.address.into(),
-                    destination_port: source.map(|it| it.destination_port).into(),
-                    rtp_enabled: source.is_some(),
+                    // never `auto`, which must not show up in what is active
+                    destination_port: AutoOr::Value(
+                        source.map_or(AUTO_PORT, |it| it.destination_port),
+                    ),
+                    rtp_enabled: source.is_some() || (blank && i == 0),
                 }
             })
             .collect();
@@ -500,6 +505,25 @@ mod test {
 
     fn ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn receiver_without_source_can_be_activated() {
+        let mut node = description();
+        node.legs.push(node.legs[0].clone());
+        let mut receiver = node.receivers[0].clone();
+        receiver.sources = vec![None, None];
+        let setup = ReceiverSetup::derive(&node, &receiver);
+        let [primary, secondary] = &setup.transport_params[..] else {
+            panic!("two legs expected");
+        };
+        assert!(primary.rtp_enabled);
+        assert!(!secondary.rtp_enabled);
+        for params in [primary, secondary] {
+            assert_eq!(params.source_ip, None);
+            assert_eq!(params.multicast_ip, None);
+            assert_eq!(params.destination_port, AutoOr::Value(AUTO_PORT));
+        }
     }
 
     #[test]

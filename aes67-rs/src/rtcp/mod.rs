@@ -185,6 +185,10 @@ impl RtcpLeg {
     }
 
     async fn send(&mut self, packets: &[RtcpPacket]) {
+        // a unicast receiver of any sender doesn't know where to report to before it hears from it
+        if self.destination.ip().is_unspecified() {
+            return;
+        }
         let data = write_compound(packets);
         match self.socket.send_to(&data, self.destination).await {
             Ok(_) => self.send_errors.ok("Sending RTCP packets"),

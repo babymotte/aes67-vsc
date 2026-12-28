@@ -462,7 +462,7 @@ async fn describe(
                     let sources = (0..legs.len())
                         .map(|i| {
                             config.legs.get(leg(i)).map(|it| ReceiverSource {
-                                source_ip: Some(it.origin_ip),
+                                source_ip: Some(it.origin_ip).filter(|it| !it.is_unspecified()),
                                 destination_ip: it.source.ip(),
                                 destination_port: it.source.port(),
                             })

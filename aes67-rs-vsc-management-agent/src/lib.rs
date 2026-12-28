@@ -1904,6 +1904,8 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             if let Some(own) = own {
                 params.interface_ip = AutoOr::Value(own);
             }
+            let port = params.destination_port.or(AUTO_PORT);
+            params.destination_port = AutoOr::Value(port);
             if !params.rtp_enabled {
                 continue;
             }
@@ -1914,19 +1916,25 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 .ok()
                 .flatten();
             let from_sdp = described.as_ref().and_then(|it| it.get(leg)).cloned();
+            // stopping a receiver that has no source doesn't give it one
+            if !request.master_enable
+                && current.is_none()
+                && from_sdp.is_none()
+                && params.source_ip.is_none()
+                && params.multicast_ip.is_none()
+                && port == AUTO_PORT
+            {
+                continue;
+            }
             let destination = params
                 .multicast_ip
                 .or(own)
                 .ok_or_else(|| format!("There is no address to receive on on the {leg} network"))?;
-            let port = params.destination_port.or(AUTO_PORT);
+            // without a sender's address, any sender is accepted
             let origin_ip = params
                 .source_ip
                 .or(from_sdp.as_ref().map(|it| it.origin_ip))
-                .or(current.as_ref().map(|it| it.origin_ip))
-                .ok_or_else(|| {
-                    "source_ip is needed: VSC receivers only accept packets from their sender"
-                        .to_owned()
-                })?;
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
             let rtcp_port = match &from_sdp {
                 Some(it) => it.rtcp_port,
                 None => current.and_then(|it| it.rtcp_port),
@@ -1936,8 +1944,7 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                 origin_ip,
                 rtcp_port,
             });
-            params.source_ip = Some(origin_ip);
-            params.destination_port = AutoOr::Value(port);
+            params.source_ip = Some(origin_ip).filter(|it| !it.is_unspecified());
         }
         let [primary, secondary] = legs;
         match primary {
