@@ -1,0 +1,23 @@
+# The DKMS hook silently skips kernels without headers, so the module would be missing without any
+# error. Only directories of installed kernels have a pkgbase; others are leftovers of removed ones.
+_warn_missing_headers() {
+  local dir pkgbase
+  for dir in /usr/lib/modules/*/; do
+    [ -f "${dir}pkgbase" ] || continue
+    [ -d "${dir}build/include" ] && continue
+    read -r pkgbase < "${dir}pkgbase"
+    cat <<MSG
+==> WARNING: No headers found for kernel $(basename "$dir") ($pkgbase).
+    The module snd-aes67vsc can't be built for it, and the virtual sound card won't start on it.
+    Install them, and DKMS builds the module: pacman -Syu $pkgbase-headers
+MSG
+  done
+}
+
+post_install() {
+  _warn_missing_headers
+}
+
+post_upgrade() {
+  _warn_missing_headers
+}
