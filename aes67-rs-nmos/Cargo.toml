@@ -3,13 +3,22 @@ name = "aes67-rs-nmos"
 version = "5.0.4"
 edition = "2024"
 publish = false
-description = "A peer-to-peer AMWA NMOS node: IS-04 Node API, IS-05 Connection API and DNS-SD over mDNS"
+description = "A peer-to-peer AMWA NMOS node: IS-04 Node API, IS-05 Connection API, IS-12 Control Protocol and DNS-SD over mDNS"
 
 [dependencies]
 axum = { workspace = true }
 hickory-resolver = { workspace = true, features = ["tokio", "system-config"] }
 mdns-sd = { workspace = true }
-nmos-rs = { workspace = true, features = ["bcp-002-01", "bcp-002-02", "bcp-004-01", "is-08"] }
+nmos-rs = { workspace = true, features = [
+    "bcp-002-01",
+    "bcp-002-02",
+    "bcp-004-01",
+    "bcp-008-01",
+    "bcp-008-02",
+    "constraint-check",
+    "is-08",
+    "is-12",
+] }
 rand = { workspace = true, features = ["thread_rng"] }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -22,5 +31,7 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v5", "serde"] }
 
 [dev-dependencies]
+futures-util = "0.3"
 tokio = { workspace = true, features = ["full", "test-util"] }
+tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }

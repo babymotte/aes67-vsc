@@ -40,6 +40,8 @@ use uuid::Uuid;
 
 pub const NODE_API_VERSION: &str = "v1.3";
 pub const CONNECTION_API_VERSION: &str = "v1.1";
+/// The version of the IS-12 control protocol.
+pub const CONTROL_PROTOCOL_VERSION: &str = "v1.0";
 pub const CLOCK_NAME: &str = "clk0";
 pub const TRANSPORT_RTP: &str = "urn:x-nmos:transport:rtp";
 pub const TRANSPORT_RTP_MCAST: &str = "urn:x-nmos:transport:rtp.mcast";
@@ -294,6 +296,14 @@ pub fn build(description: &NodeDescription) -> BTreeMap<Kind, BTreeMap<Uuid, Val
                 json!({
                     "type": "urn:x-nmos:control:cm-ctrl/v1.0",
                     "href": format!("{b}/x-nmos/channelmapping/{MAPPING_API_VERSION}/"),
+                    "authorization": false,
+                }),
+                json!({
+                    "type": "urn:x-nmos:control:ncp/v1.0",
+                    "href": format!(
+                        "{}/x-nmos/ncp/{CONTROL_PROTOCOL_VERSION}",
+                        b.replacen("http", "ws", 1),
+                    ),
                     "authorization": false,
                 }),
             ]
@@ -572,6 +582,7 @@ pub(crate) mod test {
             asset: AssetDescription {
                 manufacturer: "Acme".to_owned(),
                 product: "Virtual Sound Card".to_owned(),
+                version: "1.2.3".to_owned(),
                 function: "Sound Card".to_owned(),
             },
             hostname: "host".to_owned(),
@@ -639,6 +650,7 @@ pub(crate) mod test {
                 sdp: None,
             }],
             registry: Default::default(),
+            control_settings: Default::default(),
         }
     }
 

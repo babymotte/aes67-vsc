@@ -86,6 +86,9 @@ struct ReceiverStats {
     lost_packets: EventCount,
     /// Packets whose first copy arrived too late for playout.
     late_packets: EventCount,
+    /// Packets that were discarded because of their content.
+    #[serde(default)]
+    invalid_packets: EventCount,
     muted: bool,
     legs: Legs<LegStats>,
     /// The average difference in arrival time between the legs of a redundant stream.
@@ -142,6 +145,8 @@ struct PhcLegData {
 struct PtpData {
     available: bool,
     unavailable_reason: Option<String>,
+    /// The clock's own identity.
+    clock_identity: Option<String>,
     port_state: Option<String>,
     gm_present: Option<bool>,
     grandmaster: Option<String>,
@@ -197,6 +202,7 @@ impl From<&PtpStatus> for PtpData {
             PtpStatus::Available(info) => PtpData {
                 available: true,
                 unavailable_reason: None,
+                clock_identity: Some(info.clock_identity.to_string()),
                 port_state: info.port_state.map(|it| format!("{it:?}")),
                 gm_present: Some(info.gm_present),
                 grandmaster: info.grandmaster().map(|it| it.to_string()),
@@ -677,6 +683,19 @@ impl ObservabilityActor {
             } => {
                 self.receiver_late_packets_changed(receiver, leg, late_packets, timestamp)
                     .await;
+            }
+            ReceiverStatsReport::InvalidPackets {
+                receiver,
+                invalid_packets,
+                timestamp,
+            } => {
+                self.update_receiver_stats(receiver, |stats| {
+                    stats.invalid_packets = EventCount {
+                        count: invalid_packets,
+                        last: Some(timestamp),
+                    }
+                })
+                .await;
             }
             ReceiverStatsReport::LegStatus { receiver, leg, up } => {
                 self.receiver_leg_status_changed(receiver, leg, up).await;

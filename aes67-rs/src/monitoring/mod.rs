@@ -289,6 +289,13 @@ pub enum ReceiverStatsReport {
         late_packets: usize,
         timestamp: SystemTime,
     },
+    /// The total number of packets discarded so far because they were no valid RTP packets, or their
+    /// timestamps did not continue the stream.
+    InvalidPackets {
+        receiver: String,
+        invalid_packets: usize,
+        timestamp: SystemTime,
+    },
     Muted {
         receiver: String,
         muted: bool,

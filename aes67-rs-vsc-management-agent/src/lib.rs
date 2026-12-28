@@ -28,6 +28,7 @@ mod nmos;
 mod ravenna;
 mod rest;
 pub mod routing;
+mod stream_status;
 
 use crate::{
     autostart::{Autostart, Decision},

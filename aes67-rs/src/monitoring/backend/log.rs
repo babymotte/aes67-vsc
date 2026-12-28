@@ -59,6 +59,7 @@ struct ReceiverLog {
     /// Totals so far, indexed by [`scope_index`].
     lost_packets: [usize; 3],
     late_packets: [usize; 3],
+    invalid_packets: usize,
     link_offset_exceeded: bool,
     /// Whether packets arrive before their timestamps on average.
     packets_early: bool,
@@ -174,6 +175,7 @@ fn receiver_state(receivers: &mut HashMap<String, ReceiverLog>, state: ReceiverS
                     link_offset: config.link_offset.get(),
                     lost_packets: [0; 3],
                     late_packets: [0; 3],
+                    invalid_packets: 0,
                     link_offset_exceeded: false,
                     packets_early: false,
                     has_played: false,
@@ -258,6 +260,21 @@ fn receiver_stats(receivers: &mut HashMap<String, ReceiverLog>, stats: ReceiverS
             } else {
                 warn!("{message}");
             }
+        }
+        ReceiverStatsReport::InvalidPackets {
+            receiver,
+            invalid_packets,
+            ..
+        } => {
+            let Some(r) = receivers.get_mut(&receiver) else {
+                return;
+            };
+            let new = invalid_packets.saturating_sub(r.invalid_packets);
+            r.invalid_packets = invalid_packets;
+            warn!(
+                "Receiver '{}' ({receiver}) discarded {new} invalid packet(s), {invalid_packets} in total",
+                r.label
+            );
         }
         ReceiverStatsReport::LegStatus { receiver, leg, up } => {
             let label = receivers

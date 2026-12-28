@@ -117,7 +117,7 @@ pub fn find_nic_for_ip(ip: IpAddr) -> ConfigResult<NetworkInterface> {
 /// under RCU and takes a few microseconds. Reading `/sys/class/net/<if>/carrier` instead needs the RTNL
 /// lock and retries while anyone else holds it (e.g. while a network namespace or an interface is created or
 /// deleted), which stalled every sender thread at the same time for tens of milliseconds and more.
-pub(crate) fn link_up(interface: &str) -> Option<bool> {
+pub fn link_up(interface: &str) -> Option<bool> {
     let flags = interface_flags(interface).ok()?;
     Some(flags & libc::IFF_UP != 0 && flags & libc::IFF_RUNNING != 0)
 }

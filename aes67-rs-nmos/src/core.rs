@@ -23,6 +23,7 @@ use crate::{
         Activation, ActivationMode, ActivationPatch, AutoOr, InvalidPatch, ReceiverPatch,
         ReceiverSetup, ReceiverTransportParams, SenderPatch, SenderSetup,
     },
+    control::{Control, ControlSettings, MonitorKind},
     description::{LegDescription, NodeDescription},
     ids::{self, StreamKey},
     mapping::{self, Mapping, RoutingChange},
@@ -75,6 +76,13 @@ pub trait ConnectionBackend: Send + Sync + 'static {
         sdp: &str,
         legs: usize,
     ) -> Result<Vec<ReceiverTransportParams>, String>;
+
+    /// Keep what controllers have set through the control protocol, for
+    /// [`NodeDescription::control_settings`] after a restart.
+    fn store_control_settings(
+        &self,
+        settings: ControlSettings,
+    ) -> BoxFuture<'_, Result<(), String>>;
 }
 
 /// An error response of the APIs.
@@ -123,6 +131,7 @@ pub(crate) trait Endpoint: Clone + Serialize + PartialEq + Send + Sync + 'static
     type Patch: DeserializeOwned + Send + 'static;
     /// The kind of the IS-04 resource.
     const KIND: Kind;
+    const MONITOR: MonitorKind;
 
     fn activation(&self) -> &Activation;
     fn activation_mut(&mut self) -> &mut Activation;
@@ -149,6 +158,7 @@ pub(crate) trait Endpoint: Clone + Serialize + PartialEq + Send + Sync + 'static
 impl Endpoint for SenderSetup {
     type Patch = SenderPatch;
     const KIND: Kind = Kind::Sender;
+    const MONITOR: MonitorKind = MonitorKind::Sender;
 
     fn activation(&self) -> &Activation {
         &self.activation
@@ -211,6 +221,7 @@ impl Endpoint for SenderSetup {
 impl Endpoint for ReceiverSetup {
     type Patch = ReceiverPatch;
     const KIND: Kind = Kind::Receiver;
+    const MONITOR: MonitorKind = MonitorKind::Receiver;
 
     fn activation(&self) -> &Activation {
         &self.activation
@@ -288,6 +299,7 @@ pub(crate) struct Core {
     senders: Mutex<HashMap<Uuid, Connection<SenderSetup>>>,
     receivers: Mutex<HashMap<Uuid, Connection<ReceiverSetup>>>,
     pub(crate) mapping: Mutex<Mapping>,
+    pub(crate) control: Control,
     pub(crate) backend: Arc<dyn ConnectionBackend>,
     /// Counts changes of the published resources or the description.
     changes: watch::Sender<u64>,
@@ -305,6 +317,7 @@ impl Core {
             senders: Mutex::default(),
             receivers: Mutex::default(),
             mapping: Mutex::default(),
+            control: Control::new(),
             backend,
             changes: watch::Sender::new(0),
             settle_timeout: SETTLE_TIMEOUT,
@@ -360,6 +373,9 @@ impl Core {
                 None => published.registry.clear(),
             }
             published.description = description.clone();
+            if let Some(description) = &description {
+                self.control.set_description(description);
+            }
             legs_changed
         };
         // before the connections are synced, which waits for activations that wait for this, see
@@ -373,7 +389,8 @@ impl Core {
     }
 
     /// An activation changes the IS-04 resource, even if it leaves everything as it was.
-    fn activated<E: Endpoint>(&self, id: &Uuid) {
+    fn activated<E: Endpoint>(&self, id: &Uuid, key: StreamKey) {
+        self.control.activated(E::MONITOR, key);
         let touched = self
             .published
             .write()
@@ -541,7 +558,7 @@ impl Core {
                 match result {
                     Ok(mut active) => {
                         self.settle(connection.key, &active).await;
-                        self.activated::<E>(&id);
+                        self.activated::<E>(&id, connection.key);
                         *active.activation_mut() = applied.clone();
                         connection.active = active;
                         let mut response = connection.staged.clone();
@@ -594,7 +611,7 @@ impl Core {
         match E::activate(&*self.backend, connection.key, request).await {
             Ok(mut active) => {
                 self.settle(connection.key, &active).await;
-                self.activated::<E>(&id);
+                self.activated::<E>(&id, connection.key);
                 *active.activation_mut() = Activation {
                     activation_time: Some(TaiTime::now()),
                     ..scheduled
@@ -618,6 +635,7 @@ pub(crate) mod test {
     pub struct TestBackend {
         pub sender_activations: StdMutex<Vec<(StreamKey, SenderSetup)>>,
         pub routing_changes: StdMutex<Vec<RoutingChange>>,
+        pub control_settings: StdMutex<ControlSettings>,
         pub fail: std::sync::atomic::AtomicBool,
     }
 
@@ -668,6 +686,14 @@ pub(crate) mod test {
             _legs: usize,
         ) -> Result<Vec<ReceiverTransportParams>, String> {
             Ok(vec![])
+        }
+
+        fn store_control_settings(
+            &self,
+            settings: ControlSettings,
+        ) -> BoxFuture<'_, Result<(), String>> {
+            *self.control_settings.lock().unwrap() = settings;
+            Box::pin(async { Ok(()) })
         }
     }
 

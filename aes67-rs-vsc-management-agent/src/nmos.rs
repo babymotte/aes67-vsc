@@ -15,7 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-//! The virtual sound card as an NMOS node (IS-04, IS-05, IS-08), peer-to-peer without a registry.
+//! The virtual sound card as an NMOS node (IS-04, IS-05, IS-08, IS-12), peer-to-peer without a registry.
 //!
 //! The node's description is built from the configuration in worterbuch and from what the API actor
 //! reports about running streams ([`NmosRuntime`]). It is rebuilt whenever either changes, and every few
@@ -29,12 +29,14 @@
 //! - `config/nmos/seed`: the random seed resource ids are derived from, created on first use
 //! - `config/nmos/streamNumbers`: the number each stream was given when it was first published, see
 //!   [`StreamNumbers`]
+//! - `config/nmos/control`: what controllers have set in the device model (IS-12), e.g. labels
 
 use crate::{
     ManagementAgentApi,
     config_store::ConfigStore,
     configured_streams, current_ipv4,
     routing::{DeviceConfig, Routing},
+    stream_status,
 };
 use aes67_rs::{
     config::adjust_labels_for_channel_count,
@@ -44,8 +46,8 @@ use aes67_rs::{
     receiver::config::{MAX_SDP_CHANNELS, PartialReceiverConfig},
 };
 use aes67_rs_nmos::{
-    BoxFuture, ConnectionBackend, NodeDescription, RegistrationStatus, RegistryService,
-    RegistrySettings,
+    BoxFuture, ConnectionBackend, ControlSettings, NodeDescription, RegistrationStatus,
+    RegistryService, RegistrySettings,
     connection::{AutoOr, ReceiverSetup, ReceiverTransportParams, SenderSetup},
     description::{
         AssetDescription, ClockDescription, DeviceDescription, InterfaceDescription,
@@ -138,8 +140,18 @@ pub(crate) fn start(
     http_port: u16,
 ) -> Router {
     let (tx, rx) = watch::channel(None);
+    let (statuses_tx, statuses) = watch::channel(Default::default());
     let runtime = api.nmos_runtime();
-    let node = aes67_rs_nmos::start(subsys, rx, Arc::new(Backend { api }));
+    let backend = Backend {
+        api,
+        wb: wb.clone(),
+        app_id: app_id.clone(),
+    };
+    let (status_wb, status_app, descriptions) = (wb.clone(), app_id.clone(), rx.clone());
+    subsys.spawn("nmos-stream-status", move |s: Subsystem| async move {
+        stream_status::run(s, status_app, status_wb, descriptions, statuses_tx).await
+    });
+    let node = aes67_rs_nmos::start(subsys, rx, statuses, Arc::new(backend));
     let (status_wb, status_app) = (wb.clone(), app_id.clone());
     let (registration, registries) = (node.registration, node.registries);
     subsys.spawn("nmos-registration-status", move |s: Subsystem| async move {
@@ -199,6 +211,16 @@ async fn run(
             return;
         }
     };
+    let control_settings = match wb
+        .get::<ControlSettings>(control_settings_key(&app_id))
+        .await
+    {
+        Ok(settings) => settings.unwrap_or_default(),
+        Err(e) => {
+            warn!("Could not load what NMOS controllers have set, NMOS is not available: {e}");
+            return;
+        }
+    };
     wb.set_async(topic!(app_id, "nmos", "supported"), true)
         .await
         .ok();
@@ -228,7 +250,12 @@ async fn run(
     loop {
         let rt = runtime.borrow_and_update().clone();
         let known_numbers = numbers.clone();
-        let description = describe(&wb, &app_id, seed, &mut numbers, &rt, http_port).await;
+        let description = describe(&wb, &app_id, seed, &mut numbers, &rt, http_port)
+            .await
+            .map(|it| NodeDescription {
+                control_settings: control_settings.clone(),
+                ..it
+            });
         // stored before they are published, so that they are still the same after a restart
         if numbers != known_numbers
             && let Err(e) = wb.set(numbers_key.clone(), &numbers).await
@@ -547,6 +574,7 @@ async fn describe(
         asset: AssetDescription {
             manufacturer: MANUFACTURER.to_owned(),
             product: PRODUCT.to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
             function: FUNCTION.to_owned(),
         },
         hostname,
@@ -560,6 +588,7 @@ async fn describe(
         senders,
         receivers,
         registry,
+        control_settings: ControlSettings::default(),
     })
 }
 
@@ -610,8 +639,14 @@ pub(crate) fn sdp_transport_params(
         .collect())
 }
 
+fn control_settings_key(app_id: &str) -> String {
+    topic!(app_id, "config", "nmos", "control")
+}
+
 struct Backend {
     api: ManagementAgentApi,
+    wb: Worterbuch,
+    app_id: String,
 }
 
 impl ConnectionBackend for Backend {
@@ -641,6 +676,18 @@ impl ConnectionBackend for Backend {
         legs: usize,
     ) -> Result<Vec<ReceiverTransportParams>, String> {
         sdp_transport_params(sdp, legs)
+    }
+
+    fn store_control_settings(
+        &self,
+        settings: ControlSettings,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.wb
+                .set(control_settings_key(&self.app_id), settings)
+                .await
+                .map_err(|e| e.to_string())
+        })
     }
 }
 

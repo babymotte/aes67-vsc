@@ -18,7 +18,9 @@
 //! An AMWA NMOS node: the IS-04 v1.3 Node API, the IS-05 v1.1 Connection API for RTP senders and
 //! receivers, registration with a Registration API found via DNS-SD (unicast or multicast) or
 //! configured, and peer-to-peer discovery via mDNS while no registry can be used. The IS-08 v1.0
-//! Channel Mapping API controls the routing between the streams and the audio device.
+//! Channel Mapping API controls the routing between the streams and the audio device. Controllers follow
+//! the health of the streams with the monitors of BCP-008-01 and BCP-008-02, over the IS-12 v1.0 control
+//! protocol.
 //!
 //! The backend describes the node with a [`NodeDescription`] whenever something may have changed, and
 //! carries out activations through a [`ConnectionBackend`]. [`start`] returns the router serving the
@@ -26,6 +28,7 @@
 //! registration.
 
 pub mod connection;
+mod control;
 mod core;
 pub mod description;
 mod http;
@@ -34,9 +37,11 @@ pub mod mapping;
 mod mdns;
 pub mod model;
 pub mod registration;
+pub mod status;
 pub mod tai;
 
 pub use crate::core::{BoxFuture, ConnectionBackend};
+pub use control::ControlSettings;
 pub use description::NodeDescription;
 pub use registration::{
     RegistrationMode, RegistrationStatus,
@@ -46,6 +51,7 @@ pub use registration::{
 use crate::core::Core;
 use axum::Router;
 use registration::Timing;
+use status::StreamStatuses;
 use std::sync::Arc;
 use tokio::{
     select,
@@ -65,10 +71,11 @@ pub struct Node {
 }
 
 /// Start the node in a child of `subsys`. It publishes the descriptions it receives, nothing while it
-/// receives `None`.
+/// receives `None`. `statuses` tells it how the streams are doing.
 pub fn start(
     subsys: &Subsystem,
     descriptions: watch::Receiver<Option<NodeDescription>>,
+    statuses: watch::Receiver<StreamStatuses>,
     backend: Arc<dyn ConnectionBackend>,
 ) -> Node {
     let core = Arc::new(Core::new(backend));
@@ -76,7 +83,14 @@ pub fn start(
     let (registries_tx, registries) = watch::channel(Vec::new());
     let corec = core.clone();
     subsys.spawn("nmos", move |s: Subsystem| {
-        run(s, corec, descriptions, registration_tx, registries_tx)
+        run(
+            s,
+            corec,
+            descriptions,
+            statuses,
+            registration_tx,
+            registries_tx,
+        )
     });
     Node {
         router: http::router(core),
@@ -89,6 +103,7 @@ async fn run(
     subsys: Subsystem,
     core: Arc<Core>,
     mut descriptions: watch::Receiver<Option<NodeDescription>>,
+    statuses: watch::Receiver<StreamStatuses>,
     registration: watch::Sender<RegistrationStatus>,
     registries: watch::Sender<Vec<RegistryService>>,
 ) {
@@ -105,6 +120,10 @@ async fn run(
     let corec = core.clone();
     subsys.spawn("registration", move |s: Subsystem| {
         registration::run(s, corec, services, requery, registration, Timing::default())
+    });
+    let corec = core.clone();
+    subsys.spawn("control", move |s: Subsystem| {
+        control::run(s, corec, statuses)
     });
     loop {
         let description = descriptions.borrow_and_update().clone();

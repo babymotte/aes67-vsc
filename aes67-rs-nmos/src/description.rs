@@ -18,7 +18,7 @@
 //! What the backend tells the node about itself. The node turns it into NMOS resources and works out
 //! which of them changed.
 
-use crate::{ids::StreamKey, registration::discovery::RegistrySettings};
+use crate::{control::ControlSettings, ids::StreamKey, registration::discovery::RegistrySettings};
 use std::net::IpAddr;
 use uuid::Uuid;
 
@@ -50,6 +50,10 @@ pub struct NodeDescription {
     pub receivers: Vec<ReceiverDescription>,
     /// Where the node finds a Registration API to register with.
     pub registry: RegistrySettings,
+    /// What controllers have set through the control protocol, as last given to
+    /// [`store_control_settings`](crate::ConnectionBackend::store_control_settings) before the start. Only
+    /// that of the first description is used.
+    pub control_settings: ControlSettings,
 }
 
 /// What the node and its device are (BCP-002-02). The node id serves as the instance identifier.
@@ -59,6 +63,8 @@ pub struct AssetDescription {
     /// Also the name of the natural group all streams belong to (BCP-002-01), so it must neither
     /// change nor contain a colon.
     pub product: String,
+    /// The version of the product.
+    pub version: String,
     /// What the device does, e.g. `Decoder`.
     pub function: String,
 }

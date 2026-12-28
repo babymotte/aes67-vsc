@@ -15,18 +15,20 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-//! The IS-04 Node API, the IS-05 Connection API and the IS-08 Channel Mapping API.
+//! The IS-04 Node API, the IS-05 Connection API, the IS-08 Channel Mapping API and the WebSocket of the
+//! IS-12 control protocol.
 
 use crate::{
     connection::{ReceiverSetup, SenderSetup},
+    control,
     core::{ApiError, Core, Endpoint},
     mapping::{self, MAPPING_API_VERSION},
-    model::{self, CONNECTION_API_VERSION, Kind, NODE_API_VERSION},
+    model::{self, CONNECTION_API_VERSION, CONTROL_PROTOCOL_VERSION, Kind, NODE_API_VERSION},
 };
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, State, WebSocketUpgrade},
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{MethodRouter, any, get, post, put},
@@ -272,10 +274,24 @@ pub(crate) fn router(core: Arc<Core>) -> Router {
         get(map_activation).delete(cancel_map_activation),
     );
 
+    router = route(
+        router,
+        &format!("/x-nmos/ncp/{CONTROL_PROTOCOL_VERSION}"),
+        // HTTP/2 opens WebSockets with CONNECT
+        get(control_protocol).connect(control_protocol),
+    );
+
     // unknown paths below /x-nmos, rather than the web UI that serves every other path
     router = router.route("/x-nmos/{*rest}", any(not_found));
 
     router.layer(cors()).with_state(core)
+}
+
+async fn control_protocol(State(core): Shared, upgrade: WebSocketUpgrade) -> ApiResult<Response> {
+    core.read(|_, _| ())?;
+    Ok(upgrade
+        .max_message_size(control::MAX_MESSAGE_SIZE)
+        .on_upgrade(|socket| control::serve(socket, core)))
 }
 
 async fn method_not_allowed() -> ApiError {

@@ -116,6 +116,8 @@ pub struct ReceiverStats {
     stream: SeqWindow<STREAM_WINDOW, (Leg, Frames)>,
     stream_lost: Counter,
     stream_late: Counter,
+    /// Packets that were discarded because of their content.
+    invalid: Counter,
     skew: IntervalStats,
 }
 
@@ -137,6 +139,7 @@ impl ReceiverStats {
             stream: SeqWindow::new(),
             stream_lost: Counter::default(),
             stream_late: Counter::default(),
+            invalid: Counter::default(),
             skew: IntervalStats::default(),
         }
     }
@@ -164,7 +167,8 @@ impl ReceiverStats {
                 // TODO: no ReceiverStatsReport variant exists yet
             }
             RxStats::InconsistentTimestamp(_) => {
-                // TODO: no ReceiverStatsReport variant exists yet
+                self.invalid.add(1);
+                self.report_invalid_packets().await;
             }
             RxStats::PacketReceived {
                 leg,
@@ -191,7 +195,8 @@ impl ReceiverStats {
                     "{}: Received malformed rtp packet on {leg} leg: {e}",
                     self.id
                 );
-                // TODO publish
+                self.invalid.add(1);
+                self.report_invalid_packets().await;
             }
             RxStats::TimeTravellingPacket {
                 leg,
@@ -236,6 +241,22 @@ impl ReceiverStats {
                     .await
                     .ok();
             }
+        }
+    }
+
+    /// Reported on their own: a stream may consist of nothing but invalid packets.
+    async fn report_invalid_packets(&mut self) {
+        if let Some(invalid_packets) = self.invalid.due() {
+            self.tx
+                .send(Report::Stats(StatsReport::Receiver(
+                    ReceiverStatsReport::InvalidPackets {
+                        receiver: self.id.clone(),
+                        invalid_packets,
+                        timestamp: SystemTime::now(),
+                    },
+                )))
+                .await
+                .ok();
         }
     }
 
@@ -390,6 +411,7 @@ impl ReceiverStats {
     }
 
     async fn report_due_stats(&mut self) {
+        self.report_invalid_packets().await;
         let now = SystemTime::now();
         let mut reports = vec![];
 
@@ -732,5 +754,29 @@ mod test {
             }
         }
         assert_eq!(changes, [(48, 300), (6, 48)]);
+    }
+
+    #[tokio::test]
+    async fn invalid_packets_are_reported_without_any_valid_one() {
+        let (tx, mut rx) = mpsc::channel(1024);
+        let mut stats = ReceiverStats::new("rx".to_owned(), None, tx);
+        let malformed = || RxStats::MalformedRtpPacket(Leg::Primary, "too short".to_owned());
+        stats.process(malformed()).await;
+        stats
+            .process(RxStats::InconsistentTimestamp(Leg::Primary))
+            .await;
+        // not more often than once per interval
+        assert!(rx.try_recv().is_err());
+        stats.invalid.changed_since = Instant::now().checked_sub(REPORT_INTERVAL);
+        stats.process(malformed()).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Report::Stats(StatsReport::Receiver(
+                ReceiverStatsReport::InvalidPackets {
+                    invalid_packets: 3,
+                    ..
+                }
+            )))
+        ));
     }
 }
