@@ -25,7 +25,7 @@
 //! - `config/ravenna/nodeName`: its user defined name; the NMOS label or the host name by default
 //! - `config/ravenna/rtspPort`: the port of its RTSP server, [`DEFAULT_RTSP_PORT`] by default
 
-use crate::nmos::hostname;
+use crate::nmos::{MANUFACTURER, PRODUCT, hostname};
 use aes67_rs::legs::{Leg, Legs};
 use aes67_rs_discovery::{DiscoveryApi, ravenna::RavennaConfig};
 use std::time::Duration;
@@ -152,11 +152,15 @@ fn machine_id() -> Option<String> {
 }
 
 /// A name unique to this machine, as RAVENNA wants one combined from vendor, product and serial number
-/// (section 3.5.1).
+/// (section 3.5.1). It is an mDNS instance name, which can't be longer than 63 bytes, so long host names
+/// are cut off.
 fn vendor_node_id(hostname: &str, machine_id: Option<&str>) -> String {
     match machine_id {
-        Some(id) => format!("AES67-VSC {hostname} {}", &id[..id.len().min(8)]),
-        None => format!("AES67-VSC {hostname}"),
+        Some(id) => format!(
+            "{MANUFACTURER} {PRODUCT} {hostname:.36} {}",
+            &id[..id.len().min(8)]
+        ),
+        None => format!("{MANUFACTURER} {PRODUCT} {hostname:.36}"),
     }
 }
 
@@ -168,12 +172,19 @@ mod test {
     fn vendor_node_id_names_product_host_and_machine() {
         assert_eq!(
             vendor_node_id("studio", Some("0123456789abcdef")),
-            "AES67-VSC studio 01234567"
+            "bbmsoft AES67-VSC studio 01234567"
         );
         assert_eq!(
             vendor_node_id("studio", Some("0123")),
-            "AES67-VSC studio 0123"
+            "bbmsoft AES67-VSC studio 0123"
         );
-        assert_eq!(vendor_node_id("studio", None), "AES67-VSC studio");
+        assert_eq!(vendor_node_id("studio", None), "bbmsoft AES67-VSC studio");
+    }
+
+    #[test]
+    fn vendor_node_id_fits_into_a_dns_label() {
+        let id = vendor_node_id(&"h".repeat(63), Some("0123456789abcdef"));
+        assert_eq!(id.len(), 63);
+        assert!(id.ends_with(" 01234567"));
     }
 }

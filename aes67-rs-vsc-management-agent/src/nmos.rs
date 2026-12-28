@@ -68,10 +68,10 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 /// Changes arriving within this time are taken over together.
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
-/// What the VSC is for NMOS controllers (BCP-002-02). The product also names the natural group of all
-/// streams (BCP-002-01), which must never change.
-const MANUFACTURER: &str = "AES67-VSC";
-const PRODUCT: &str = "AES67 Virtual Sound Card";
+/// What the VSC is for NMOS controllers (BCP-002-02), and in its RAVENNA vendor node ID. The product
+/// also names the natural group of all streams (BCP-002-01), which must never change.
+pub(crate) const MANUFACTURER: &str = "bbmsoft";
+pub(crate) const PRODUCT: &str = "AES67-VSC";
 const FUNCTION: &str = "Virtual Sound Card";
 
 /// What the API actor knows about the running virtual sound card that the configuration doesn't say.
