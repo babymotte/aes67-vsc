@@ -405,14 +405,23 @@ async fn describe(
         let Ok(config) = store.fetch_sender_config(id).await else {
             continue;
         };
-        let destinations = (0..legs.len())
-            .map(|i| {
-                config
-                    .legs
-                    .get(leg(i))
-                    .map(|it| (it.target.ip(), it.target.port()))
-            })
-            .collect();
+        let sdp = runtime.sdps.get(&id).cloned();
+        // the configuration changes before the running sender does. Taking the destinations from the
+        // session description makes both change at once, so that a controller fetching the transport
+        // file after an activation never gets the previous one
+        let destinations = sdp
+            .as_deref()
+            .and_then(|sdp| sdp_destinations(sdp, legs.len()))
+            .unwrap_or_else(|| {
+                (0..legs.len())
+                    .map(|i| {
+                        config
+                            .legs
+                            .get(leg(i))
+                            .map(|it| (it.target.ip(), it.target.port()))
+                    })
+                    .collect()
+            });
         senders.push(SenderDescription {
             key: id,
             label: config.label,
@@ -429,7 +438,7 @@ async fn describe(
             bit_depth: bit_depth(config.audio_format.frame_format.sample_format),
             destinations,
             running: runtime.running_senders.contains(&id),
-            sdp: runtime.sdps.get(&id).cloned(),
+            sdp,
             receiver_id: uuid_value(
                 string(wb, topic!(app_id, "config", "tx", id, "nmos", "receiverId")).await,
             ),
@@ -566,6 +575,20 @@ fn bit_depth(format: SampleFormat) -> u8 {
     }
 }
 
+/// Where a session description sends each of `legs` legs, `None` for legs it doesn't describe.
+fn sdp_destinations(sdp: &str, legs: usize) -> Option<Vec<Option<(IpAddr, u16)>>> {
+    let described = PartialReceiverConfig::from_sdp_content(sdp).ok()?.legs?;
+    Some(
+        (0..legs)
+            .map(|i| {
+                described
+                    .get(leg(i))
+                    .map(|it| (it.source.ip(), it.source.port()))
+            })
+            .collect(),
+    )
+}
+
 /// The transport parameters a session description gives each leg.
 pub(crate) fn sdp_transport_params(
     sdp: &str,
@@ -679,6 +702,79 @@ a=mid:secondary
     fn millis_have_no_rounding_noise() {
         assert_eq!(millis(0.3), Some(0.3));
         assert_eq!(millis(4.0), Some(4.0));
+    }
+
+    /// While a sender's configuration is ahead of the sender, it is described as it is sending.
+    #[tokio::test]
+    async fn running_senders_are_described_by_their_sdp() {
+        const APP_ID: &str = "sender-description-test";
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(10))
+            .start_raw(async move |s: Subsystem| {
+                let mut config = worterbuch::Config::new(None).await.expect("config");
+                config.ws_endpoint = None;
+                config.tcp_endpoint = None;
+                config.unix_endpoint = None;
+                config.use_persistence = false;
+                let wb = worterbuch_client::local_client_wrapper(
+                    worterbuch::spawn_worterbuch(&s, config, None)
+                        .await
+                        .expect("worterbuch started"),
+                );
+                for (key, value) in [
+                    ("audio/sampleRate", json!(48000)),
+                    ("audio/nic/primary", json!("no-such-nic")),
+                    ("nmos/enabled", json!(true)),
+                    ("tx/1/channels", json!(2)),
+                    ("tx/1/sampleFormat", json!("L24")),
+                    ("tx/1/packetTime", json!(1.0)),
+                    ("tx/1/payloadType", json!(98)),
+                    ("tx/1/destination/primary/ip", json!("239.1.2.3")),
+                    ("tx/1/destination/primary/port", json!(6000)),
+                ] {
+                    wb.set(format!("{APP_ID}/config/{key}"), value)
+                        .await
+                        .expect("set");
+                }
+                let mut runtime = NmosRuntime::default();
+                let mut destinations = Vec::new();
+                for sdp in [None, Some(REDUNDANT)] {
+                    runtime.sdps = sdp.map(|it| (1, it.to_owned())).into_iter().collect();
+                    let numbers = &mut StreamNumbers::default();
+                    let node = describe(&wb, APP_ID, Uuid::nil(), numbers, &runtime, 80)
+                        .await
+                        .expect("enabled");
+                    destinations.push(node.senders[0].destinations.clone());
+                }
+                done_tx.send(destinations).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        let destinations = done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+        let to = |ip: [u8; 4], port| vec![Some((IpAddr::from(ip), port))];
+        assert_eq!(
+            destinations,
+            [to([239, 1, 2, 3], 6000), to([239, 69, 22, 33], 5004)]
+        );
+    }
+
+    #[test]
+    fn sdp_gives_destinations_per_leg() {
+        let primary = Some((IpAddr::from([239, 69, 22, 33]), 5004));
+        let secondary = Some((IpAddr::from([239, 69, 44, 55]), 5006));
+        assert_eq!(
+            sdp_destinations(REDUNDANT, 2),
+            Some(vec![primary, secondary])
+        );
+        assert_eq!(sdp_destinations(REDUNDANT, 1), Some(vec![primary]));
+        assert_eq!(sdp_destinations(SINGLE, 2).map(|it| it[1]), Some(None));
+        assert_eq!(sdp_destinations("garbage", 1), None);
     }
 
     #[test]

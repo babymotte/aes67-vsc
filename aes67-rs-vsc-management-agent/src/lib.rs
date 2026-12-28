@@ -2699,7 +2699,7 @@ mod sap_address_test {
     use super::*;
 
     #[derive(Clone)]
-    struct NoIo;
+    pub(super) struct NoIo;
 
     impl IoHandler for NoIo {
         async fn vsc_started(
@@ -2858,5 +2858,153 @@ mod sap_address_test {
                 Some("239.69.67.4".to_owned())
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod nmos_routing_test {
+    use super::{sap_address_test::NoIo, *};
+    use aes67_rs_nmos::description::ReceiverChannel as NmosReceiverChannel;
+
+    const APP_ID: &str = "nmos-routing-test";
+
+    fn change(
+        device_inputs: impl IntoIterator<Item = (usize, Option<(SessionId, usize)>)>,
+        senders: impl IntoIterator<Item = (SessionId, Vec<(usize, Option<usize>)>)>,
+    ) -> RoutingChange {
+        RoutingChange {
+            device_inputs: device_inputs
+                .into_iter()
+                .map(|(input, source)| {
+                    let source =
+                        source.map(|(receiver, channel)| NmosReceiverChannel { receiver, channel });
+                    (input, source)
+                })
+                .collect(),
+            senders: senders
+                .into_iter()
+                .map(|(id, outputs)| (id, outputs.into_iter().collect()))
+                .collect(),
+        }
+    }
+
+    async fn stored(wb: &Worterbuch) -> Option<Routing> {
+        wb.get(topic!(APP_ID, "config", "routing"))
+            .await
+            .expect("get")
+    }
+
+    /// Runs `test` with the ID of a configured sender that has never been started.
+    async fn with_sender<F>(
+        test: impl FnOnce(ManagementAgentApi, Worterbuch, SessionId) -> F + Send + 'static,
+    ) where
+        F: Future<Output = ()> + Send,
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(10))
+            .start_raw(async move |s: Subsystem| {
+                let mut config = worterbuch::Config::new(None).await.expect("config");
+                config.ws_endpoint = None;
+                config.tcp_endpoint = None;
+                config.unix_endpoint = None;
+                config.use_persistence = false;
+                let wb = worterbuch_client::local_client_wrapper(
+                    worterbuch::spawn_worterbuch(&s, config, None)
+                        .await
+                        .expect("worterbuch started"),
+                );
+                wb.set(topic!(APP_ID, "config", "audio", "sampleRate"), 48000)
+                    .await
+                    .expect("set");
+                let api = ManagementAgentApi::new(&s, APP_ID.to_owned(), wb.clone(), NoIo);
+                let sender = api.create_sender_config().await.expect("sender config");
+                test(api, wb, sender).await;
+                done_tx.send(()).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+    }
+
+    #[tokio::test]
+    async fn changes_are_applied_and_stored() {
+        with_sender(async |api, wb, sender| {
+            api.nmos_change_routing(change(
+                [(0, Some((7, 1))), (3, Some((7, 0)))],
+                [(sender, vec![(1, Some(5))])],
+            ))
+            .await
+            .expect("valid change");
+            let routing = stored(&wb).await.expect("stored");
+            let source = |channel| {
+                Some(ReceiverChannel {
+                    receiver: 7,
+                    channel,
+                })
+            };
+            assert_eq!(routing.inputs[..4], [source(1), None, None, source(0)]);
+            // the channel the change doesn't mention gets no device output
+            assert_eq!(routing.senders[&sender], [None, Some(5)]);
+
+            api.nmos_change_routing(change([(0, None)], [(sender, vec![(0, Some(2))])]))
+                .await
+                .expect("valid change");
+            let routing = stored(&wb).await.expect("stored");
+            assert_eq!(routing.inputs[..4], [None, None, None, source(0)]);
+            assert_eq!(routing.senders[&sender], [Some(2), Some(5)]);
+        })
+        .await;
+    }
+
+    /// Each failing change starts with a valid part, which must not be applied either.
+    #[tokio::test]
+    async fn failing_changes_leave_the_routing_untouched() {
+        with_sender(async |api, wb, sender| {
+            let valid = || change([(0, Some((7, 0)))], [(sender, vec![(0, Some(1))])]);
+            api.nmos_change_routing(valid())
+                .await
+                .expect("valid change");
+            let before = stored(&wb).await.expect("stored");
+
+            let unpatch = (0, None);
+            let failing = [
+                ("no such input", change([unpatch, (64, None)], [])),
+                (
+                    "no such output",
+                    change([unpatch], [(sender, vec![(0, None), (1, Some(64))])]),
+                ),
+                (
+                    "no such sender channel",
+                    change([unpatch], [(sender, vec![(0, None), (2, Some(0))])]),
+                ),
+                (
+                    "no such sender",
+                    change(
+                        [unpatch],
+                        [
+                            (sender, vec![(0, None)]),
+                            (SessionId::MAX, vec![(0, Some(0))]),
+                        ],
+                    ),
+                ),
+            ];
+            for (name, change) in failing {
+                assert!(api.nmos_change_routing(change).await.is_err(), "{name}");
+                assert_eq!(stored(&wb).await.as_ref(), Some(&before), "{name}");
+            }
+
+            // nor is anything of them left in the agent's memory, which the next change would store
+            api.nmos_change_routing(change([(1, None)], []))
+                .await
+                .expect("valid change");
+            assert_eq!(stored(&wb).await, Some(before));
+        })
+        .await;
     }
 }
