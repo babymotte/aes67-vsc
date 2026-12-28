@@ -29,7 +29,9 @@ use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
+    future::Future,
     net::IpAddr,
+    pin::Pin,
     str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
@@ -241,7 +243,7 @@ impl Browser {
         let scope = scope.clone();
         let rq = requery.clone();
         let subsys = parent.spawn("browser", async move |s: Subsystem| {
-            browse(s, scope, services, rq).await;
+            browse(s, scope, unicast_resolver(), services, rq).await;
             Ok::<(), std::convert::Infallible>(())
         });
         Self { subsys, requery }
@@ -272,6 +274,7 @@ fn publish(services: &watch::Sender<Vec<RegistryService>>, found: &Found) {
 async fn browse(
     subsys: Subsystem,
     scope: Scope,
+    resolver: Result<TokioResolver, String>,
     services: watch::Sender<Vec<RegistryService>>,
     requery: Arc<Notify>,
 ) {
@@ -294,7 +297,7 @@ async fn browse(
             }
         });
 
-    let resolver = match unicast_resolver() {
+    let resolver = match resolver {
         Ok(resolver) => Some(resolver),
         Err(e) => {
             warn!("Could not browse for NMOS registries via unicast DNS-SD: {e}");
@@ -319,6 +322,8 @@ async fn browse(
 
     let mut next_unicast = tokio::time::Instant::now();
     let mut last_unicast: Option<Instant> = None;
+    // runs next to everything else: a DNS server that doesn't respond takes it many seconds
+    let mut browsing: Option<Pin<Box<dyn Future<Output = Found> + Send + '_>>> = None;
     loop {
         select! {
             event = recv_mdns(events.as_ref()) => match event {
@@ -327,11 +332,15 @@ async fn browse(
                 },
                 None => break,
             },
-            _ = tokio::time::sleep_until(next_unicast), if resolver.is_some() => {
-                if let Some(resolver) = &resolver {
-                    browse_unicast(resolver, &domains, &mut found).await;
-                    publish(&services, &found);
-                }
+            _ = tokio::time::sleep_until(next_unicast), if resolver.is_some() && browsing.is_none() => {
+                browsing = resolver
+                    .as_ref()
+                    .map(|resolver| Box::pin(browse_unicast(resolver, &domains)) as _);
+            }
+            current = finished(&mut browsing) => {
+                browsing = None;
+                replace_unicast(&mut found, current);
+                publish(&services, &found);
                 last_unicast = Some(Instant::now());
                 next_unicast = tokio::time::Instant::now() + UNICAST_INTERVAL;
             }
@@ -366,6 +375,14 @@ fn start_mdns(interfaces: &[String]) -> mdns_sd::Result<ServiceDaemon> {
         )?;
     }
     Ok(daemon)
+}
+
+/// The result of what is running, never if nothing is.
+async fn finished<T>(running: &mut Option<Pin<Box<dyn Future<Output = T> + Send + '_>>>) -> T {
+    match running {
+        Some(running) => running.await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn recv_mdns(events: Option<&mdns_sd::Receiver<ServiceEvent>>) -> Option<ServiceEvent> {
@@ -463,8 +480,8 @@ fn unicast_domains(settings: &RegistrySettings) -> Vec<Name> {
     domains
 }
 
-/// Browse the domains for Registration APIs and replace the unicast ones in `found`.
-async fn browse_unicast(resolver: &TokioResolver, domains: &[Name], found: &mut Found) {
+/// Browse the domains for Registration APIs.
+async fn browse_unicast(resolver: &TokioResolver, domains: &[Name]) -> Found {
     resolver.clear_cache();
     let mut current = Found::new();
     for domain in domains {
@@ -492,7 +509,11 @@ async fn browse_unicast(resolver: &TokioResolver, domains: &[Name], found: &mut 
             }
         }
     }
+    current
+}
 
+/// Replace the Registration APIs in `found` that were found via unicast DNS-SD.
+fn replace_unicast(found: &mut Found, current: Found) {
     let before: Vec<_> = found
         .iter()
         .filter(|((source, _), _)| *source == DiscoverySource::Unicast)
@@ -599,6 +620,64 @@ mod test {
             txt(pairs),
             DiscoverySource::Multicast,
         )
+    }
+
+    /// A DNS server that doesn't respond keeps lookups busy for many seconds, which must not hold up
+    /// the browser, seen here by how fast it shuts down.
+    #[tokio::test]
+    async fn unresponsive_dns_does_not_block_browsing() {
+        use hickory_resolver::{
+            config::{ConnectionConfig, NameServerConfig, ResolverConfig},
+            net::runtime::TokioRuntimeProvider,
+        };
+
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut connection = ConnectionConfig::udp();
+        connection.port = silent.local_addr().unwrap().port();
+        let server = NameServerConfig::new("127.0.0.1".parse().unwrap(), true, vec![connection]);
+        let resolver = TokioResolver::builder_with_config(
+            ResolverConfig::from_name_servers(vec![server]),
+            TokioRuntimeProvider::default(),
+        )
+        .build()
+        .map_err(|e| e.to_string());
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(5))
+            .start_raw(async move |s: Subsystem| {
+                let scope = Scope {
+                    settings: RegistrySettings {
+                        url: None,
+                        domain: Some("example.test".to_owned()),
+                    },
+                    interfaces: vec!["lo".to_owned()],
+                };
+                let services = watch::Sender::new(Vec::new());
+                let browser = s
+                    .spawn("browser", async move |s: Subsystem| {
+                        browse(s, scope, resolver, services, Arc::default()).await;
+                        Ok::<(), std::convert::Infallible>(())
+                    })
+                    .expect("spawned");
+                // the lookup is running
+                let mut buf = [0; 512];
+                tokio::time::timeout(Duration::from_secs(2), silent.recv_from(&mut buf))
+                    .await
+                    .expect("DNS queried")
+                    .unwrap();
+                let start = Instant::now();
+                browser.request_local_shutdown();
+                browser.join().await.ok();
+                done_tx.send(start.elapsed()).ok();
+                s.request_global_shutdown();
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .await;
+        let elapsed = done_rx.try_recv().expect("test body completed");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
     }
 
     #[test]
