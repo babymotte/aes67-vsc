@@ -27,25 +27,28 @@
 //! - `config/nmos/label`: its label, the host name by default
 //! - `config/nmos/interfaces`: the network interfaces it is advertised on, the audio interfaces by default
 //! - `config/nmos/seed`: the random seed resource ids are derived from, created on first use
+//! - `config/nmos/streamNumbers`: the number each stream was given when it was first published, see
+//!   [`StreamNumbers`]
 
 use crate::{ManagementAgentApi, config_store::ConfigStore, configured_streams, current_ipv4};
 use aes67_rs::{
-    formats::{SampleFormat, SessionId},
+    formats::{MilliSeconds, SampleFormat, SessionId},
     legs::Leg,
     nic::find_nic_with_name,
-    receiver::config::PartialReceiverConfig,
+    receiver::config::{MAX_SDP_CHANNELS, PartialReceiverConfig},
 };
 use aes67_rs_nmos::{
     BoxFuture, ConnectionBackend, NodeDescription, RegistrationStatus, RegistryService,
     RegistrySettings,
     connection::{AutoOr, ReceiverSetup, ReceiverTransportParams, SenderSetup},
     description::{
-        ClockDescription, InterfaceDescription, LegDescription, ReceiverDescription,
-        ReceiverSource, SenderDescription,
+        AssetDescription, ClockDescription, InterfaceDescription, LegDescription,
+        ReceiverCapabilities, ReceiverDescription, ReceiverSource, SenderDescription,
     },
     ids,
 };
 use axum::Router;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -65,6 +68,12 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 /// Changes arriving within this time are taken over together.
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
+/// What the VSC is for NMOS controllers (BCP-002-02). The product also names the natural group of all
+/// streams (BCP-002-01), which must never change.
+const MANUFACTURER: &str = "AES67-VSC";
+const PRODUCT: &str = "AES67 Virtual Sound Card";
+const FUNCTION: &str = "Virtual Sound Card";
+
 /// What the API actor knows about the running virtual sound card that the configuration doesn't say.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct NmosRuntime {
@@ -82,6 +91,31 @@ pub(crate) struct PtpClock {
     pub gmid: [u8; 8],
     pub locked: bool,
     pub traceable: bool,
+}
+
+/// Short numbers for the streams, which give them a readable role in their natural group (BCP-002-01).
+/// Roles must never change, so they can neither contain the stream's name nor its current position.
+/// The numbers of deleted streams are not used again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct StreamNumbers {
+    tx: BTreeMap<SessionId, u32>,
+    rx: BTreeMap<SessionId, u32>,
+}
+
+impl StreamNumbers {
+    fn sender_role(&mut self, id: SessionId) -> String {
+        format!("Sender {:02}", Self::number(&mut self.tx, id))
+    }
+
+    fn receiver_role(&mut self, id: SessionId) -> String {
+        format!("Receiver {:02}", Self::number(&mut self.rx, id))
+    }
+
+    fn number(numbers: &mut BTreeMap<SessionId, u32>, id: SessionId) -> u32 {
+        let next = numbers.values().max().map_or(1, |it| it + 1);
+        *numbers.entry(id).or_insert(next)
+    }
 }
 
 /// Start the NMOS node of application `app_id`, whose APIs are served on `http_port`. Returns the router
@@ -147,6 +181,14 @@ async fn run(
             return;
         }
     };
+    let numbers_key = topic!(app_id, "config", "nmos", "streamNumbers");
+    let mut numbers = match wb.get::<StreamNumbers>(numbers_key.clone()).await {
+        Ok(numbers) => numbers.unwrap_or_default(),
+        Err(e) => {
+            warn!("Could not load the NMOS stream numbers, NMOS is not available: {e}");
+            return;
+        }
+    };
     wb.set_async(topic!(app_id, "nmos", "supported"), true)
         .await
         .ok();
@@ -175,7 +217,14 @@ async fn run(
 
     loop {
         let rt = runtime.borrow_and_update().clone();
-        let description = describe(&wb, &app_id, seed, &rt, http_port).await;
+        let known_numbers = numbers.clone();
+        let description = describe(&wb, &app_id, seed, &mut numbers, &rt, http_port).await;
+        // stored before they are published, so that they are still the same after a restart
+        if numbers != known_numbers
+            && let Err(e) = wb.set(numbers_key.clone(), &numbers).await
+        {
+            warn!("Could not store the NMOS stream numbers: {e}");
+        }
         let url = description
             .as_ref()
             .and_then(aes67_rs_nmos::model::base_url);
@@ -271,6 +320,7 @@ async fn describe(
     wb: &Worterbuch,
     app_id: &str,
     seed: Uuid,
+    numbers: &mut StreamNumbers,
     runtime: &NmosRuntime,
     http_port: u16,
 ) -> Option<NodeDescription> {
@@ -356,6 +406,7 @@ async fn describe(
         senders.push(SenderDescription {
             key: id,
             label: config.label,
+            group_role: numbers.sender_role(id),
             channel_labels: config.channel_labels,
             sample_rate: config.audio_format.sample_rate,
             bit_depth: bit_depth(config.audio_format.frame_format.sample_format),
@@ -368,6 +419,12 @@ async fn describe(
         });
     }
 
+    // all streams run at the sample rate of the VSC
+    let sample_rate = wb
+        .get::<u32>(topic!(app_id, "config", "audio", "sampleRate"))
+        .await
+        .ok()
+        .flatten();
     let mut receivers = Vec::new();
     for id in configured_streams(wb, topic!(app_id, "config", "rx"))
         .await
@@ -405,10 +462,24 @@ async fn describe(
                 (label, channels, vec![None; legs.len()])
             }
         };
+        // an activation keeps the link offset. The first frame of a packet has to be played out that long
+        // after it was sampled, but only arrives once the whole packet was sampled
+        let max_packet_time = wb
+            .get::<MilliSeconds>(topic!(app_id, "config", "rx", id, "linkOffset"))
+            .await
+            .ok()
+            .flatten()
+            .and_then(millis);
         receivers.push(ReceiverDescription {
             key: id,
             label,
+            group_role: numbers.receiver_role(id),
             channels,
+            capabilities: ReceiverCapabilities {
+                max_channels: MAX_SDP_CHANNELS as u32,
+                sample_rate,
+                max_packet_time,
+            },
             sources,
             running: runtime.running_receivers.contains(&id),
             sender_id: uuid_value(
@@ -431,6 +502,11 @@ async fn describe(
         seed,
         label,
         description: format!("AES67 virtual sound card ({app_id})"),
+        asset: AssetDescription {
+            manufacturer: MANUFACTURER.to_owned(),
+            product: PRODUCT.to_owned(),
+            function: FUNCTION.to_owned(),
+        },
         hostname,
         http_port,
         api_addresses,
@@ -442,6 +518,11 @@ async fn describe(
         receivers,
         registry,
     })
+}
+
+/// The shortest decimal number that stands for `value`: 0.3 rather than 0.30000001192092896.
+fn millis(value: MilliSeconds) -> Option<f64> {
+    value.to_string().parse().ok()
 }
 
 fn bit_depth(format: SampleFormat) -> u8 {
@@ -540,6 +621,27 @@ a=mediaclk:direct=0
 a=mid:secondary
 ";
     const SINGLE: &str = include_str!("../../test/single.sdp");
+
+    #[test]
+    fn stream_numbers_are_permanent() {
+        let mut numbers = StreamNumbers::default();
+        assert_eq!(numbers.sender_role(900), "Sender 01");
+        assert_eq!(numbers.sender_role(100), "Sender 02");
+        assert_eq!(numbers.receiver_role(500), "Receiver 01");
+
+        let stored = serde_json::to_value(&numbers).unwrap();
+        let mut numbers: StreamNumbers = serde_json::from_value(stored).unwrap();
+        assert_eq!(numbers.sender_role(100), "Sender 02");
+        assert_eq!(numbers.sender_role(900), "Sender 01");
+        assert_eq!(numbers.sender_role(50), "Sender 03");
+        assert_eq!(numbers.receiver_role(501), "Receiver 02");
+    }
+
+    #[test]
+    fn millis_have_no_rounding_noise() {
+        assert_eq!(millis(0.3), Some(0.3));
+        assert_eq!(millis(4.0), Some(4.0));
+    }
 
     #[test]
     fn sdp_gives_transport_params_per_leg() {

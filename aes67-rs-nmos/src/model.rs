@@ -15,15 +15,26 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-//! The IS-04 v1.3 resources of the node, built from its [`NodeDescription`].
+//! The IS-04 v1.3 resources of the node, built from its [`NodeDescription`], with asset tags
+//! (BCP-002-02), group hints (BCP-002-01) and receiver capabilities (BCP-004-01).
 
 use crate::{
-    description::{ClockDescription, NodeDescription, ReceiverDescription, SenderDescription},
+    description::{
+        AssetDescription, ClockDescription, NodeDescription, ReceiverCapabilities,
+        ReceiverDescription, SenderDescription,
+    },
     ids,
     tai::{TaiTime, VersionClock},
 };
-use serde_json::{Value, json};
+use nmos_rs::{
+    bcp_002_01::v1_0::{GroupHint, set_group_hints},
+    bcp_002_02::v1_0::AssetInfo,
+    bcp_004_01::v1_0::{ConstraintSet, Parameter, ParameterConstraint},
+    common::{Rational, Tags},
+};
+use serde_json::{Number, Value, json};
 use std::{collections::BTreeMap, net::IpAddr};
+use tracing::warn;
 use uuid::Uuid;
 
 pub const NODE_API_VERSION: &str = "v1.3";
@@ -34,6 +45,7 @@ pub const TRANSPORT_RTP_MCAST: &str = "urn:x-nmos:transport:rtp.mcast";
 pub const TRANSPORT_RTP_UCAST: &str = "urn:x-nmos:transport:rtp.ucast";
 const FORMAT_AUDIO: &str = "urn:x-nmos:format:audio";
 const RECEIVER_MEDIA_TYPES: [&str; 2] = ["audio/L24", "audio/L16"];
+const RECEIVER_SAMPLE_DEPTHS: [u32; 2] = [24, 16];
 
 /// The kinds of resources, each with its own `ver_*` counter in the DNS-SD TXT record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -121,7 +133,66 @@ fn sender_transport(sender: &SenderDescription) -> &'static str {
     }
 }
 
-/// The resources of the node, without their versions.
+/// Tells the node, or its device given a `function`, apart from others (BCP-002-02).
+fn asset_tags(asset: &AssetDescription, instance_id: Uuid, function: Option<&str>) -> Tags {
+    let mut info = AssetInfo::new(&asset.manufacturer, &asset.product, instance_id);
+    if let Some(function) = function {
+        info = info.with_function(function);
+    }
+    let mut tags = Tags::new();
+    info.insert_into(&mut tags);
+    tags
+}
+
+/// Makes a sender or receiver a member of the natural group of all streams (BCP-002-01).
+fn group_tags(asset: &AssetDescription, role: &str) -> Tags {
+    let mut tags = Tags::new();
+    match GroupHint::new(&asset.product, role) {
+        Ok(hint) => set_group_hints(&mut tags, Some(hint), []),
+        Err(e) => warn!("Could not add a stream to its natural group: {e}"),
+    }
+    tags
+}
+
+/// The streams a receiver accepts (BCP-004-01).
+fn constraint_set(capabilities: &ReceiverCapabilities) -> ConstraintSet {
+    let mut constraints = BTreeMap::from([
+        (
+            Parameter::MediaType,
+            ParameterConstraint::one_of(RECEIVER_MEDIA_TYPES),
+        ),
+        (
+            Parameter::SampleDepth,
+            ParameterConstraint::one_of(RECEIVER_SAMPLE_DEPTHS),
+        ),
+        (
+            Parameter::ChannelCount,
+            ParameterConstraint {
+                minimum: Some(1.into()),
+                ..ParameterConstraint::at_most(capabilities.max_channels)
+            },
+        ),
+    ]);
+    if let Some(sample_rate) = capabilities.sample_rate {
+        constraints.insert(
+            Parameter::SampleRate,
+            ParameterConstraint::one_of([Rational::from(u64::from(sample_rate))]),
+        );
+    }
+    if let Some(packet_time) = capabilities.max_packet_time.and_then(Number::from_f64) {
+        constraints.insert(
+            Parameter::PacketTime,
+            ParameterConstraint::at_most(packet_time),
+        );
+    }
+    ConstraintSet {
+        label: Some("Linear PCM".to_owned()),
+        constraints,
+        ..ConstraintSet::default()
+    }
+}
+
+/// The resources of the node, without their versions and those of receivers' `caps`.
 pub fn build(description: &NodeDescription) -> BTreeMap<Kind, BTreeMap<Uuid, Value>> {
     let seed = &description.seed;
     let node_id = ids::node_id(seed);
@@ -189,7 +260,7 @@ pub fn build(description: &NodeDescription) -> BTreeMap<Kind, BTreeMap<Uuid, Val
             "id": node_id,
             "label": description.label,
             "description": description.description,
-            "tags": {},
+            "tags": asset_tags(&description.asset, node_id, None),
             "href": base.as_ref().map(|b| format!("{b}/")).unwrap_or_default(),
             "hostname": description.hostname,
             "api": { "versions": [NODE_API_VERSION], "endpoints": endpoints },
@@ -226,7 +297,11 @@ pub fn build(description: &NodeDescription) -> BTreeMap<Kind, BTreeMap<Uuid, Val
             "id": device_id,
             "label": description.label,
             "description": description.description,
-            "tags": {},
+            "tags": asset_tags(
+                &description.asset,
+                node_id,
+                Some(&description.asset.function),
+            ),
             "type": "urn:x-nmos:device:generic",
             "node_id": node_id,
             "senders": sender_ids,
@@ -309,7 +384,7 @@ fn sender_resource(
         "id": id,
         "label": sender.label,
         "description": "",
-        "tags": {},
+        "tags": group_tags(&description.asset, &sender.group_role),
         "flow_id": flow_id,
         "transport": sender_transport(sender),
         "device_id": ids::device_id(&description.seed),
@@ -332,7 +407,7 @@ fn receiver_resource(
         "id": id,
         "label": receiver.label,
         "description": format!("{} channels", receiver.channels),
-        "tags": {},
+        "tags": group_tags(&description.asset, &receiver.group_role),
         "device_id": ids::device_id(&description.seed),
         "transport": TRANSPORT_RTP,
         "interface_bindings": interface_bindings,
@@ -341,7 +416,10 @@ fn receiver_resource(
             "active": receiver.running,
         },
         "format": FORMAT_AUDIO,
-        "caps": { "media_types": RECEIVER_MEDIA_TYPES },
+        "caps": {
+            "media_types": RECEIVER_MEDIA_TYPES,
+            "constraint_sets": [constraint_set(&receiver.capabilities)],
+        },
     })
 }
 
@@ -349,6 +427,8 @@ fn receiver_resource(
 struct Versioned {
     content: Value,
     version: TaiTime,
+    /// When the `caps` of a receiver last changed (BCP-004-01). Unused by other resources.
+    caps_version: TaiTime,
 }
 
 /// The published resources with their versions, and how often each kind changed.
@@ -371,11 +451,17 @@ impl Registry {
             for (id, content) in new {
                 let versioned = match old.remove(&id) {
                     Some(it) if it.content == content => it,
-                    _ => {
+                    old => {
                         changed = true;
+                        let version = self.clock.next();
+                        let caps_version = match old {
+                            Some(it) if it.content["caps"] == content["caps"] => it.caps_version,
+                            _ => version,
+                        };
                         Versioned {
                             content,
-                            version: self.clock.next(),
+                            version,
+                            caps_version,
                         }
                     }
                 };
@@ -412,6 +498,11 @@ impl Registry {
         let mut value = versioned.content.clone();
         if let Value::Object(map) = &mut value {
             map.insert("version".to_owned(), json!(versioned.version));
+            if let Some(Value::Object(caps)) = map.get_mut("caps")
+                && caps.contains_key("constraint_sets")
+            {
+                caps.insert("version".to_owned(), json!(versioned.caps_version));
+            }
         }
         value
     }
@@ -461,6 +552,7 @@ pub(crate) mod test {
     use crate::description::{
         InterfaceDescription, LegDescription, ReceiverSource, SenderDescription,
     };
+    use nmos_rs::{bcp_004_01::v1_0::StreamParameters, is_04::v1_3};
     use std::net::Ipv4Addr;
 
     pub fn description() -> NodeDescription {
@@ -468,6 +560,11 @@ pub(crate) mod test {
             seed: Uuid::parse_str("6f1b7a8e-3c2d-4f5e-9a0b-1c2d3e4f5a6b").unwrap(),
             label: "VSC".to_owned(),
             description: "test".to_owned(),
+            asset: AssetDescription {
+                manufacturer: "Acme".to_owned(),
+                product: "Virtual Sound Card".to_owned(),
+                function: "Sound Card".to_owned(),
+            },
             hostname: "host".to_owned(),
             http_port: 43567,
             api_addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))],
@@ -488,6 +585,7 @@ pub(crate) mod test {
             senders: vec![SenderDescription {
                 key: 1,
                 label: "Out".to_owned(),
+                group_role: "Sender 01".to_owned(),
                 channel_labels: vec!["L".to_owned(), "R".to_owned()],
                 sample_rate: 48000,
                 bit_depth: 24,
@@ -499,7 +597,13 @@ pub(crate) mod test {
             receivers: vec![ReceiverDescription {
                 key: 2,
                 label: "In".to_owned(),
+                group_role: "Receiver 01".to_owned(),
                 channels: 2,
+                capabilities: ReceiverCapabilities {
+                    max_channels: 512,
+                    sample_rate: Some(48000),
+                    max_packet_time: Some(4.0),
+                },
                 sources: vec![Some(ReceiverSource {
                     source_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))),
                     destination_ip: IpAddr::V4(Ipv4Addr::new(239, 69, 2, 2)),
@@ -590,6 +694,117 @@ pub(crate) mod test {
         assert!(registry.get(Kind::Sender, &sender_id).is_none());
         assert_eq!(registry.counter(Kind::Sender), counters[4].wrapping_add(1));
         assert_eq!(registry.counter(Kind::Device), counters[1].wrapping_add(1));
+    }
+
+    #[test]
+    fn node_and_device_have_asset_tags() {
+        let description = description();
+        let built = build(&description);
+        let expected = AssetInfo::new(
+            "Acme",
+            "Virtual Sound Card",
+            ids::node_id(&description.seed),
+        );
+        let info = |kind| {
+            let resource = built[&kind].values().next().unwrap();
+            let tags: Tags = serde_json::from_value(resource["tags"].clone()).unwrap();
+            AssetInfo::from_tags(&tags)
+        };
+        assert_eq!(info(Kind::Node), expected);
+        assert_eq!(info(Kind::Device), expected.with_function("Sound Card"));
+    }
+
+    #[test]
+    fn streams_share_a_natural_group() {
+        let mut description = description();
+        let hints = |description: &NodeDescription| {
+            let built = build(description);
+            [Kind::Sender, Kind::Receiver].map(|kind| {
+                let resource = built[&kind].values().next().unwrap();
+                resource["tags"]["urn:x-nmos:tag:grouphint/v1.0"].clone()
+            })
+        };
+        let expected = [
+            json!(["Virtual Sound Card:Sender 01"]),
+            json!(["Virtual Sound Card:Receiver 01"]),
+        ];
+        assert_eq!(hints(&description), expected);
+
+        // group hints are immutable, so they must not depend on what the user can change
+        description.label = "renamed".to_owned();
+        description.senders[0].label = "renamed".to_owned();
+        description.receivers[0].label = "renamed".to_owned();
+        assert_eq!(hints(&description), expected);
+    }
+
+    #[test]
+    fn receivers_accept_only_streams_they_can_play() {
+        let description = description();
+        let mut registry = Registry::default();
+        registry.update(build(&description));
+        let receiver = registry.list(Kind::Receiver).remove(0);
+        let caps: v1_3::ReceiverCaps = serde_json::from_value(receiver["caps"].clone()).unwrap();
+        let sets = caps.constraint_sets().unwrap().unwrap();
+
+        let accepts = |media_type: &str, channels: u32, sample_rate: u64, packet_time: f64| {
+            let stream = StreamParameters::new()
+                .with(Parameter::MediaType, media_type)
+                .with(Parameter::ChannelCount, channels)
+                .with(Parameter::SampleRate, Rational::from(sample_rate))
+                .with(
+                    Parameter::PacketTime,
+                    Number::from_f64(packet_time).unwrap(),
+                );
+            !sets.matching(&stream).is_empty()
+        };
+        assert!(accepts("audio/L24", 2, 48000, 1.0));
+        assert!(accepts("audio/L16", 512, 48000, 0.125));
+        assert!(accepts("audio/L24", 8, 48000, 4.0));
+        assert!(!accepts("audio/AM824", 2, 48000, 1.0));
+        assert!(!accepts("audio/L24", 513, 48000, 1.0));
+        assert!(!accepts("audio/L24", 2, 96000, 1.0));
+        assert!(!accepts("audio/L24", 2, 48000, 5.0));
+    }
+
+    #[test]
+    fn unknown_limits_are_not_constrained() {
+        let mut description = description();
+        description.receivers[0].capabilities.sample_rate = None;
+        description.receivers[0].capabilities.max_packet_time = None;
+        let built = build(&description);
+        let receiver = built[&Kind::Receiver].values().next().unwrap();
+        let set = receiver["caps"]["constraint_sets"][0].as_object().unwrap();
+        assert!(!set.contains_key("urn:x-nmos:cap:format:sample_rate"));
+        assert!(!set.contains_key("urn:x-nmos:cap:transport:packet_time"));
+        assert!(set.contains_key("urn:x-nmos:cap:format:channel_count"));
+    }
+
+    #[test]
+    fn caps_version_changes_only_with_caps() {
+        let mut registry = Registry::default();
+        let mut description = description();
+        let id = ids::receiver_id(&description.seed, 2);
+        registry.update(build(&description));
+        let created = registry.get(Kind::Receiver, &id).unwrap();
+        assert_eq!(created["caps"]["version"], created["version"]);
+
+        description.receivers[0].running = true;
+        registry.update(build(&description));
+        registry.touch(Kind::Receiver, &id);
+        let started = registry.get(Kind::Receiver, &id).unwrap();
+        assert_ne!(started["version"], created["version"]);
+        assert_eq!(started["caps"], created["caps"]);
+
+        description.receivers[0].capabilities.sample_rate = Some(96000);
+        registry.update(build(&description));
+        let changed = registry.get(Kind::Receiver, &id).unwrap();
+        assert_ne!(changed["caps"]["version"], created["caps"]["version"]);
+        assert_eq!(changed["caps"]["version"], changed["version"]);
+
+        let sender = registry.list(Kind::Sender).remove(0);
+        assert!(sender.get("caps").is_none());
+        let source = registry.list(Kind::Source).remove(0);
+        assert_eq!(source["caps"], json!({}));
     }
 
     #[test]

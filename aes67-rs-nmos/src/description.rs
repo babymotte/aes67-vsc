@@ -30,6 +30,7 @@ pub struct NodeDescription {
     pub seed: Uuid,
     pub label: String,
     pub description: String,
+    pub asset: AssetDescription,
     /// The host name of the machine.
     pub hostname: String,
     /// The port the APIs are served on.
@@ -48,6 +49,17 @@ pub struct NodeDescription {
     pub receivers: Vec<ReceiverDescription>,
     /// Where the node finds a Registration API to register with.
     pub registry: RegistrySettings,
+}
+
+/// What the node and its device are (BCP-002-02). The node id serves as the instance identifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssetDescription {
+    pub manufacturer: String,
+    /// Also the name of the natural group all streams belong to (BCP-002-01), so it must neither
+    /// change nor contain a colon.
+    pub product: String,
+    /// What the device does, e.g. `Decoder`.
+    pub function: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +93,8 @@ pub struct LegDescription {
 pub struct SenderDescription {
     pub key: StreamKey,
     pub label: String,
+    /// The role in the natural group (BCP-002-01), see [`ReceiverDescription::group_role`].
+    pub group_role: String,
     pub channel_labels: Vec<String>,
     pub sample_rate: u32,
     /// 16 or 24
@@ -100,7 +114,12 @@ pub struct SenderDescription {
 pub struct ReceiverDescription {
     pub key: StreamKey,
     pub label: String,
+    /// The role in the natural group (BCP-002-01). It must never change, not contain a colon and be
+    /// unique among all senders and receivers: the specification lets a sender and a receiver share
+    /// one, but the AMWA NMOS Testing Tool does not.
+    pub group_role: String,
     pub channels: usize,
+    pub capabilities: ReceiverCapabilities,
     /// What the receiver receives on each leg, `None` on legs it doesn't receive on. As many as there
     /// are [`NodeDescription::legs`].
     pub sources: Vec<Option<ReceiverSource>>,
@@ -110,6 +129,17 @@ pub struct ReceiverDescription {
     pub sender_id: Option<Uuid>,
     /// The session description it was last connected with through IS-05.
     pub sdp: Option<String>,
+}
+
+/// Which streams a receiver can be connected to (BCP-004-01), besides being 16 or 24 bit linear PCM.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceiverCapabilities {
+    /// The largest channel count of a stream, not the one the receiver is configured for.
+    pub max_channels: u32,
+    /// The only sample rate streams can have, `None` if it is unknown.
+    pub sample_rate: Option<u32>,
+    /// The longest packet time in milliseconds, `None` if it is unknown.
+    pub max_packet_time: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
