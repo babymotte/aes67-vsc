@@ -15,7 +15,7 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-//! The virtual sound card as an NMOS node (IS-04, IS-05), peer-to-peer without a registry.
+//! The virtual sound card as an NMOS node (IS-04, IS-05, IS-08), peer-to-peer without a registry.
 //!
 //! The node's description is built from the configuration in worterbuch and from what the API actor
 //! reports about running streams ([`NmosRuntime`]). It is rebuilt whenever either changes, and every few
@@ -30,8 +30,14 @@
 //! - `config/nmos/streamNumbers`: the number each stream was given when it was first published, see
 //!   [`StreamNumbers`]
 
-use crate::{ManagementAgentApi, config_store::ConfigStore, configured_streams, current_ipv4};
+use crate::{
+    ManagementAgentApi,
+    config_store::ConfigStore,
+    configured_streams, current_ipv4,
+    routing::{DeviceConfig, Routing},
+};
 use aes67_rs::{
+    config::adjust_labels_for_channel_count,
     formats::{MilliSeconds, SampleFormat, SessionId},
     legs::Leg,
     nic::find_nic_with_name,
@@ -42,10 +48,12 @@ use aes67_rs_nmos::{
     RegistrySettings,
     connection::{AutoOr, ReceiverSetup, ReceiverTransportParams, SenderSetup},
     description::{
-        AssetDescription, ClockDescription, InterfaceDescription, LegDescription,
-        ReceiverCapabilities, ReceiverDescription, ReceiverSource, SenderDescription,
+        AssetDescription, ClockDescription, DeviceDescription, InterfaceDescription,
+        LegDescription, ReceiverCapabilities, ReceiverChannel, ReceiverDescription, ReceiverSource,
+        SenderDescription,
     },
     ids,
+    mapping::RoutingChange,
 };
 use axum::Router;
 use serde::{Deserialize, Serialize};
@@ -82,6 +90,8 @@ pub(crate) struct NmosRuntime {
     /// The session descriptions of the announced senders.
     pub sdps: BTreeMap<SessionId, String>,
     pub ptp: Option<PtpClock>,
+    pub device: DeviceConfig,
+    pub routing: Routing,
 }
 
 /// The PTP clock the senders reference, as their session descriptions announce it.
@@ -408,6 +418,13 @@ async fn describe(
             label: config.label,
             group_role: numbers.sender_role(id),
             channel_labels: config.channel_labels,
+            // empty until the sender is started or routed for the first time
+            device_outputs: runtime
+                .routing
+                .senders
+                .get(&id)
+                .cloned()
+                .unwrap_or_default(),
             sample_rate: config.audio_format.sample_rate,
             bit_depth: bit_depth(config.audio_format.frame_format.sample_format),
             destinations,
@@ -430,38 +447,41 @@ async fn describe(
         .await
         .unwrap_or_default()
     {
-        let (label, channels, sources) = match store.fetch_receiver_config(id).await {
-            Ok(config) => {
-                let sources = (0..legs.len())
-                    .map(|i| {
-                        config.legs.get(leg(i)).map(|it| ReceiverSource {
-                            source_ip: Some(it.origin_ip),
-                            destination_ip: it.source.ip(),
-                            destination_port: it.source.port(),
+        let (label, channels, mut channel_labels, sources) =
+            match store.fetch_receiver_config(id).await {
+                Ok(config) => {
+                    let sources = (0..legs.len())
+                        .map(|i| {
+                            config.legs.get(leg(i)).map(|it| ReceiverSource {
+                                source_ip: Some(it.origin_ip),
+                                destination_ip: it.source.ip(),
+                                destination_port: it.source.port(),
+                            })
                         })
-                    })
-                    .collect();
-                (
-                    config.label,
-                    config.audio_format.frame_format.channels,
-                    sources,
-                )
-            }
-            // not configured completely yet, e.g. created without a session description: still a
-            // receiver a controller can connect
-            Err(_) => {
-                let label = string(wb, topic!(app_id, "config", "rx", id, "name"))
-                    .await
-                    .unwrap_or_else(|| id.to_string());
-                let channels = wb
-                    .get::<usize>(topic!(app_id, "config", "rx", id, "channels"))
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(2);
-                (label, channels, vec![None; legs.len()])
-            }
-        };
+                        .collect();
+                    (
+                        config.label,
+                        config.audio_format.frame_format.channels,
+                        config.channel_labels,
+                        sources,
+                    )
+                }
+                // not configured completely yet, e.g. created without a session description: still a
+                // receiver a controller can connect
+                Err(_) => {
+                    let label = string(wb, topic!(app_id, "config", "rx", id, "name"))
+                        .await
+                        .unwrap_or_else(|| id.to_string());
+                    let channels = wb
+                        .get::<usize>(topic!(app_id, "config", "rx", id, "channels"))
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(2);
+                    (label, channels, vec![], vec![None; legs.len()])
+                }
+            };
+        adjust_labels_for_channel_count(channels, &mut channel_labels);
         // an activation keeps the link offset. The first frame of a packet has to be played out that long
         // after it was sampled, but only arrives once the whole packet was sampled
         let max_packet_time = wb
@@ -474,7 +494,7 @@ async fn describe(
             key: id,
             label,
             group_role: numbers.receiver_role(id),
-            channels,
+            channel_labels,
             capabilities: ReceiverCapabilities {
                 max_channels: MAX_SDP_CHANNELS as u32,
                 sample_rate,
@@ -492,6 +512,19 @@ async fn describe(
             .await,
         });
     }
+
+    let device = DeviceDescription {
+        inputs: (0..runtime.device.inputs)
+            .map(|input| runtime.routing.inputs.get(input).copied().flatten())
+            .map(|source| {
+                source.map(|it| ReceiverChannel {
+                    receiver: it.receiver,
+                    channel: it.channel,
+                })
+            })
+            .collect(),
+        outputs: runtime.device.outputs,
+    };
 
     let registry = RegistrySettings {
         url: string(wb, topic!(app_id, "config", "nmos", "registry", "url")).await,
@@ -512,6 +545,7 @@ async fn describe(
         api_addresses,
         api_interfaces,
         clock,
+        device,
         interfaces,
         legs,
         senders,
@@ -572,6 +606,10 @@ impl ConnectionBackend for Backend {
         request: ReceiverSetup,
     ) -> BoxFuture<'_, Result<ReceiverSetup, String>> {
         Box::pin(self.api.nmos_activate_receiver(key, request))
+    }
+
+    fn change_routing(&self, change: RoutingChange) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(self.api.nmos_change_routing(change))
     }
 
     fn parse_receiver_sdp(

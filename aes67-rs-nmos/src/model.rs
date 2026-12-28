@@ -24,6 +24,7 @@ use crate::{
         ReceiverDescription, SenderDescription,
     },
     ids,
+    mapping::MAPPING_API_VERSION,
     tai::{TaiTime, VersionClock},
 };
 use nmos_rs::{
@@ -283,12 +284,19 @@ pub fn build(description: &NodeDescription) -> BTreeMap<Kind, BTreeMap<Uuid, Val
         .collect();
     let controls: Vec<Value> = base
         .iter()
-        .map(|b| {
-            json!({
-                "type": "urn:x-nmos:control:sr-ctrl/v1.1",
-                "href": format!("{b}/x-nmos/connection/{CONNECTION_API_VERSION}/"),
-                "authorization": false,
-            })
+        .flat_map(|b| {
+            [
+                json!({
+                    "type": "urn:x-nmos:control:sr-ctrl/v1.1",
+                    "href": format!("{b}/x-nmos/connection/{CONNECTION_API_VERSION}/"),
+                    "authorization": false,
+                }),
+                json!({
+                    "type": "urn:x-nmos:control:cm-ctrl/v1.0",
+                    "href": format!("{b}/x-nmos/channelmapping/{MAPPING_API_VERSION}/"),
+                    "authorization": false,
+                }),
+            ]
         })
         .collect();
     resources.get_mut(&Kind::Device).expect("all kinds").insert(
@@ -406,7 +414,7 @@ fn receiver_resource(
     json!({
         "id": id,
         "label": receiver.label,
-        "description": format!("{} channels", receiver.channels),
+        "description": format!("{} channels", receiver.channel_labels.len()),
         "tags": group_tags(&description.asset, &receiver.group_role),
         "device_id": ids::device_id(&description.seed),
         "transport": TRANSPORT_RTP,
@@ -550,7 +558,8 @@ impl Registry {
 pub(crate) mod test {
     use super::*;
     use crate::description::{
-        InterfaceDescription, LegDescription, ReceiverSource, SenderDescription,
+        DeviceDescription, InterfaceDescription, LegDescription, ReceiverChannel, ReceiverSource,
+        SenderDescription,
     };
     use nmos_rs::{bcp_004_01::v1_0::StreamParameters, is_04::v1_3};
     use std::net::Ipv4Addr;
@@ -574,6 +583,21 @@ pub(crate) mod test {
                 gmid: [0, 0x1d, 0xc1, 0xff, 0xfe, 0x0f, 0xfa, 0xd0],
                 locked: true,
             },
+            device: DeviceDescription {
+                inputs: vec![
+                    Some(ReceiverChannel {
+                        receiver: 2,
+                        channel: 0,
+                    }),
+                    Some(ReceiverChannel {
+                        receiver: 2,
+                        channel: 1,
+                    }),
+                    None,
+                    None,
+                ],
+                outputs: 4,
+            },
             interfaces: vec![InterfaceDescription {
                 name: "eth0".to_owned(),
                 mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
@@ -587,6 +611,7 @@ pub(crate) mod test {
                 label: "Out".to_owned(),
                 group_role: "Sender 01".to_owned(),
                 channel_labels: vec!["L".to_owned(), "R".to_owned()],
+                device_outputs: vec![Some(0), Some(1)],
                 sample_rate: 48000,
                 bit_depth: 24,
                 destinations: vec![Some((IpAddr::V4(Ipv4Addr::new(239, 69, 1, 1)), 5004))],
@@ -598,7 +623,7 @@ pub(crate) mod test {
                 key: 2,
                 label: "In".to_owned(),
                 group_role: "Receiver 01".to_owned(),
-                channels: 2,
+                channel_labels: vec!["1".to_owned(), "2".to_owned()],
                 capabilities: ReceiverCapabilities {
                     max_channels: 512,
                     sample_rate: Some(48000),

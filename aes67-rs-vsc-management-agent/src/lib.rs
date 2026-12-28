@@ -65,7 +65,10 @@ use aes67_rs::{
     vsc::VirtualSoundCardApi,
 };
 use aes67_rs_discovery::{DiscoveryApi, start_discovery};
-use aes67_rs_nmos::connection::{AUTO_PORT, AutoOr, ReceiverSetup, SenderSetup};
+use aes67_rs_nmos::{
+    connection::{AUTO_PORT, AutoOr, ReceiverSetup, SenderSetup},
+    mapping::RoutingChange,
+};
 use axum::routing::{get, post};
 use axum_server::Handle;
 use miette::{Context, IntoDiagnostic, Result};
@@ -146,6 +149,7 @@ enum VscApiMessage {
         ReceiverSetup,
         oneshot::Sender<Result<ReceiverSetup, String>>,
     ),
+    NmosChangeRouting(RoutingChange, oneshot::Sender<Result<(), String>>),
 }
 
 /// The application that runs the management agent.
@@ -168,7 +172,7 @@ pub struct AppInfo {
 /// Optional features of the management agent, which an application turns on.
 #[derive(Debug, Clone, Default)]
 pub struct ManagementAgentOptions {
-    /// Publish the virtual sound card as an NMOS node (IS-04, IS-05), see the web UI's Config page.
+    /// Publish the virtual sound card as an NMOS node (IS-04, IS-05, IS-08), see the web UI's Config page.
     pub nmos: bool,
 }
 
@@ -250,6 +254,16 @@ impl ManagementAgentApi {
         let (tx, rx) = oneshot::channel();
         self.api_tx
             .send(VscApiMessage::NmosActivateReceiver(id, request, tx))
+            .await
+            .map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())?
+    }
+
+    /// Carry out an IS-08 activation.
+    pub(crate) async fn nmos_change_routing(&self, change: RoutingChange) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.api_tx
+            .send(VscApiMessage::NmosChangeRouting(change, tx))
             .await
             .map_err(|e| e.to_string())?;
         rx.await.map_err(|e| e.to_string())?
@@ -698,6 +712,8 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             running_receivers: self.running_receivers.clone(),
             sdps: self.announced.clone(),
             ptp,
+            device: self.device,
+            routing: self.routing.clone(),
         };
         self.nmos_runtime.send_if_modified(|current| {
             if *current == runtime {
@@ -763,6 +779,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             }
             VscApiMessage::NmosActivateReceiver(id, request, tx) => {
                 let _ = tx.send(self.nmos_activate_receiver(id, request).await);
+            }
+            VscApiMessage::NmosChangeRouting(change, tx) => {
+                let _ = tx.send(self.nmos_change_routing(change).await);
             }
         };
 
@@ -1990,6 +2009,42 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             .await
             .map_err(text)?;
         Ok(request)
+    }
+
+    async fn nmos_change_routing(&mut self, change: RoutingChange) -> Result<(), String> {
+        let result = self.do_nmos_change_routing(change).await;
+        if let Err(e) = &result {
+            warn!("IS-08 activation failed: {e}");
+        }
+        result
+    }
+
+    async fn do_nmos_change_routing(&mut self, change: RoutingChange) -> Result<(), String> {
+        // changed on a copy, so that a change that fails halfway leaves everything as it was
+        let mut routing = self.routing.clone();
+        for (input, source) in change.device_inputs {
+            let source = source.map(|it| ReceiverChannel {
+                receiver: it.receiver,
+                channel: it.channel,
+            });
+            routing.set_input(input, source).map_err(text)?;
+        }
+        for (sender, outputs) in change.senders {
+            let config = self
+                .store()
+                .fetch_sender_config(sender)
+                .await
+                .map_err(text)?;
+            routing.resize_sender(sender, config.audio_format.frame_format.channels);
+            for (channel, output) in outputs {
+                routing
+                    .set_sender_output(sender, channel, output, self.device.outputs)
+                    .map_err(text)?;
+            }
+        }
+        self.routing = routing;
+        self.publish_routing().await;
+        Ok(())
     }
 
     async fn session_info_from_sender_config(

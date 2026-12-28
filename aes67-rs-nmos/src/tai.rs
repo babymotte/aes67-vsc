@@ -17,6 +17,7 @@
 
 //! TAI timestamps as NMOS writes them, `<seconds>:<nanoseconds>`: resource versions and activation times.
 
+use nmos_rs::common::TaiTimestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     fmt,
@@ -64,7 +65,27 @@ impl TaiTime {
     }
 
     pub fn plus(self, duration: Duration) -> Self {
-        Self::from_duration(self.as_duration() + duration)
+        Self::from_duration(self.as_duration().saturating_add(duration))
+    }
+
+    /// How long it takes until this time, nothing if it has passed.
+    pub fn remaining(self) -> Duration {
+        self.as_duration().saturating_sub(Self::now().as_duration())
+    }
+}
+
+impl From<TaiTimestamp> for TaiTime {
+    fn from(value: TaiTimestamp) -> Self {
+        Self {
+            secs: value.seconds(),
+            nanos: value.nanoseconds(),
+        }
+    }
+}
+
+impl From<TaiTime> for TaiTimestamp {
+    fn from(value: TaiTime) -> Self {
+        TaiTimestamp::new(value.secs, value.nanos).expect("nanos are less than a second")
     }
 }
 
@@ -159,6 +180,17 @@ mod test {
         let utc = now.duration_since(UNIX_EPOCH).unwrap();
         assert_eq!(tai.secs - utc.as_secs(), TAI_UTC_OFFSET_SECS);
         assert_eq!(tai.to_system(), now);
+    }
+
+    #[test]
+    fn times_far_away_do_not_overflow() {
+        let end = TaiTime {
+            secs: u64::MAX,
+            nanos: 999_999_999,
+        };
+        assert_eq!(end.plus(Duration::from_secs(1)), end);
+        assert!(end.remaining() > Duration::from_secs(1 << 40));
+        assert_eq!(TaiTime::default().remaining(), Duration::ZERO);
     }
 
     #[test]

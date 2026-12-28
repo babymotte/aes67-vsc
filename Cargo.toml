@@ -42,7 +42,7 @@ libc = "0.2"
 mdns-sd = "0.23"
 miette = "7"
 # young, its API may still change with any release
-nmos-rs = { version = "=0.1.9", default-features = false }
+nmos-rs = { version = "=0.1.11", default-features = false }
 pin-project-lite = "0.2"
 pnet = "0.35"
 ptp-management-client = "1.0.0"

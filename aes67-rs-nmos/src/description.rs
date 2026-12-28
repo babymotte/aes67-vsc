@@ -40,6 +40,7 @@ pub struct NodeDescription {
     /// The network interfaces the node is advertised on.
     pub api_interfaces: Vec<String>,
     pub clock: ClockDescription,
+    pub device: DeviceDescription,
     /// The network interfaces of the node, at least those the streams use.
     pub interfaces: Vec<InterfaceDescription>,
     /// The networks streams can use: one, or two for SMPTE ST 2022-7. Their order is the order of the
@@ -81,6 +82,23 @@ pub struct InterfaceDescription {
     pub mac: Option<[u8; 6]>,
 }
 
+/// The audio device applications use, and what its inputs are connected to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceDescription {
+    /// The source of each input, `None` for silence.
+    pub inputs: Vec<Option<ReceiverChannel>>,
+    /// The number of outputs, which senders take their channels from.
+    pub outputs: usize,
+}
+
+/// One channel of a receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiverChannel {
+    pub receiver: StreamKey,
+    /// Counted from 0.
+    pub channel: usize,
+}
+
 /// The network interface of one leg.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LegDescription {
@@ -96,6 +114,9 @@ pub struct SenderDescription {
     /// The role in the natural group (BCP-002-01), see [`ReceiverDescription::group_role`].
     pub group_role: String,
     pub channel_labels: Vec<String>,
+    /// The output of the audio device each channel takes, `None` for silence. Channels at the end may
+    /// be missing, they are silent, too.
+    pub device_outputs: Vec<Option<usize>>,
     pub sample_rate: u32,
     /// 16 or 24
     pub bit_depth: u8,
@@ -118,7 +139,7 @@ pub struct ReceiverDescription {
     /// unique among all senders and receivers: the specification lets a sender and a receiver share
     /// one, but the AMWA NMOS Testing Tool does not.
     pub group_role: String,
-    pub channels: usize,
+    pub channel_labels: Vec<String>,
     pub capabilities: ReceiverCapabilities,
     /// What the receiver receives on each leg, `None` on legs it doesn't receive on. As many as there
     /// are [`NodeDescription::legs`].

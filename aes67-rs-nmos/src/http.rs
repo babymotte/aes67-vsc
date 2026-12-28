@@ -15,11 +15,12 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-//! The IS-04 Node API and the IS-05 Connection API.
+//! The IS-04 Node API, the IS-05 Connection API and the IS-08 Channel Mapping API.
 
 use crate::{
     connection::{ReceiverSetup, SenderSetup},
     core::{ApiError, Core, Endpoint},
+    mapping::{self, MAPPING_API_VERSION},
     model::{self, CONNECTION_API_VERSION, Kind, NODE_API_VERSION},
 };
 use axum::{
@@ -30,9 +31,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodRouter, any, get, post, put},
 };
+use nmos_rs::is_08::v1_0::{
+    self as is_08, ActiveMap, ActiveOutputMap, Input, Io, MapActivation, MapActivations,
+    MapEntries, Output, ResourceListEntry,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
@@ -189,6 +194,84 @@ pub(crate) fn router(core: Arc<Core>) -> Router {
         get(receiver_transport_type),
     );
 
+    let mapping = format!("/x-nmos/channelmapping/{MAPPING_API_VERSION}");
+    router = route(router, "/x-nmos/channelmapping", get(mapping_versions));
+    router = route(router, &mapping, get(|s: Shared| index(s, &is_08::BASE)));
+    router = route(router, &format!("{mapping}/io"), get(mapping_io));
+    router = route(router, &format!("{mapping}/inputs"), get(mapping_inputs));
+    router = route(router, &format!("{mapping}/outputs"), get(mapping_outputs));
+    router = route(
+        router,
+        &format!("{mapping}/inputs/{{id}}"),
+        get(|s: Shared, p: Path<String>| mapping_input(s, p, |_| json!(is_08::INPUT))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/inputs/{{id}}/properties"),
+        get(|s: Shared, p: Path<String>| mapping_input(s, p, |it| json!(it.properties))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/inputs/{{id}}/parent"),
+        get(|s: Shared, p: Path<String>| mapping_input(s, p, |it| json!(it.parent))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/inputs/{{id}}/channels"),
+        get(|s: Shared, p: Path<String>| mapping_input(s, p, |it| json!(it.channels))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/inputs/{{id}}/caps"),
+        get(|s: Shared, p: Path<String>| mapping_input(s, p, |it| json!(it.caps))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/outputs/{{id}}"),
+        get(|s: Shared, p: Path<String>| mapping_output(s, p, |_| json!(is_08::OUTPUT))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/outputs/{{id}}/properties"),
+        get(|s: Shared, p: Path<String>| mapping_output(s, p, |it| json!(it.properties))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/outputs/{{id}}/sourceid"),
+        get(|s: Shared, p: Path<String>| mapping_output(s, p, |it| json!(it.source_id))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/outputs/{{id}}/channels"),
+        get(|s: Shared, p: Path<String>| mapping_output(s, p, |it| json!(it.channels))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/outputs/{{id}}/caps"),
+        get(|s: Shared, p: Path<String>| mapping_output(s, p, |it| json!(it.caps))),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/map"),
+        get(|s: Shared| index(s, &is_08::MAP)),
+    );
+    router = route(router, &format!("{mapping}/map/active"), get(active_map));
+    router = route(
+        router,
+        &format!("{mapping}/map/active/{{id}}"),
+        get(active_output_map),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/map/activations"),
+        get(map_activations).post(activate_map),
+    );
+    router = route(
+        router,
+        &format!("{mapping}/map/activations/{{id}}"),
+        get(map_activation).delete(cancel_map_activation),
+    );
+
     // unknown paths below /x-nmos, rather than the web UI that serves every other path
     router = router.route("/x-nmos/{*rest}", any(not_found));
 
@@ -231,7 +314,7 @@ async fn index(State(core): Shared, entries: &[&str]) -> ApiResult<Json<Value>> 
 }
 
 async fn root(core: Shared) -> ApiResult<Json<Value>> {
-    index(core, &["node/", "connection/"]).await
+    index(core, &["node/", "connection/", "channelmapping/"]).await
 }
 
 async fn node_versions(core: Shared) -> ApiResult<Json<Value>> {
@@ -240,6 +323,10 @@ async fn node_versions(core: Shared) -> ApiResult<Json<Value>> {
 
 async fn connection_versions(core: Shared) -> ApiResult<Json<Value>> {
     index(core, &[&format!("{CONNECTION_API_VERSION}/")]).await
+}
+
+async fn mapping_versions(core: Shared) -> ApiResult<Json<Value>> {
+    index(core, &[&format!("{MAPPING_API_VERSION}/")]).await
 }
 
 async fn node_index(core: Shared) -> ApiResult<Json<Value>> {
@@ -424,6 +511,91 @@ async fn receiver_transport_type(
 ) -> ApiResult<Json<Value>> {
     core.key::<ReceiverSetup>(&parse_id(&id)?).await?;
     Ok(Json(json!(model::TRANSPORT_RTP)))
+}
+
+async fn mapping_io(State(core): Shared) -> ApiResult<Json<Io>> {
+    Ok(Json(core.read(|d, _| mapping::io(d))?))
+}
+
+fn resource_list<T>(resources: BTreeMap<String, T>) -> Json<Vec<ResourceListEntry>> {
+    Json(resources.into_keys().map(ResourceListEntry).collect())
+}
+
+async fn mapping_inputs(core: Shared) -> ApiResult<Json<Vec<ResourceListEntry>>> {
+    Ok(resource_list(mapping_io(core).await?.0.inputs))
+}
+
+async fn mapping_outputs(core: Shared) -> ApiResult<Json<Vec<ResourceListEntry>>> {
+    Ok(resource_list(mapping_io(core).await?.0.outputs))
+}
+
+async fn mapping_input(
+    core: Shared,
+    Path(id): Path<String>,
+    part: impl FnOnce(&Input) -> Value,
+) -> ApiResult<Json<Value>> {
+    let Json(io) = mapping_io(core).await?;
+    let input = io.inputs.get(&id).ok_or_else(ApiError::not_found)?;
+    Ok(Json(part(input)))
+}
+
+async fn mapping_output(
+    core: Shared,
+    Path(id): Path<String>,
+    part: impl FnOnce(&Output) -> Value,
+) -> ApiResult<Json<Value>> {
+    let Json(io) = mapping_io(core).await?;
+    let output = io.outputs.get(&id).ok_or_else(ApiError::not_found)?;
+    Ok(Json(part(output)))
+}
+
+async fn active_map(State(core): Shared) -> ApiResult<Json<ActiveMap>> {
+    let (activation, map) = core.active_mapping().await?;
+    Ok(Json(ActiveMap { activation, map }))
+}
+
+async fn active_output_map(
+    State(core): Shared,
+    Path(id): Path<String>,
+) -> ApiResult<Json<ActiveOutputMap>> {
+    let (activation, mut map) = core.active_mapping().await?;
+    let entries = map.remove(&id).ok_or_else(ApiError::not_found)?;
+    Ok(Json(ActiveOutputMap {
+        activation: Some(activation),
+        map: MapEntries::from([(id, entries)]),
+    }))
+}
+
+async fn map_activations(State(core): Shared) -> ApiResult<Json<MapActivations>> {
+    Ok(Json(core.pending_mappings().await?))
+}
+
+async fn activate_map(
+    State(core): Shared,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<MapActivations>)> {
+    core.read(|_, _| ())?;
+    let (status, response) = core.activate_mapping(parse_body(&body)?).await?;
+    Ok((status, Json(response)))
+}
+
+async fn map_activation(
+    State(core): Shared,
+    Path(id): Path<String>,
+) -> ApiResult<Json<MapActivation>> {
+    let mut pending = core.pending_mappings().await?;
+    pending
+        .remove(&id)
+        .map(Json)
+        .ok_or_else(ApiError::not_found)
+}
+
+async fn cancel_map_activation(
+    State(core): Shared,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    core.cancel_mapping(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -614,5 +786,97 @@ mod test {
             call(&router, "GET", "/x-nmos/connection/v1.1/nothing/here", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["code"], 404);
+    }
+
+    #[tokio::test]
+    async fn channel_mapping_api() {
+        let (core, _) = core().await;
+        let router = router(core.clone());
+        let base = "/x-nmos/channelmapping/v1.0";
+        let (status, body) = call(&router, "GET", base, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!(["inputs/", "outputs/", "map/", "io/"]));
+
+        // the single resources agree with the overall view
+        let (_, io) = call(&router, "GET", &format!("{base}/io/"), None).await;
+        for (kind, parts) in [
+            ("inputs", ["properties", "parent", "channels", "caps"]),
+            ("outputs", ["properties", "sourceid", "channels", "caps"]),
+        ] {
+            let (_, list) = call(&router, "GET", &format!("{base}/{kind}"), None).await;
+            assert_eq!(list.as_array().unwrap().len(), 2);
+            for id in list.as_array().unwrap() {
+                let id = id.as_str().unwrap().trim_end_matches('/');
+                let (_, index) = call(&router, "GET", &format!("{base}/{kind}/{id}"), None).await;
+                assert_eq!(index, json!(parts.map(|part| format!("{part}/"))));
+                for part in parts {
+                    let uri = format!("{base}/{kind}/{id}/{part}/");
+                    let (status, body) = call(&router, "GET", &uri, None).await;
+                    assert_eq!(status, StatusCode::OK);
+                    let key = if part == "sourceid" {
+                        "source_id"
+                    } else {
+                        part
+                    };
+                    assert_eq!(&body, io[kind][id].get(key).unwrap(), "{uri}");
+                }
+            }
+            let (status, _) = call(&router, "GET", &format!("{base}/{kind}/nope"), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        let (_, active) = call(&router, "GET", &format!("{base}/map/active"), None).await;
+        let uri = format!("{base}/map/active/sender-1");
+        let (_, output) = call(&router, "GET", &uri, None).await;
+        assert_eq!(output["map"]["sender-1"], active["map"]["sender-1"]);
+        assert_eq!(output["map"].as_object().unwrap().len(), 1);
+
+        let activations = format!("{base}/map/activations");
+        let request = |input: Value| {
+            Some(json!({
+                "activation": { "mode": "activate_scheduled_relative", "requested_time": "60:0" },
+                "action": { "sender-1": { "0": { "input": input, "channel_index": 0 } } },
+            }))
+        };
+        // only one of input and channel_index is null
+        let (status, body) = call(&router, "POST", &activations, request(Value::Null)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], 400);
+        let (status, body) = call(
+            &router,
+            "POST",
+            &activations,
+            request(json!("device-outputs")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = body.as_object().unwrap().keys().next().unwrap().clone();
+        let (_, pending) = call(&router, "GET", &activations, None).await;
+        assert_eq!(pending, body);
+        let uri = format!("{activations}/{id}");
+        let (_, single) = call(&router, "GET", &uri, None).await;
+        assert_eq!(single, body[&id]);
+        let (status, _) = call(
+            &router,
+            "POST",
+            &activations,
+            request(json!("device-outputs")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::LOCKED);
+        let (status, _) = call(&router, "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(&router, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        core.set_description(None).await;
+        for uri in [
+            format!("{base}/io"),
+            format!("{base}/map/active"),
+            activations,
+        ] {
+            let (status, _) = call(&router, "GET", &uri, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 }

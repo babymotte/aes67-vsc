@@ -149,6 +149,12 @@ impl Routing {
         block.is_some()
     }
 
+    /// Give a sender a patch with `channels` channels. Channels it didn't have before take no device
+    /// output. A sender with a patch is not patched automatically anymore when it is started.
+    pub fn resize_sender(&mut self, id: SessionId, channels: usize) {
+        self.senders.entry(id).or_default().resize(channels, None);
+    }
+
     /// Patch a receiver channel to a device input, or unpatch the input.
     pub fn set_input(
         &mut self,
@@ -236,6 +242,18 @@ mod test {
                 None
             ]
         );
+    }
+
+    #[test]
+    fn senders_can_be_patched_before_they_are_started() {
+        let mut routing = routing(8);
+        assert!(routing.set_sender_output(1, 0, Some(5), 8).is_err());
+        routing.resize_sender(1, 2);
+        routing.set_sender_output(1, 0, Some(5), 8).expect("valid");
+        assert!(routing.patch_sender(1, 2, 8));
+        assert_eq!(routing.senders[&1], vec![Some(5), None]);
+        routing.resize_sender(1, 3);
+        assert_eq!(routing.senders[&1], vec![Some(5), None, None]);
     }
 
     #[test]

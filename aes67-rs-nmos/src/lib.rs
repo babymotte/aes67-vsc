@@ -17,7 +17,8 @@
 
 //! An AMWA NMOS node: the IS-04 v1.3 Node API, the IS-05 v1.1 Connection API for RTP senders and
 //! receivers, registration with a Registration API found via DNS-SD (unicast or multicast) or
-//! configured, and peer-to-peer discovery via mDNS while no registry can be used.
+//! configured, and peer-to-peer discovery via mDNS while no registry can be used. The IS-08 v1.0
+//! Channel Mapping API controls the routing between the streams and the audio device.
 //!
 //! The backend describes the node with a [`NodeDescription`] whenever something may have changed, and
 //! carries out activations through a [`ConnectionBackend`]. [`start`] returns the router serving the
@@ -29,6 +30,7 @@ mod core;
 pub mod description;
 mod http;
 pub mod ids;
+pub mod mapping;
 mod mdns;
 pub mod model;
 pub mod registration;

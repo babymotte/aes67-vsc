@@ -25,6 +25,7 @@ use crate::{
     },
     description::{LegDescription, NodeDescription},
     ids::{self, StreamKey},
+    mapping::{self, Mapping, RoutingChange},
     model::{self, Kind, Registry},
     tai::TaiTime,
 };
@@ -35,7 +36,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, RwLock, RwLockReadGuard},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 use tokio::{
     sync::{Mutex, watch},
@@ -46,7 +47,7 @@ use uuid::Uuid;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Carries out IS-05 activations.
+/// Carries out IS-05 and IS-08 activations.
 pub trait ConnectionBackend: Send + Sync + 'static {
     /// Make the sender `key` send as `request` says, and return the setup it has afterwards, with
     /// everything that was `auto` resolved. The activation in the request and in the result is ignored.
@@ -63,6 +64,9 @@ pub trait ConnectionBackend: Send + Sync + 'static {
         key: StreamKey,
         request: ReceiverSetup,
     ) -> BoxFuture<'_, Result<ReceiverSetup, String>>;
+
+    /// Change the routing between the streams and the audio device, either all of it or nothing.
+    fn change_routing(&self, change: RoutingChange) -> BoxFuture<'_, Result<(), String>>;
 
     /// The transport parameters a session description gives each of `legs` legs. Legs it doesn't
     /// describe are left out.
@@ -283,7 +287,8 @@ pub(crate) struct Core {
     published: RwLock<Published>,
     senders: Mutex<HashMap<Uuid, Connection<SenderSetup>>>,
     receivers: Mutex<HashMap<Uuid, Connection<ReceiverSetup>>>,
-    backend: Arc<dyn ConnectionBackend>,
+    pub(crate) mapping: Mutex<Mapping>,
+    pub(crate) backend: Arc<dyn ConnectionBackend>,
     /// Counts changes of the published resources or the description.
     changes: watch::Sender<u64>,
     /// How long an activation waits for the description to show its result, see [`Core::settle`].
@@ -299,6 +304,7 @@ impl Core {
             published: RwLock::default(),
             senders: Mutex::default(),
             receivers: Mutex::default(),
+            mapping: Mutex::default(),
             backend,
             changes: watch::Sender::new(0),
             settle_timeout: SETTLE_TIMEOUT,
@@ -339,6 +345,17 @@ impl Core {
             match &description {
                 Some(d) => {
                     published.registry.update(model::build(d));
+                    // IS-08: the versions tell controllers when to look at the channel mapping again
+                    if let Some(old) = &published.description {
+                        let (changed, sources) = mapping::changed_sources(old, d);
+                        if changed {
+                            let device = ids::device_id(&d.seed);
+                            published.registry.touch(Kind::Device, &device);
+                        }
+                        for source in sources {
+                            published.registry.touch(Kind::Source, &source);
+                        }
+                    }
                 }
                 None => published.registry.clear(),
             }
@@ -352,6 +369,7 @@ impl Core {
             .await;
         self.sync::<ReceiverSetup>(description.as_ref(), legs_changed)
             .await;
+        self.sync_mapping(description.as_ref()).await;
     }
 
     /// An activation changes the IS-04 resource, even if it leaves everything as it was.
@@ -372,13 +390,22 @@ impl Core {
     /// once the activation is reported. Gives up after `settle_timeout`.
     async fn settle<E: Endpoint>(&self, key: StreamKey, result: &E) {
         let expected = result.settled();
+        self.wait_for(&format!("the activation of {key}"), |description| {
+            E::derive_all(description)
+                .into_iter()
+                .any(|(_, k, setup)| k == key && setup.settled() == expected)
+        })
+        .await;
+    }
+
+    /// Wait until the published description shows `what`, or NMOS is disabled. Gives up after
+    /// `settle_timeout`.
+    pub(crate) async fn wait_for(&self, what: &str, shown: impl Fn(&NodeDescription) -> bool) {
         let mut changes = self.changes.subscribe();
         let deadline = tokio::time::Instant::now() + self.settle_timeout;
         loop {
             let settled = match &self.published().description {
-                Some(description) => E::derive_all(description)
-                    .into_iter()
-                    .any(|(_, k, setup)| k == key && setup.settled() == expected),
+                Some(description) => shown(description),
                 // disabled meanwhile
                 None => true,
             };
@@ -388,7 +415,7 @@ impl Core {
             match tokio::time::timeout_at(deadline, changes.changed()).await {
                 Ok(Ok(())) => {}
                 _ => {
-                    debug!("The description does not show the activation of {key} yet.");
+                    debug!("The description does not show {what} yet.");
                     return;
                 }
             }
@@ -547,11 +574,7 @@ impl Core {
                 };
                 let core = self.clone();
                 connection.pending = Some(tokio::spawn(async move {
-                    let delay = at
-                        .to_system()
-                        .duration_since(SystemTime::now())
-                        .unwrap_or_default();
-                    tokio::time::sleep(delay).await;
+                    tokio::time::sleep(at.remaining()).await;
                     core.run_scheduled::<E>(id).await;
                 }));
                 Ok((StatusCode::ACCEPTED, connection.staged.clone()))
@@ -594,6 +617,7 @@ pub(crate) mod test {
     #[derive(Default)]
     pub struct TestBackend {
         pub sender_activations: StdMutex<Vec<(StreamKey, SenderSetup)>>,
+        pub routing_changes: StdMutex<Vec<RoutingChange>>,
         pub fail: std::sync::atomic::AtomicBool,
     }
 
@@ -626,6 +650,16 @@ pub(crate) mod test {
             request: ReceiverSetup,
         ) -> BoxFuture<'_, Result<ReceiverSetup, String>> {
             Box::pin(async move { Ok(request) })
+        }
+
+        fn change_routing(&self, change: RoutingChange) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("nope".to_owned());
+                }
+                self.routing_changes.lock().unwrap().push(change);
+                Ok(())
+            })
         }
 
         fn parse_receiver_sdp(

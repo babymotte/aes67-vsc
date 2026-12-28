@@ -2338,9 +2338,9 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
 name = "nmos-rs"
-version = "0.1.9"
+version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec654e6f0062d4cfc5ead5ad8b8aa04911ba97c5c09bc9a14f0adedc9cac7f6f"
+checksum = "d4eaf210ba9c4d138e61e0e321adcec5878c835723da306b7b94b001bd2c4eb8"
 dependencies = [
  "serde",
  "serde_json",
