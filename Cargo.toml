@@ -10,7 +10,6 @@ members = [
     "aes67-rs-nmos",
     "aes67-rs-c",
     "aes67-rs-license-info",
-    "ptp4l-wrapper",
 ]
 resolver = "3"
 

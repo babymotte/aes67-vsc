@@ -63,7 +63,7 @@ drift compensation in the plugin.
   `SIOCETHTOOL` link checks with a macOS equivalent (`SIOCGIFMEDIA` or `getifaddrs`).
 - [lib.rs](../../aes67-rs-vsc-management-agent/src/lib.rs), where `PtpMode` maps to `ClockMode`:
   gate the PHC and System modes. Report the available modes so the web UI hides PHC on macOS.
-- Leave `ptp4l-wrapper`, `aes67-rs-jack-vsc` and `aes67-rs-alsa-vsc` out of macOS builds (with
+- Leave `aes67-rs-jack-vsc` and `aes67-rs-alsa-vsc` out of macOS builds (with
   `cfg` or target-specific workspace handling).
 - pnet, mdns-sd, worterbuch/sqlite, axum and the NMOS crates need no platform work.
 
