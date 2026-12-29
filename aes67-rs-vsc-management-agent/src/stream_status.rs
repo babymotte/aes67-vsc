@@ -56,17 +56,20 @@ pub(crate) async fn run(
     mut description: watch::Receiver<Option<NodeDescription>>,
     tx: watch::Sender<StreamStatuses>,
 ) {
-    let mut subscriptions = Vec::new();
+    let (mut subscriptions, mut ids) = (Vec::new(), Vec::new());
     for topic in ["rx", "tx", "clock"] {
         let pattern = topic!(app_id, topic, "#");
         match wb
             .psubscribe_generic(pattern, false, false, false, None)
             .await
         {
-            Ok((rx, _)) => subscriptions.push(rx),
+            Ok((rx, id)) => {
+                subscriptions.push(rx);
+                ids.push(id);
+            }
             Err(e) => {
                 warn!("Could not follow the statistics, NMOS monitors will not work: {e}");
-                return;
+                break;
             }
         }
     }
@@ -88,7 +91,7 @@ pub(crate) async fn run(
         }
 
         let [rx, tx, clock] = &mut subscriptions[..] else {
-            return;
+            break;
         };
         let event = select! {
             event = rx.recv() => event,
@@ -113,6 +116,11 @@ pub(crate) async fn run(
                 stats.process(event);
             }
         }
+    }
+
+    // an event for a dropped subscription would end the connection, which others share
+    for id in ids {
+        wb.unsubscribe_async(id).await.ok();
     }
 }
 

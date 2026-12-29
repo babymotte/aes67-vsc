@@ -33,7 +33,7 @@ pub async fn start(
 ) -> DiscoveryResult<()> {
     info!("Starting sessions state transformer …");
 
-    let (sap_sessions, _) = worterbuch_client
+    let (mut sap_sessions, sap_subscription) = worterbuch_client
         .psubscribe::<Session>(
             topic![instance_name, "discovery", "sap", "?", "?", "?"],
             true,
@@ -43,7 +43,7 @@ pub async fn start(
         )
         .await?;
     // sessions of RAVENNA nodes, by host and session name
-    let (ravenna_sessions, _) = worterbuch_client
+    let (mut ravenna_sessions, ravenna_subscription) = worterbuch_client
         .psubscribe::<Session>(
             topic![instance_name, "discovery", "ravenna", "?", "?"],
             true,
@@ -55,15 +55,20 @@ pub async fn start(
 
     let sessions_by_name = HashMap::new();
 
-    ProcessLoop {
-        worterbuch_client,
+    let result = ProcessLoop {
+        worterbuch_client: worterbuch_client.clone(),
         sessions_by_id: sessions_by_name,
         instance_name,
     }
-    .start(subsys, sap_sessions, ravenna_sessions)
-    .await?;
+    .start(subsys, &mut sap_sessions, &mut ravenna_sessions)
+    .await;
 
-    Ok(())
+    // an event for a dropped subscription would end the connection, which others share
+    for subscription in [sap_subscription, ravenna_subscription] {
+        worterbuch_client.unsubscribe_async(subscription).await.ok();
+    }
+
+    result
 }
 
 /// The announcements of each session, by the key they were stored under. The same session may be announced
@@ -80,8 +85,8 @@ impl ProcessLoop {
     async fn start(
         mut self,
         subsys: Subsystem,
-        mut sap_sessions: mpsc::UnboundedReceiver<TypedPStateEvent<Session>>,
-        mut ravenna_sessions: mpsc::UnboundedReceiver<TypedPStateEvent<Session>>,
+        sap_sessions: &mut mpsc::UnboundedReceiver<TypedPStateEvent<Session>>,
+        ravenna_sessions: &mut mpsc::UnboundedReceiver<TypedPStateEvent<Session>>,
     ) -> DiscoveryResult<()> {
         loop {
             select! {

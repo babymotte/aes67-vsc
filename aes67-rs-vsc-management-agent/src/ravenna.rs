@@ -63,7 +63,7 @@ async fn run(
     wb.set_async(topic!(app_id, "ravenna", "supported"), true)
         .await
         .ok();
-    let mut config_changes = match wb
+    let (mut config_changes, subscription) = match wb
         .psubscribe_generic(
             topic!(app_id, "config", "#"),
             false,
@@ -73,7 +73,7 @@ async fn run(
         )
         .await
     {
-        Ok((rx, _)) => rx,
+        Ok(it) => it,
         Err(e) => {
             warn!("Could not follow configuration changes, RAVENNA is not available: {e}");
             return;
@@ -92,6 +92,9 @@ async fn run(
         tokio::time::sleep(DEBOUNCE).await;
         while config_changes.try_recv().is_ok() {}
     }
+
+    // an event for a dropped subscription would end the connection, which others share
+    wb.unsubscribe_async(subscription).await.ok();
 }
 
 /// How the node takes part in RAVENNA, `None` if it does not (disabled, or no audio interface).

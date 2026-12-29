@@ -156,7 +156,7 @@ pub(crate) async fn refresh(wb: &Worterbuch, app_id: &str, tx: &watch::Sender<Ch
 }
 
 async fn run(subsys: Subsystem, app_id: String, wb: Worterbuch, tx: watch::Sender<ChannelNames>) {
-    let mut config_changes = match wb
+    let (mut config_changes, subscription) = match wb
         .psubscribe_generic(
             topic!(app_id, "config", "#"),
             false,
@@ -166,7 +166,7 @@ async fn run(subsys: Subsystem, app_id: String, wb: Worterbuch, tx: watch::Sende
         )
         .await
     {
-        Ok((rx, _)) => rx,
+        Ok(it) => it,
         Err(e) => {
             warn!("Could not follow configuration changes, device channels are not named: {e}");
             return;
@@ -182,6 +182,9 @@ async fn run(subsys: Subsystem, app_id: String, wb: Worterbuch, tx: watch::Sende
         }
         while config_changes.try_recv().is_ok() {}
     }
+
+    // an event for a dropped subscription would end the connection, which others share
+    wb.unsubscribe_async(subscription).await.ok();
 }
 
 async fn load(wb: &Worterbuch, app_id: &str) -> Option<ChannelNames> {
@@ -385,6 +388,73 @@ mod tests {
                     .await
                     .expect("delete");
                 wait_for(None).await;
+
+                done_tx.send(()).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+    }
+
+    /// Everything in the agent shares one connection, which an event for a dropped subscription ends.
+    #[tokio::test]
+    async fn connection_outlives_the_subscriptions() {
+        const APP_ID: &str = "subscriptions-test";
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(10))
+            .start_raw(async move |s: Subsystem| {
+                let mut config = worterbuch::Config::new(None).await.expect("config");
+                config.ws_endpoint = None;
+                config.tcp_endpoint = None;
+                config.unix_endpoint = None;
+                config.use_persistence = false;
+                let wb = worterbuch_client::local_client_wrapper(
+                    worterbuch::spawn_worterbuch(&s, config, None)
+                        .await
+                        .expect("worterbuch started"),
+                );
+
+                let wbc = wb.clone();
+                let names = s
+                    .spawn("names", async move |s: Subsystem| {
+                        let tx = watch::Sender::new(ChannelNames::default());
+                        run(s, APP_ID.to_owned(), wbc, tx).await
+                    })
+                    .expect("spawned");
+                let wbc = wb.clone();
+                let (description, descriptions) = watch::channel(None);
+                let statuses = s
+                    .spawn("statuses", async move |s: Subsystem| {
+                        let tx = watch::Sender::new(Default::default());
+                        crate::stream_status::run(s, APP_ID.to_owned(), wbc, descriptions, tx).await
+                    })
+                    .expect("spawned");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                names.request_local_shutdown();
+                names.join().await.expect("names stopped");
+                drop(description);
+                statuses.join().await.expect("statuses stopped");
+
+                let value = tokio::time::timeout(Duration::from_secs(5), async {
+                    for key in ["config/tx/1/name", "tx/1/on", "rx/1/on", "clock/x"] {
+                        wb.set_async(format!("{APP_ID}/{key}"), 1)
+                            .await
+                            .expect("set");
+                    }
+                    tokio::time::sleep(3 * DEBOUNCE).await;
+                    wb.get::<i32>(topic!(APP_ID, "clock", "x"))
+                        .await
+                        .expect("the connection is still there")
+                })
+                .await
+                .expect("the connection answers");
+                assert_eq!(value, Some(1));
 
                 done_tx.send(()).ok();
                 s.request_global_shutdown();
