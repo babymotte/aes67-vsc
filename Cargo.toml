@@ -72,10 +72,10 @@ tower-http = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = "1"
-worterbuch = { version = "1.7.0-rc.22", default-features = false, features = [
+worterbuch = { version = "1.7.0-rc.23", default-features = false, features = [
     "sqlite",
 ] }
-worterbuch-client = "1.7.0-rc.22"
+worterbuch-client = "1.7.0-rc.23"
 
 [patch.crates-io]
 aes67-rs = { path = "./aes67-rs" }
