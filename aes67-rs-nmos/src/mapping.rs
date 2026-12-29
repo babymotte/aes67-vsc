@@ -319,12 +319,14 @@ impl Core {
 
     /// The activation carried out last and the current map.
     pub async fn active_mapping(&self) -> Result<(Activation, MapEntries), ApiError> {
+        let _idle = self.mapping_idle.lock().await;
         let mapping = self.mapping.lock().await;
         Ok((mapping.last, self.read(|d, _| active_map(d))?))
     }
 
     pub async fn pending_mappings(&self) -> Result<MapActivations, ApiError> {
         self.read(|_, _| ())?;
+        let _idle = self.mapping_idle.lock().await;
         let mapping = self.mapping.lock().await;
         let pending = mapping.pending.iter();
         Ok(pending
@@ -345,6 +347,7 @@ impl Core {
         self: &Arc<Self>,
         request: MapActivationRequest,
     ) -> Result<(StatusCode, MapActivations), ApiError> {
+        let _idle = self.mapping_idle.lock().await;
         let mut mapping = self.mapping.lock().await;
         self.check_mapping(&request)?;
         let locked = |output: &&String| {
@@ -362,18 +365,20 @@ impl Core {
         let mode = request.activation.mode;
         let (status, activation) = match mode {
             ActivationMode::Immediate => {
-                self.apply_mapping(&request).await.map_err(|e| {
+                drop(mapping);
+                let applied = self.apply_mapping(&request).await.map_err(|e| {
                     ApiError::new(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Activation failed: {e}"),
                     )
                 })?;
-                mapping.last = Activation {
+                let activation = Activation {
                     mode: Some(mode),
                     requested_time: None,
-                    activation_time: Some(TaiTime::now().into()),
+                    activation_time: Some(applied.into()),
                 };
-                (StatusCode::OK, mapping.last)
+                self.mapping.lock().await.last = activation;
+                (StatusCode::OK, activation)
             }
             ActivationMode::ScheduledAbsolute | ActivationMode::ScheduledRelative => {
                 let requested = request.activation.requested_time.ok_or_else(|| {
@@ -394,7 +399,7 @@ impl Core {
                     activation_time: Some(at.into()),
                 };
                 let (core, task_id) = (self.clone(), id.clone());
-                // it has to wait for the lock on the mapping, so it can't run before it is stored
+                // it has to wait for `mapping_idle`, so it can't run before it is stored
                 let task = tokio::spawn(async move {
                     tokio::time::sleep(at.remaining()).await;
                     core.run_scheduled_mapping(&task_id).await;
@@ -422,8 +427,9 @@ impl Core {
     }
 
     async fn run_scheduled_mapping(&self, id: &str) {
-        let mut mapping = self.mapping.lock().await;
-        let Some(Pending { activation, .. }) = mapping.pending.remove(id) else {
+        let _idle = self.mapping_idle.lock().await;
+        let pending = self.mapping.lock().await.pending.remove(id);
+        let Some(Pending { activation, .. }) = pending else {
             return;
         };
         info!("Carrying out the scheduled mapping activation {id} …");
@@ -437,9 +443,9 @@ impl Core {
             Err(e) => Err(e.message),
         };
         match result {
-            Ok(()) => {
-                mapping.last = Activation {
-                    activation_time: Some(TaiTime::now().into()),
+            Ok(applied) => {
+                self.mapping.lock().await.last = Activation {
+                    activation_time: Some(applied.into()),
                     ..activation.activation
                 }
             }
@@ -452,17 +458,19 @@ impl Core {
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))
     }
 
-    /// Hand the changes to the backend and wait until the description shows them.
-    async fn apply_mapping(&self, request: &MapActivationRequest) -> Result<(), String> {
+    /// Hand the changes to the backend and wait until the description shows them. Returns when they took
+    /// effect.
+    async fn apply_mapping(&self, request: &MapActivationRequest) -> Result<TaiTime, String> {
         let change = self
             .read(|d, _| routing_change(d, &request.action))
             .map_err(|e| e.message)?;
         self.backend.change_routing(change).await?;
+        let applied = TaiTime::now();
         self.wait_for("the new channel mapping", |d| {
             shows(&active_map(d), &request.action)
         })
         .await;
-        Ok(())
+        Ok(applied)
     }
 }
 
@@ -726,5 +734,32 @@ mod test {
         assert_ne!(sender_changed[0], input_changed[0]);
         assert_ne!(sender_changed[1], input_changed[1]);
         assert_eq!(sender_changed[2], created[2]);
+    }
+
+    /// Descriptions keep coming while an activation waits for the one that shows it.
+    #[tokio::test(start_paused = true)]
+    async fn descriptions_are_published_during_an_activation() {
+        let core = Arc::new(Core::new(Arc::new(TestBackend::default())));
+        let mut changed = description();
+        core.set_description(Some(changed.clone())).await;
+        let output = sender_output(changed.senders[0].key);
+
+        let corec = core.clone();
+        let later = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            changed.label = "something else".to_owned();
+            corec.set_description(Some(changed.clone())).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            changed.senders[0].device_outputs[0] = None;
+            corec.set_description(Some(changed)).await;
+        });
+        let start = tokio::time::Instant::now();
+        core.activate_mapping(immediate(action(&output, 0, MapEntry::default())))
+            .await
+            .unwrap();
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
+        later.await.unwrap();
     }
 }

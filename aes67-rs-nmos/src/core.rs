@@ -40,7 +40,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, watch},
+    sync::{Mutex, OwnedMutexGuard, watch},
     task::JoinHandle,
 };
 use tracing::{debug, info, warn};
@@ -125,6 +125,22 @@ pub(crate) struct Connection<E> {
     derived: E,
     /// The scheduled activation, if one is pending.
     pending: Option<JoinHandle<()>>,
+    /// Held while an activation is carried out, see [`Core::idle`].
+    idle: Arc<Mutex<()>>,
+    /// An activation is being carried out. The description may show any state in between.
+    activating: bool,
+}
+
+impl<E: Endpoint> Connection<E> {
+    /// Take over changes made elsewhere into what is active.
+    fn follow(&mut self, derived: E) {
+        if self.derived != derived {
+            let activation = self.active.activation().clone();
+            self.active = derived.clone();
+            *self.active.activation_mut() = activation;
+            self.derived = derived;
+        }
+    }
 }
 
 pub(crate) trait Endpoint: Clone + Serialize + PartialEq + Send + Sync + 'static {
@@ -299,6 +315,9 @@ pub(crate) struct Core {
     senders: Mutex<HashMap<Uuid, Connection<SenderSetup>>>,
     receivers: Mutex<HashMap<Uuid, Connection<ReceiverSetup>>>,
     pub(crate) mapping: Mutex<Mapping>,
+    /// Held while a mapping activation is carried out. Always locked before `mapping`, which must not be
+    /// locked meanwhile, see [`Core::set_description`].
+    pub(crate) mapping_idle: Mutex<()>,
     pub(crate) control: Control,
     pub(crate) backend: Arc<dyn ConnectionBackend>,
     /// Counts changes of the published resources or the description.
@@ -317,6 +336,7 @@ impl Core {
             senders: Mutex::default(),
             receivers: Mutex::default(),
             mapping: Mutex::default(),
+            mapping_idle: Mutex::default(),
             control: Control::new(),
             backend,
             changes: watch::Sender::new(0),
@@ -378,8 +398,8 @@ impl Core {
             }
             legs_changed
         };
-        // before the connections are synced, which waits for activations that wait for this, see
-        // `settle`
+        // Nothing below may wait for an activation to complete: activations wait for descriptions, see
+        // `settle`, and the next one is only published once this returns.
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
         self.sync::<SenderSetup>(description.as_ref(), legs_changed)
             .await;
@@ -440,7 +460,8 @@ impl Core {
     }
 
     /// Follow the senders or receivers of the description: add new ones, forget removed ones, and take
-    /// over changes made elsewhere into what is active.
+    /// over changes made elsewhere into what is active. Streams that are being activated are left to
+    /// [`Self::activate`].
     async fn sync<E: Endpoint>(&self, description: Option<&NodeDescription>, legs_changed: bool) {
         let wanted = description.map(E::derive_all).unwrap_or_default();
         let mut connections = E::connections(self).lock().await;
@@ -457,18 +478,14 @@ impl Core {
                     if let Some(pending) = connection.pending.take() {
                         pending.abort();
                     }
+                    // the result of a running activation has the wrong number of legs
+                    connection.activating = false;
                     connection.staged = derived.clone();
                     connection.active = derived.clone();
                     connection.derived = derived;
                 }
-                Some(connection) => {
-                    if connection.derived != derived {
-                        let activation = connection.active.activation().clone();
-                        connection.active = derived.clone();
-                        *connection.active.activation_mut() = activation;
-                        connection.derived = derived;
-                    }
-                }
+                Some(connection) if connection.activating => {}
+                Some(connection) => connection.follow(derived),
                 None => {
                     connections.insert(
                         id,
@@ -478,6 +495,8 @@ impl Core {
                             active: derived.clone(),
                             derived,
                             pending: None,
+                            idle: Arc::default(),
+                            activating: false,
                         },
                     );
                 }
@@ -493,15 +512,28 @@ impl Core {
         Ok(ids)
     }
 
-    pub async fn staged<E: Endpoint>(&self, id: &Uuid) -> Result<E, ApiError> {
+    /// Wait until no activation of the sender or receiver is being carried out, and keep others from
+    /// starting. What is staged, active and described agrees then. Must not be called with the
+    /// connections locked, as that would hold up all of them.
+    async fn idle<E: Endpoint>(&self, id: &Uuid) -> Result<OwnedMutexGuard<()>, ApiError> {
         self.legs()?;
+        let idle = {
+            let connections = E::connections(self).lock().await;
+            let connection = connections.get(id).ok_or_else(ApiError::not_found)?;
+            connection.idle.clone()
+        };
+        Ok(idle.lock_owned().await)
+    }
+
+    pub async fn staged<E: Endpoint>(&self, id: &Uuid) -> Result<E, ApiError> {
+        let _idle = self.idle::<E>(id).await?;
         let connections = E::connections(self).lock().await;
         let connection = connections.get(id).ok_or_else(ApiError::not_found)?;
         Ok(connection.staged.clone())
     }
 
     pub async fn active<E: Endpoint>(&self, id: &Uuid) -> Result<E, ApiError> {
-        self.legs()?;
+        let _idle = self.idle::<E>(id).await?;
         let connections = E::connections(self).lock().await;
         let connection = connections.get(id).ok_or_else(ApiError::not_found)?;
         Ok(connection.active.clone())
@@ -509,7 +541,7 @@ impl Core {
 
     /// The stream key of a sender or receiver.
     pub async fn key<E: Endpoint>(&self, id: &Uuid) -> Result<StreamKey, ApiError> {
-        self.legs()?;
+        let _idle = self.idle::<E>(id).await?;
         let connections = E::connections(self).lock().await;
         let connection = connections.get(id).ok_or_else(ApiError::not_found)?;
         Ok(connection.key)
@@ -521,6 +553,7 @@ impl Core {
         id: Uuid,
         patch: E::Patch,
     ) -> Result<(StatusCode, E), ApiError> {
+        let idle = self.idle::<E>(&id).await?;
         let legs = self.legs()?;
         let mut connections = E::connections(self).lock().await;
         let connection = connections.get_mut(&id).ok_or_else(ApiError::not_found)?;
@@ -546,22 +579,25 @@ impl Core {
                 Ok((StatusCode::OK, connection.staged.clone()))
             }
             Some(ActivationMode::ActivateImmediate) => {
-                let mut request = connection.staged.clone();
-                *request.activation_mut() = Activation::default();
-                let result = E::activate(&*self.backend, connection.key, request).await;
                 *connection.staged.activation_mut() = Activation::default();
-                let applied = Activation {
+                let mut response = connection.staged.clone();
+                connection.activating = true;
+                let activation = Activation {
                     mode: Some(ActivationMode::ActivateImmediate),
-                    requested_time: None,
-                    activation_time: Some(TaiTime::now()),
+                    ..Default::default()
                 };
+                let key = connection.key;
+                drop(connections);
+                // in a task of its own, so that it is completed even if the client disconnects
+                let (core, request) = (self.clone(), response.clone());
+                let result =
+                    tokio::spawn(
+                        async move { core.activate(id, key, request, activation, idle).await },
+                    )
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
                 match result {
-                    Ok(mut active) => {
-                        self.settle(connection.key, &active).await;
-                        self.activated::<E>(&id, connection.key);
-                        *active.activation_mut() = applied.clone();
-                        connection.active = active;
-                        let mut response = connection.staged.clone();
+                    Ok(applied) => {
                         *response.activation_mut() = applied;
                         Ok((StatusCode::OK, response))
                     }
@@ -600,26 +636,69 @@ impl Core {
     }
 
     async fn run_scheduled<E: Endpoint>(&self, id: Uuid) {
-        let mut connections = E::connections(self).lock().await;
-        let Some(connection) = connections.get_mut(&id) else {
+        let Ok(idle) = self.idle::<E>(&id).await else {
             return;
         };
-        connection.pending = None;
-        let scheduled = std::mem::take(connection.staged.activation_mut());
-        let request = connection.staged.clone();
+        let (key, request, scheduled) = {
+            let mut connections = E::connections(self).lock().await;
+            let Some(connection) = connections.get_mut(&id) else {
+                return;
+            };
+            connection.pending = None;
+            connection.activating = true;
+            let scheduled = std::mem::take(connection.staged.activation_mut());
+            (connection.key, connection.staged.clone(), scheduled)
+        };
         info!("Carrying out the scheduled activation of {id} …");
-        match E::activate(&*self.backend, connection.key, request).await {
-            Ok(mut active) => {
-                self.settle(connection.key, &active).await;
-                self.activated::<E>(&id, connection.key);
-                *active.activation_mut() = Activation {
-                    activation_time: Some(TaiTime::now()),
-                    ..scheduled
-                };
-                connection.active = active;
-            }
-            Err(e) => warn!("The scheduled activation of {id} failed: {e}"),
+        if let Err(e) = self.activate::<E>(id, key, request, scheduled, idle).await {
+            warn!("The scheduled activation of {id} failed: {e}");
         }
+    }
+
+    /// Carry out an activation of a connection that is marked as `activating`, and wait until the
+    /// description shows it. Returns `activation` with the time it took effect.
+    async fn activate<E: Endpoint>(
+        &self,
+        id: Uuid,
+        key: StreamKey,
+        request: E,
+        activation: Activation,
+        idle: OwnedMutexGuard<()>,
+    ) -> Result<Activation, String> {
+        let result = E::activate(&*self.backend, key, request).await;
+        let applied = Activation {
+            activation_time: Some(TaiTime::now()),
+            ..activation
+        };
+        if let Ok(active) = &result {
+            self.settle(key, active).await;
+        }
+
+        let mut connections = E::connections(self).lock().await;
+        // unless it was removed, maybe added again, or reset meanwhile
+        if let Some(connection) = connections
+            .get_mut(&id)
+            .filter(|it| it.activating && Arc::ptr_eq(&it.idle, OwnedMutexGuard::mutex(&idle)))
+        {
+            connection.activating = false;
+            if let Ok(active) = &result {
+                connection.active = active.clone();
+                *connection.active.activation_mut() = applied.clone();
+            }
+            // what `sync` has left out
+            let derived = self.published().description.as_ref().and_then(|d| {
+                E::derive_all(d)
+                    .into_iter()
+                    .find_map(|(it, _, derived)| (it == id).then_some(derived))
+            });
+            if let Some(derived) = derived {
+                connection.follow(derived);
+            }
+        }
+        drop(connections);
+        result?;
+        self.activated::<E>(&id, key);
+        Ok(applied)
     }
 }
 
@@ -792,6 +871,147 @@ pub(crate) mod test {
         later.await.unwrap();
         let shown = core.read(|d, _| d.senders[0].destinations[0]).unwrap();
         assert_eq!(shown, Some(("239.9.9.9".parse().unwrap(), 5004)));
+    }
+
+    /// Two receivers with the keys 2 and 3.
+    fn two_receivers() -> (NodeDescription, [Uuid; 2]) {
+        let mut description = description();
+        let mut second = description.receivers[0].clone();
+        second.key = 3;
+        description.receivers.push(second);
+        let ids = [2, 3].map(|key| ids::receiver_id(&description.seed, key));
+        (description, ids)
+    }
+
+    fn receiver_patch(value: serde_json::Value) -> ReceiverPatch {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn simultaneous_activations_do_not_wait_for_each_other_to_settle() {
+        let mut core = Core::new(Arc::new(TestBackend::default()));
+        core.settle_timeout = Duration::from_millis(1500);
+        let core = Arc::new(core);
+        let (mut description, ids) = two_receivers();
+        core.set_description(Some(description.clone())).await;
+
+        let requested = TaiTime::now().plus(Duration::from_millis(100));
+        for id in ids {
+            let (status, _) = core
+                .patch::<ReceiverSetup>(
+                    id,
+                    receiver_patch(json!({
+                        "master_enable": true,
+                        "activation": {
+                            "mode": "activate_scheduled_absolute",
+                            "requested_time": requested,
+                        },
+                    })),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        let err = core
+            .patch::<ReceiverSetup>(ids[1], receiver_patch(json!({ "master_enable": false })))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::LOCKED);
+
+        // the description never shows that the first receiver is running
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        description.receivers[1].running = true;
+        let start = std::time::Instant::now();
+        core.set_description(Some(description)).await;
+        let second = core.active::<ReceiverSetup>(&ids[1]).await.unwrap();
+        assert!(second.master_enable);
+        let waited = start.elapsed();
+        assert!(waited < Duration::from_millis(700), "{waited:?}");
+
+        // its state is only available once it is reliable
+        let first = core.active::<ReceiverSetup>(&ids[0]).await.unwrap();
+        assert!(first.master_enable);
+        let waited = start.elapsed();
+        assert!(waited > Duration::from_millis(700), "{waited:?}");
+
+        for setup in [first, second] {
+            let activation = setup.activation;
+            assert_eq!(activation.requested_time, Some(requested));
+            let late = activation.activation_time.unwrap().as_duration() - requested.as_duration();
+            assert!(late < Duration::from_millis(700), "{late:?}");
+        }
+        for id in ids {
+            let staged = core.staged::<ReceiverSetup>(&id).await.unwrap();
+            assert_eq!(staged.activation, Activation::default());
+        }
+    }
+
+    /// The description may show an activation bit by bit.
+    #[tokio::test(start_paused = true)]
+    async fn descriptions_are_published_during_an_activation() {
+        let core = Arc::new(Core::new(Arc::new(TestBackend::default())));
+        let (mut description, ids) = two_receivers();
+        core.set_description(Some(description.clone())).await;
+
+        let corec = core.clone();
+        let later = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // not the result yet, and a change of another receiver
+            description.receivers[0].sources[0] = None;
+            description.receivers[1].running = true;
+            corec.set_description(Some(description.clone())).await;
+            let other = corec.active::<ReceiverSetup>(&ids[1]).await.unwrap();
+            assert!(other.master_enable);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            description.receivers[0] = model::test::description().receivers[0].clone();
+            description.receivers[0].running = true;
+            corec.set_description(Some(description)).await;
+        });
+        let start = tokio::time::Instant::now();
+        core.patch::<ReceiverSetup>(
+            ids[0],
+            receiver_patch(json!({
+                "master_enable": true,
+                "activation": { "mode": "activate_immediate" },
+            })),
+        )
+        .await
+        .unwrap();
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
+        later.await.unwrap();
+        let active = core.active::<ReceiverSetup>(&ids[0]).await.unwrap();
+        assert!(active.master_enable);
+        assert!(active.transport_params[0].multicast_ip.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activation_is_completed_if_the_client_disconnects() {
+        let core = Arc::new(Core::new(Arc::new(TestBackend::default())));
+        let (mut description, ids) = two_receivers();
+        core.set_description(Some(description.clone())).await;
+        let request = core.patch::<ReceiverSetup>(
+            ids[0],
+            receiver_patch(json!({
+                "master_enable": true,
+                "activation": { "mode": "activate_immediate" },
+            })),
+        );
+        tokio::time::timeout(Duration::from_millis(100), request)
+            .await
+            .expect_err("still waiting for the description");
+
+        let active = core.active::<ReceiverSetup>(&ids[0]).await.unwrap();
+        assert!(active.master_enable);
+        assert!(active.activation.activation_time.is_some());
+        // changes made elsewhere are followed again
+        description.receivers[0].running = true;
+        core.set_description(Some(description.clone())).await;
+        description.receivers[0].running = false;
+        core.set_description(Some(description)).await;
+        let active = core.active::<ReceiverSetup>(&ids[0]).await.unwrap();
+        assert!(!active.master_enable);
     }
 
     #[tokio::test]
