@@ -181,11 +181,16 @@ impl ReceiverControl {
     /// Returns the configuration the receiver runs with now. Its link offset is the one the receiver
     /// was started with, set to the new value, so whoever reads the receiver's buffer with a copy of the
     /// original configuration follows the change.
+    ///
+    /// The update has been queued when this returns, so updates are applied in the order of the calls. The
+    /// returned future waits for the result; the receiver takes a moment to pick the update up.
     pub(crate) async fn update(
         &self,
         config: ReceiverConfig,
         label: String,
-    ) -> ReceiverInternalResult<ReceiverConfig> {
+    ) -> ReceiverInternalResult<
+        impl Future<Output = ReceiverInternalResult<ReceiverConfig>> + Send + use<>,
+    > {
         let (done, rx) = oneshot::channel();
         self.tx
             .send(ReceiverUpdateRequest {
@@ -195,8 +200,10 @@ impl ReceiverControl {
             })
             .await
             .map_err(|_| ReceiverInternalError::ReceiverStopped)?;
-        rx.await
-            .map_err(|_| ReceiverInternalError::ReceiverStopped)?
+        Ok(async move {
+            rx.await
+                .map_err(|_| ReceiverInternalError::ReceiverStopped)?
+        })
     }
 }
 
@@ -1599,7 +1606,11 @@ mod test {
 
                 let mut format = config.clone();
                 format.audio_format.frame_format.channels = 2;
-                let refused = control.update(format, "test".to_owned()).await;
+                let refused = control
+                    .update(format, "test".to_owned())
+                    .await
+                    .expect("update queued")
+                    .await;
                 assert!(
                     matches!(
                         refused,
@@ -1616,6 +1627,8 @@ mod test {
                 updated.link_offset = "8".parse().expect("valid link offset");
                 let applied = control
                     .update(updated, "renamed".to_owned())
+                    .await
+                    .expect("update queued")
                     .await
                     .expect("receiver updated");
                 assert_eq!(applied.legs.primary.source, new_source);

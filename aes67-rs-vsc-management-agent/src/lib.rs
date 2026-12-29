@@ -47,7 +47,7 @@ use crate::{
 };
 use aes67_rs::{
     config::{Config, PtpMode},
-    error::{ConfigError, VscApiError},
+    error::{ConfigError, VscApiError, VscApiResult},
     formats::{Session, SessionId},
     legs::{Leg, Legs},
     monitoring::{Monitoring, MonitoringBackend},
@@ -87,6 +87,7 @@ use tokio::{
     net::TcpListener,
     select,
     sync::{mpsc, oneshot, watch},
+    task::{JoinError, JoinSet},
 };
 use tosub::Subsystem;
 use tracing::{error, info, warn};
@@ -153,6 +154,46 @@ enum VscApiMessage {
     NmosChangeRouting(RoutingChange, oneshot::Sender<Result<(), String>>),
 }
 
+/// How many API messages can be queued. IS-05 activations that are due at the same time can only be carried
+/// out together if they are all in the queue.
+const API_QUEUE_LENGTH: usize = 256;
+
+/// An IS-05 activation whose configuration is stored: all that is left to do is to switch the stream.
+enum PreparedActivation {
+    Sender(
+        Prepared<SenderConfig>,
+        SenderSetup,
+        oneshot::Sender<Result<SenderSetup, String>>,
+    ),
+    Receiver(
+        Prepared<ReceiverConfig>,
+        ReceiverSetup,
+        oneshot::Sender<Result<ReceiverSetup, String>>,
+    ),
+}
+
+struct Prepared<C> {
+    id: SessionId,
+    step: SwitchStep<C>,
+}
+
+/// What an activation does to its stream.
+enum SwitchStep<C> {
+    Start,
+    /// Hand the new configuration to the running stream.
+    Update(Box<C>),
+    Stop,
+    /// The stream is stopped and stays so.
+    Nothing,
+}
+
+/// The result of a switch that was carried out while others were.
+enum Switched {
+    SenderUpdated(Box<SenderConfig>, VscApiResult<()>),
+    ReceiverUpdated(VscApiResult<ReceiverConfig>),
+    ReceiverStopped(VscApiResult<()>),
+}
+
 /// The application that runs the management agent.
 #[derive(Debug, Clone)]
 pub struct AppInfo {
@@ -204,7 +245,7 @@ impl ManagementAgentApi {
         wb: Worterbuch,
         io_handler: impl IoHandler + 'static,
     ) -> Self {
-        let (api_tx, api_rx) = mpsc::channel(1);
+        let (api_tx, api_rx) = mpsc::channel(API_QUEUE_LENGTH);
         let (nmos_tx, nmos_runtime) = watch::channel(NmosRuntime::default());
 
         let discovery = start_discovery(subsys, app_id.clone(), wb.clone());
@@ -669,8 +710,12 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
                     self.check_autostart().await;
                 },
                 _ = conflict_check.tick() => self.check_address_conflicts().await,
-                recv = self.rx.recv() => if let Some(msg) = recv {
-                    self.process_api_message(msg).await?;
+                recv = self.rx.recv() => {
+                    let mut next = recv;
+                    while let Some(msg) = next {
+                        next = self.process_api_message(msg).await?;
+                        self.publish_nmos_runtime();
+                    }
                 },
                 changed = ptp_status_changed(&mut self.ptp_status) => match changed {
                     Ok(()) => self.ptp_status_changed().await,
@@ -725,7 +770,9 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         });
     }
 
-    async fn process_api_message(&mut self, msg: VscApiMessage) -> Result<()> {
+    /// Process a message. Returns the message to process next, if one was taken from the queue but not
+    /// processed.
+    async fn process_api_message(&mut self, msg: VscApiMessage) -> Result<Option<VscApiMessage>> {
         match msg {
             // an explicit start or stop states whether the virtual sound card should run, also after
             // a failed start and across restarts
@@ -775,18 +822,16 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             VscApiMessage::SetGroups(groups, tx) => {
                 let _ = tx.send(self.set_groups(groups).await);
             }
-            VscApiMessage::NmosActivateSender(id, request, tx) => {
-                let _ = tx.send(self.nmos_activate_sender(id, request).await);
-            }
-            VscApiMessage::NmosActivateReceiver(id, request, tx) => {
-                let _ = tx.send(self.nmos_activate_receiver(id, request).await);
+            msg @ (VscApiMessage::NmosActivateSender(..)
+            | VscApiMessage::NmosActivateReceiver(..)) => {
+                return Ok(self.nmos_activate(msg).await);
             }
             VscApiMessage::NmosChangeRouting(change, tx) => {
                 let _ = tx.send(self.nmos_change_routing(change).await);
             }
         };
 
-        Ok(())
+        Ok(None)
     }
 
     async fn set_autostart(&self, autostart: bool) {
@@ -1642,7 +1687,18 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             return Ok(());
         }
         let config = self.store().fetch_sender_config(id).await?;
-        match vsc_api.update_sender(config.clone()).await {
+        let result = vsc_api.update_sender(config.clone()).await;
+        self.sender_updated(config, result).await
+    }
+
+    /// Follow up on an update of a running sender.
+    async fn sender_updated(
+        &mut self,
+        config: SenderConfig,
+        result: VscApiResult<()>,
+    ) -> ManagementAgentResult<()> {
+        let id = config.id;
+        match result {
             Ok(()) => {
                 self.io_handler.sender_updated(config.clone()).await?;
                 // receivers learn about a change from the new version of the session description; a
@@ -1681,7 +1737,17 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
             return Ok(());
         }
         let config = self.store().fetch_receiver_config(id).await?;
-        match vsc_api.update_receiver(config).await {
+        let result = vsc_api.update_receiver(config).await;
+        self.receiver_updated(id, result).await
+    }
+
+    /// Follow up on an update of a running receiver.
+    async fn receiver_updated(
+        &mut self,
+        id: SessionId,
+        result: VscApiResult<ReceiverConfig>,
+    ) -> ManagementAgentResult<()> {
+        match result {
             Ok(applied) => self.io_handler.receiver_updated(applied).await?,
             Err(e) if e.restart_required() => {
                 info!("Restarting receiver {id}: {e}");
@@ -1729,49 +1795,314 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
     }
 
     async fn delete_receiver(&mut self, id: SessionId) -> ManagementAgentResult<()> {
-        match &self.vsc_api {
-            None => return Err(VscApiError::NotRunning.into()),
-            Some(vsc_api) => {
-                // Stop the JACK client (buffer consumer) first, then destroy the receiver
-                // core (buffer producer). This ensures the JACK callback can't access
-                // the buffer after the producer is destroyed.
-                self.io_handler.receiver_deleted(id).await?;
-                self.running_receivers.remove(&id);
-                let res = vsc_api.destroy_receiver(id).await;
-                if let Err(e) = res {
-                    self.wb
-                        .pdelete_async(topic!(self.app_id, "rx", id, "#"), true)
-                        .await?;
-                    self.wb
-                        .set_async(topic!(self.app_id, "config", "rx", id, "autostart"), false)
-                        .await?;
-                    return Err(e.into());
-                }
-            }
+        let vsc_api = self.detach_receiver(id).await?;
+        let result = vsc_api.destroy_receiver(id).await;
+        self.receiver_destroyed(id, result).await
+    }
+
+    /// Have the audio device let go of receiver `id`, so that it can be destroyed with the returned API.
+    async fn detach_receiver(
+        &mut self,
+        id: SessionId,
+    ) -> ManagementAgentResult<VirtualSoundCardApi> {
+        let vsc_api = self.vsc_api.clone().ok_or(VscApiError::NotRunning)?;
+        // Stop the JACK client (buffer consumer) first, then destroy the receiver
+        // core (buffer producer). This ensures the JACK callback can't access
+        // the buffer after the producer is destroyed.
+        self.io_handler.receiver_deleted(id).await?;
+        self.running_receivers.remove(&id);
+        Ok(vsc_api)
+    }
+
+    /// Follow up on destroying a receiver.
+    async fn receiver_destroyed(
+        &mut self,
+        id: SessionId,
+        result: VscApiResult<()>,
+    ) -> ManagementAgentResult<()> {
+        if let Err(e) = result {
+            self.wb
+                .pdelete_async(topic!(self.app_id, "rx", id, "#"), true)
+                .await?;
+            self.wb
+                .set_async(topic!(self.app_id, "config", "rx", id, "autostart"), false)
+                .await?;
+            return Err(e.into());
         }
 
         Ok(())
     }
 
-    /// Carry out an IS-05 activation of sender `id`: store its destinations, then start, restart or stop
-    /// it. Returns the setup it has afterwards.
-    async fn nmos_activate_sender(
+    /// Carry out an IS-05 activation along with all others in the queue. A controller schedules the
+    /// activations of a salvo for the same time, so that everything switches at once. The streams are
+    /// therefore only switched, all at the same time, once the configuration of every one of them is
+    /// stored. Returns the message to process next, if one was taken from the queue but not processed.
+    async fn nmos_activate(&mut self, first: VscApiMessage) -> Option<VscApiMessage> {
+        let mut prepared = Vec::new();
+        let mut streams = BTreeSet::new();
+        let mut next = Some(first);
+        let mut unprocessed = None;
+        // Ends at the latest when every stream has an activation, more arrive while these are prepared.
+        while let Some(msg) = next {
+            match msg {
+                VscApiMessage::NmosActivateSender(id, mut request, tx)
+                    if streams.insert((true, id)) =>
+                {
+                    match self.prepare_sender_activation(id, &mut request).await {
+                        Ok(step) => prepared.push(PreparedActivation::Sender(
+                            Prepared { id, step },
+                            request,
+                            tx,
+                        )),
+                        Err(e) => self.sender_activated(id, request, Err(e), tx).await,
+                    }
+                }
+                VscApiMessage::NmosActivateReceiver(id, mut request, tx)
+                    if streams.insert((false, id)) =>
+                {
+                    match self.prepare_receiver_activation(id, &mut request).await {
+                        Ok(step) => prepared.push(PreparedActivation::Receiver(
+                            Prepared { id, step },
+                            request,
+                            tx,
+                        )),
+                        Err(e) => self.receiver_activated(id, request, Err(e), tx).await,
+                    }
+                }
+                msg => {
+                    unprocessed = Some(msg);
+                    break;
+                }
+            }
+            next = self.rx.try_recv().ok();
+        }
+        self.switch_streams(prepared).await;
+        unprocessed
+    }
+
+    /// Carry out the switches of prepared activations. Running streams switch when they get to it, which
+    /// takes up to 100 ms if they receive (or send) nothing, so they do it all at the same time.
+    async fn switch_streams(&mut self, prepared: Vec<PreparedActivation>) {
+        let mut switching = JoinSet::new();
+        let mut waiting = BTreeMap::new();
+        let mut remaining = Vec::new();
+
+        for (i, activation) in prepared.into_iter().enumerate() {
+            match (&activation, &self.vsc_api) {
+                (
+                    PreparedActivation::Sender(
+                        Prepared {
+                            step: SwitchStep::Update(config),
+                            ..
+                        },
+                        ..,
+                    ),
+                    Some(vsc_api),
+                ) => {
+                    let (vsc_api, config) = (vsc_api.clone(), config.clone());
+                    switching.spawn(async move {
+                        let result = vsc_api.update_sender((*config).clone()).await;
+                        (i, Switched::SenderUpdated(config, result))
+                    });
+                    waiting.insert(i, activation);
+                }
+                (
+                    PreparedActivation::Receiver(
+                        Prepared {
+                            step: SwitchStep::Update(config),
+                            ..
+                        },
+                        ..,
+                    ),
+                    Some(vsc_api),
+                ) => {
+                    let (vsc_api, config) = (vsc_api.clone(), config.clone());
+                    switching.spawn(async move {
+                        let result = vsc_api.update_receiver(*config).await;
+                        (i, Switched::ReceiverUpdated(result))
+                    });
+                    waiting.insert(i, activation);
+                }
+                _ => remaining.push((i, activation)),
+            }
+        }
+
+        for (i, activation) in remaining {
+            match activation {
+                PreparedActivation::Receiver(
+                    Prepared {
+                        id,
+                        step: SwitchStep::Stop,
+                    },
+                    setup,
+                    tx,
+                ) => match self.detach_receiver(id).await {
+                    Ok(vsc_api) => {
+                        switching.spawn(async move {
+                            let result = vsc_api.destroy_receiver(id).await;
+                            (i, Switched::ReceiverStopped(result))
+                        });
+                        let step = SwitchStep::Stop;
+                        waiting.insert(
+                            i,
+                            PreparedActivation::Receiver(Prepared { id, step }, setup, tx),
+                        );
+                    }
+                    Err(e) => self.receiver_activated(id, setup, Err(text(e)), tx).await,
+                },
+                PreparedActivation::Receiver(Prepared { id, step }, setup, tx) => {
+                    let result = match step {
+                        SwitchStep::Start => self.create_receiver(id).await.map_err(text),
+                        _ => Ok(()),
+                    };
+                    self.receiver_activated(id, setup, result, tx).await;
+                }
+                PreparedActivation::Sender(Prepared { id, step }, setup, tx) => {
+                    let result = match step {
+                        SwitchStep::Start => self.create_sender(id).await.map_err(text),
+                        SwitchStep::Stop => self.delete_sender(id).await.map_err(text),
+                        _ => Ok(()),
+                    };
+                    self.sender_activated(id, setup, result, tx).await;
+                }
+            }
+            // report those that are done meanwhile, the time of an activation is that of its report
+            while let Some(done) = switching.try_join_next() {
+                self.switched(&mut switching, &mut waiting, done).await;
+            }
+        }
+        while let Some(done) = switching.join_next().await {
+            self.switched(&mut switching, &mut waiting, done).await;
+        }
+    }
+
+    /// Follow up on a switch and report the result of its activation.
+    async fn switched(
         &mut self,
+        switching: &mut JoinSet<(usize, Switched)>,
+        waiting: &mut BTreeMap<usize, PreparedActivation>,
+        done: Result<(usize, Switched), JoinError>,
+    ) {
+        let (i, switched) = match done {
+            Ok(it) => it,
+            Err(e) => {
+                error!("Could not carry out an IS-05 activation: {e}");
+                return;
+            }
+        };
+        match waiting.remove(&i) {
+            Some(PreparedActivation::Sender(Prepared { id, .. }, setup, tx)) => {
+                let result = match switched {
+                    Switched::SenderUpdated(config, result) => {
+                        self.sender_updated(*config, result).await.map_err(text)
+                    }
+                    _ => Ok(()),
+                };
+                self.sender_activated(id, setup, result, tx).await;
+            }
+            Some(PreparedActivation::Receiver(Prepared { id, step }, setup, tx)) => {
+                let result = match (switched, step) {
+                    // `receiver_updated` would restart it as well, but keep all others waiting
+                    (Switched::ReceiverUpdated(Err(e)), _) if e.restart_required() => {
+                        info!("Restarting receiver {id}: {e}");
+                        match self.detach_receiver(id).await {
+                            Ok(vsc_api) => {
+                                switching.spawn(async move {
+                                    let result = vsc_api.destroy_receiver(id).await;
+                                    (i, Switched::ReceiverStopped(result))
+                                });
+                                let step = SwitchStep::Start;
+                                waiting.insert(
+                                    i,
+                                    PreparedActivation::Receiver(Prepared { id, step }, setup, tx),
+                                );
+                                return;
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    (Switched::ReceiverUpdated(result), _) => {
+                        self.receiver_updated(id, result).await
+                    }
+                    (Switched::ReceiverStopped(result), step) => {
+                        match (self.receiver_destroyed(id, result).await, step) {
+                            (Ok(()), SwitchStep::Start) => self.create_receiver(id).await,
+                            (result, _) => result,
+                        }
+                    }
+                    (Switched::SenderUpdated(..), _) => Ok(()),
+                };
+                self.receiver_activated(id, setup, result.map_err(text), tx)
+                    .await;
+            }
+            None => {}
+        }
+    }
+
+    /// Report the result of an IS-05 activation of sender `id`: the setup it has now.
+    async fn sender_activated(
+        &self,
         id: SessionId,
-        request: SenderSetup,
-    ) -> Result<SenderSetup, String> {
-        let result = self.do_nmos_activate_sender(id, request).await;
+        setup: SenderSetup,
+        result: Result<(), String>,
+        tx: oneshot::Sender<Result<SenderSetup, String>>,
+    ) {
+        let result = match result {
+            Ok(()) => self
+                .store_autostart("tx", id, setup.master_enable)
+                .await
+                .map(|_| setup),
+            Err(e) => Err(e),
+        };
         if let Err(e) = &result {
             warn!("IS-05 activation of sender {id} failed: {e}");
         }
-        result
+        let _ = tx.send(result);
     }
 
-    async fn do_nmos_activate_sender(
+    /// Report the result of an IS-05 activation of receiver `id`: the setup it has now.
+    async fn receiver_activated(
+        &self,
+        id: SessionId,
+        setup: ReceiverSetup,
+        result: Result<(), String>,
+        tx: oneshot::Sender<Result<ReceiverSetup, String>>,
+    ) {
+        let result = match result {
+            Ok(()) => self
+                .store_autostart("rx", id, setup.master_enable)
+                .await
+                .map(|_| setup),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &result {
+            warn!("IS-05 activation of receiver {id} failed: {e}");
+        }
+        let _ = tx.send(result);
+    }
+
+    async fn store_autostart(
+        &self,
+        direction: &str,
+        id: SessionId,
+        autostart: bool,
+    ) -> Result<(), String> {
+        self.wb
+            .set(
+                topic!(self.app_id, "config", direction, id, "autostart"),
+                autostart,
+            )
+            .await
+            .map_err(text)
+    }
+
+    /// Store the destinations an IS-05 activation gives sender `id`. Completes the request with what is
+    /// used where it leaves the choice to the sender.
+    async fn prepare_sender_activation(
         &mut self,
         id: SessionId,
-        mut request: SenderSetup,
-    ) -> Result<SenderSetup, String> {
+        request: &mut SenderSetup,
+    ) -> Result<SwitchStep<SenderConfig>, String> {
         let mut assigned: Vec<IpAddr> = Vec::new();
         for (i, params) in request.transport_params.iter_mut().enumerate() {
             let leg = nmos::leg(i);
@@ -1824,48 +2155,28 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
         .await
         .map_err(text)?;
 
+        if request.master_enable && self.vsc_api.is_none() {
+            return Err("The VSC is not running".to_owned());
+        }
         let running = self.running_senders.contains(&id);
-        if request.master_enable {
-            if self.vsc_api.is_none() {
-                return Err("The VSC is not running".to_owned());
+        Ok(match (request.master_enable, running) {
+            (true, true) => {
+                let config = self.store().fetch_sender_config(id).await;
+                SwitchStep::Update(Box::new(config.map_err(text)?))
             }
-            if running {
-                self.update_sender(id).await.map_err(text)?;
-            } else {
-                self.create_sender(id).await.map_err(text)?;
-            }
-        } else if running {
-            self.delete_sender(id).await.map_err(text)?;
-        }
-        self.wb
-            .set(
-                topic!(self.app_id, "config", "tx", id, "autostart"),
-                request.master_enable,
-            )
-            .await
-            .map_err(text)?;
-        Ok(request)
+            (true, false) => SwitchStep::Start,
+            (false, true) => SwitchStep::Stop,
+            (false, false) => SwitchStep::Nothing,
+        })
     }
 
-    /// Carry out an IS-05 activation of receiver `id`: configure it from the session description and the
-    /// transport parameters, then start, restart or stop it. Returns the setup it has afterwards.
-    async fn nmos_activate_receiver(
+    /// Configure receiver `id` from the session description and the transport parameters of an IS-05
+    /// activation. Completes the request with what is used where it leaves the choice to the receiver.
+    async fn prepare_receiver_activation(
         &mut self,
         id: SessionId,
-        request: ReceiverSetup,
-    ) -> Result<ReceiverSetup, String> {
-        let result = self.do_nmos_activate_receiver(id, request).await;
-        if let Err(e) = &result {
-            warn!("IS-05 activation of receiver {id} failed: {e}");
-        }
-        result
-    }
-
-    async fn do_nmos_activate_receiver(
-        &mut self,
-        id: SessionId,
-        mut request: ReceiverSetup,
-    ) -> Result<ReceiverSetup, String> {
+        request: &mut ReceiverSetup,
+    ) -> Result<SwitchStep<ReceiverConfig>, String> {
         let sdp = request.transport_file.data.clone();
         let mut config = match &sdp {
             Some(sdp) => {
@@ -1996,27 +2307,19 @@ impl<IOH: IoHandler> VscApiActor<IOH> {
 
         // a running receiver follows the new stream without interruption, unless its audio format
         // changes, which restarts it
-        let running = self.running_receivers.contains(&id);
-        if request.master_enable {
-            if self.vsc_api.is_none() {
-                return Err("The VSC is not running".to_owned());
-            }
-            if running {
-                self.update_receiver(id).await.map_err(text)?;
-            } else {
-                self.create_receiver(id).await.map_err(text)?;
-            }
-        } else if running {
-            self.delete_receiver(id).await.map_err(text)?;
+        if request.master_enable && self.vsc_api.is_none() {
+            return Err("The VSC is not running".to_owned());
         }
-        self.wb
-            .set(
-                topic!(self.app_id, "config", "rx", id, "autostart"),
-                request.master_enable,
-            )
-            .await
-            .map_err(text)?;
-        Ok(request)
+        let running = self.running_receivers.contains(&id);
+        Ok(match (request.master_enable, running) {
+            (true, true) => {
+                let config = self.store().fetch_receiver_config(id).await;
+                SwitchStep::Update(Box::new(config.map_err(text)?))
+            }
+            (true, false) => SwitchStep::Start,
+            (false, true) => SwitchStep::Stop,
+            (false, false) => SwitchStep::Nothing,
+        })
     }
 
     async fn nmos_change_routing(&mut self, change: RoutingChange) -> Result<(), String> {
@@ -3014,5 +3317,163 @@ mod nmos_routing_test {
             assert_eq!(stored(&wb).await, Some(before));
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod nmos_salvo_test {
+    use super::{sap_address_test::NoIo, *};
+    use aes67_rs_nmos::connection::{ReceiverTransportParams, TransportFile};
+
+    const APP_ID: &str = "nmos-salvo-test";
+    /// Receivers without packets take 50 ms on average to notice a change, so one after another this many
+    /// would need about 800 ms.
+    const RECEIVERS: usize = 16;
+    const LIMIT: Duration = Duration::from_millis(400);
+
+    fn setup(port: u16, channels: usize) -> ReceiverSetup {
+        let sdp = format!(
+            "v=0\r\no=- {port} 1 IN IP4 127.0.0.1\r\ns=Test\r\nt=0 0\r\n\
+             m=audio {port} RTP/AVP 98\r\nc=IN IP4 127.0.0.1\r\n\
+             a=rtpmap:98 L24/48000/{channels}\r\na=ptime:1\r\na=mediaclk:direct=0\r\n\
+             a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"
+        );
+        ReceiverSetup {
+            sender_id: None,
+            master_enable: true,
+            activation: Default::default(),
+            transport_file: TransportFile {
+                data: Some(sdp),
+                kind: Some("application/sdp".to_owned()),
+            },
+            transport_params: vec![ReceiverTransportParams {
+                source_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                multicast_ip: None,
+                interface_ip: AutoOr::Auto,
+                destination_port: AutoOr::Value(port),
+                rtp_enabled: true,
+            }],
+        }
+    }
+
+    /// Activate all receivers at the same time. Returns the results and how long it took.
+    async fn salvo(
+        api: &ManagementAgentApi,
+        setups: Vec<(SessionId, ReceiverSetup)>,
+    ) -> (BTreeMap<SessionId, Result<ReceiverSetup, String>>, Duration) {
+        let start = Instant::now();
+        let mut activations = JoinSet::new();
+        for (id, setup) in setups {
+            let api = api.clone();
+            activations.spawn(async move { (id, api.nmos_activate_receiver(id, setup).await) });
+        }
+        let results = activations.join_all().await.into_iter().collect();
+        (results, start.elapsed())
+    }
+
+    /// Receivers activated at the same time switch together, and one that fails doesn't affect the others.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn simultaneous_activations_do_not_wait_for_each_other() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(10))
+            .start_raw(async move |s: Subsystem| {
+                let mut config = worterbuch::Config::new(None).await.expect("config");
+                config.ws_endpoint = None;
+                config.tcp_endpoint = None;
+                config.unix_endpoint = None;
+                config.use_persistence = false;
+                let wb = worterbuch_client::local_client_wrapper(
+                    worterbuch::spawn_worterbuch(&s, config, None)
+                        .await
+                        .expect("worterbuch started"),
+                );
+                let lo = pnet_loopback();
+                wb.set(topic!(APP_ID, "config", "audio", "sampleRate"), 48000)
+                    .await
+                    .expect("set");
+                wb.set(topic!(APP_ID, "config", "audio", "nic", "primary"), lo)
+                    .await
+                    .expect("set");
+                wb.set(topic!(APP_ID, "config", "ptp"), "system")
+                    .await
+                    .expect("set");
+                let api = ManagementAgentApi::new(&s, APP_ID.to_owned(), wb.clone(), NoIo);
+                api.start_vsc().await.expect("started");
+                let mut ids = Vec::new();
+                for _ in 0..RECEIVERS {
+                    ids.push(api.create_receiver_config(None).await.expect("created"));
+                }
+                let port = |i: usize| 20_000 + 2 * i as u16;
+                let running = |api: &ManagementAgentApi| {
+                    api.nmos_runtime().borrow().running_receivers.clone()
+                };
+                let all = |channels, enable, first_port: usize| {
+                    ids.iter()
+                        .enumerate()
+                        .map(|(i, id)| {
+                            let mut setup = setup(port(first_port + i), channels);
+                            setup.master_enable = enable;
+                            (*id, setup)
+                        })
+                        .collect::<Vec<_>>()
+                };
+
+                let (results, _) = salvo(&api, all(2, true, 0)).await;
+                assert!(results.values().all(Result::is_ok), "{results:?}");
+
+                // one activation fails
+                let mut setups = all(2, true, 100);
+                setups[3].1.transport_file.data = Some("nonsense".to_owned());
+                let (results, switched) = salvo(&api, setups).await;
+                for (i, id) in ids.iter().enumerate() {
+                    assert_eq!(results[id].is_ok(), i != 3, "{:?}", results[id]);
+                    let stored = wb
+                        .get::<u16>(topic!(
+                            APP_ID, "config", "rx", id, "source", "primary", "port"
+                        ))
+                        .await
+                        .expect("get");
+                    let expected = if i == 3 { port(i) } else { port(100 + i) };
+                    assert_eq!(stored, Some(expected));
+                }
+
+                // another audio format restarts the receivers
+                let (results, restarted) = salvo(&api, all(1, true, 200)).await;
+                assert!(results.values().all(Result::is_ok), "{results:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(running(&api).len(), RECEIVERS);
+
+                let (results, stopped) = salvo(&api, all(1, false, 200)).await;
+                assert!(results.values().all(Result::is_ok), "{results:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(running(&api).is_empty());
+                for id in &ids {
+                    let autostart = wb
+                        .get::<bool>(topic!(APP_ID, "config", "rx", id, "autostart"))
+                        .await
+                        .expect("get");
+                    assert_eq!(autostart, Some(false));
+                }
+
+                done_tx.send([switched, restarted, stopped]).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        let took = done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+        assert!(took.iter().all(|it| *it < LIMIT), "{took:?}");
+    }
+
+    fn pnet_loopback() -> String {
+        ["lo", "lo0"]
+            .into_iter()
+            .find(|it| find_nic_with_name(it).is_ok())
+            .expect("loopback")
+            .to_owned()
     }
 }

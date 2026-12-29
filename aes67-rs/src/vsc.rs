@@ -265,10 +265,10 @@ impl VirtualSoundCard {
                             tx.send(self.create_sender(config).await).ok();
                         }
                         VscApiMessage::UpdateSender(config, tx) => {
-                            tx.send(self.update_sender(config).await).ok();
+                            respond_later(tx, self.update_sender(config).await);
                         }
                         VscApiMessage::UpdateReceiver(config, tx) => {
-                            tx.send(self.update_receiver(config).await).ok();
+                            respond_later(tx, self.update_receiver(config).await);
                         }
                         VscApiMessage::DestroySenderById(id, tx) => {
                             tx.send(self.destroy_sender(id).await).ok();
@@ -277,7 +277,7 @@ impl VirtualSoundCard {
                             tx.send(self.create_receiver(config).await).ok();
                         }
                         VscApiMessage::DestroyReceiverById(id, tx) => {
-                            tx.send(self.destroy_receiver(id).await).ok();
+                            respond_later(tx, self.destroy_receiver(id));
                         }
                         VscApiMessage::Stop(tx) => {
                             info!("Stopping virtual sound card '{vsc_id}' …");
@@ -333,7 +333,11 @@ impl VirtualSoundCard {
         Ok((sender_api, monitoring, self.clock.clone()))
     }
 
-    async fn update_sender(&mut self, config: SenderConfig) -> SenderInternalResult<()> {
+    /// Hand a new configuration to a sender. The returned future waits until the sender uses it.
+    async fn update_sender(
+        &mut self,
+        config: SenderConfig,
+    ) -> SenderInternalResult<impl Future<Output = SenderInternalResult<()>> + Send + use<>> {
         let id = config.id;
         info!("Updating sender '{id}' …");
         let Some((_, control)) = self.txs.get(&id) else {
@@ -341,15 +345,21 @@ impl VirtualSoundCard {
         };
         self.check_sample_rate(config.audio_format.sample_rate)?;
         let label = config.label.clone();
-        control.update(config, label).await?;
-        info!("Sender '{id}' successfully updated.");
-        Ok(())
+        let updated = control.update(config, label).await?;
+        Ok(async move {
+            updated.await?;
+            info!("Sender '{id}' successfully updated.");
+            Ok(())
+        })
     }
 
+    /// Hand a new configuration to a receiver. The returned future waits until the receiver uses it.
     async fn update_receiver(
         &mut self,
         config: ReceiverConfig,
-    ) -> ReceiverInternalResult<ReceiverConfig> {
+    ) -> ReceiverInternalResult<
+        impl Future<Output = ReceiverInternalResult<ReceiverConfig>> + Send + use<>,
+    > {
         let id = config.id;
         info!("Updating receiver '{id}' …");
         let Some((_, control)) = self.rxs.get(&id) else {
@@ -357,9 +367,12 @@ impl VirtualSoundCard {
         };
         self.check_sample_rate(config.audio_format.sample_rate)?;
         let label = config.label.clone();
-        let config = control.update(config, label).await?;
-        info!("Receiver '{id}' successfully updated.");
-        Ok(config)
+        let updated = control.update(config, label).await?;
+        Ok(async move {
+            let config = updated.await?;
+            info!("Receiver '{id}' successfully updated.");
+            Ok(config)
+        })
     }
 
     async fn destroy_sender(&mut self, id: SessionId) -> SenderInternalResult<()> {
@@ -407,18 +420,43 @@ impl VirtualSoundCard {
         Ok((receiver_api, monitoring, clock))
     }
 
-    async fn destroy_receiver(&mut self, id: SessionId) -> ReceiverInternalResult<()> {
+    /// Remove a receiver. The returned future stops it and waits until it has stopped.
+    fn destroy_receiver(
+        &mut self,
+        id: SessionId,
+    ) -> ReceiverInternalResult<impl Future<Output = ReceiverInternalResult<()>> + Send + use<>>
+    {
         info!("Destroying receiver '{id}' …");
 
         let Some((api, _)) = self.rxs.remove(&id) else {
             return Err(ReceiverInternalError::NoSuchReceiver(id));
         };
 
-        api.stop().await;
+        Ok(async move {
+            api.stop().await;
+            info!("Receiver '{id}' successfully destroyed.");
+            Ok(())
+        })
+    }
+}
 
-        info!("Receiver '{id}' successfully destroyed.");
-
-        Ok(())
+/// Respond to a request once `pending` is done, without keeping other requests waiting. The threads of
+/// the streams only look for requests between packets, or every 100 ms while there are none, so many
+/// streams changed at once would otherwise add up to a noticeable delay.
+fn respond_later<T, E>(
+    tx: oneshot::Sender<Result<T, E>>,
+    pending: Result<impl Future<Output = Result<T, E>> + Send + 'static, E>,
+) where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    match pending {
+        Ok(pending) => {
+            tokio::spawn(async move { tx.send(pending.await).ok() });
+        }
+        Err(e) => {
+            tx.send(Err(e)).ok();
+        }
     }
 }
 
@@ -507,6 +545,104 @@ fn check_sample_rate(stream: FramesPerSecond, vsc: FramesPerSecond) -> Result<()
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// Receivers without packets take up to 100 ms to notice a request. Many of them changed at once must
+    /// not wait for each other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_receivers_are_changed_at_once() {
+        use crate::{
+            formats::{AudioFormat, FrameFormat, SampleFormat},
+            receiver::config::ReceiverLeg,
+            time::UnixMediaClock,
+        };
+        use std::time::Instant;
+        use tokio::task::JoinSet;
+
+        // one after another this takes about 50 ms each
+        const RECEIVERS: u64 = 16;
+        const LIMIT: Duration = Duration::from_millis(400);
+
+        let lo = pnet::datalink::interfaces()
+            .into_iter()
+            .find(|it| it.is_loopback())
+            .expect("loopback");
+        let config = |id| ReceiverConfig {
+            id,
+            label: "test".to_owned(),
+            audio_format: AudioFormat {
+                sample_rate: 48_000,
+                frame_format: FrameFormat {
+                    channels: 1,
+                    sample_format: SampleFormat::L24,
+                },
+            },
+            legs: Legs::single(ReceiverLeg {
+                source: std::net::UdpSocket::bind("127.0.0.1:0")
+                    .and_then(|it| it.local_addr())
+                    .expect("free port"),
+                origin_ip: [127, 0, 0, 1].into(),
+                rtcp_port: None,
+            }),
+            rtp_offset: 0,
+            channel_labels: vec![],
+            link_offset: "4".parse().expect("valid link offset"),
+            delay_calculation_interval: None,
+            rtcp: false,
+            receive_buffer_size: 0,
+        };
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = tosub::build_root("test")
+            .catch_no_signals()
+            .no_shutdown_on_stdin_close()
+            .with_timeout(Duration::from_secs(10))
+            .start_raw(async move |s: Subsystem| {
+                let vsc = VirtualSoundCardApi::new(
+                    "test".to_owned(),
+                    &s,
+                    MonitoringBackend::Log,
+                    Clock::System(UnixMediaClock::system_clock(48_000)),
+                    Legs::single(lo),
+                    Dscp::default(),
+                )
+                .await
+                .expect("started");
+                let mut apis = Vec::new();
+                for id in 0..RECEIVERS {
+                    apis.push(vsc.create_receiver(config(id)).await.expect("created"));
+                }
+
+                let start = Instant::now();
+                let mut updates = JoinSet::new();
+                for id in 0..RECEIVERS {
+                    let (vsc, config) = (vsc.clone(), config(id));
+                    updates.spawn(async move {
+                        let source = config.legs.primary.source;
+                        let applied = vsc.update_receiver(config).await.expect("updated");
+                        assert_eq!((applied.id, applied.legs.primary.source), (id, source));
+                    });
+                }
+                updates.join_all().await;
+                let updated = start.elapsed();
+
+                let start = Instant::now();
+                let mut stops = JoinSet::new();
+                for id in 0..RECEIVERS {
+                    let vsc = vsc.clone();
+                    stops.spawn(async move { vsc.destroy_receiver(id).await.expect("destroyed") });
+                }
+                stops.join_all().await;
+                done_tx.send((updated, start.elapsed())).ok();
+                s.request_global_shutdown();
+                Ok::<(), miette::Report>(())
+            })
+            .await;
+        let (updated, stopped) = done_rx
+            .try_recv()
+            .expect("test body completed without panicking");
+        assert!(updated < LIMIT, "updates took {updated:?}");
+        assert!(stopped < LIMIT, "stopping took {stopped:?}");
+    }
 
     #[test]
     fn streams_must_match_the_vsc_sample_rate() {

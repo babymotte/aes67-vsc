@@ -180,6 +180,12 @@ async fn run(subsys: Subsystem, app_id: String, wb: Worterbuch, tx: watch::Sende
             event = config_changes.recv() => if event.is_none() { break },
             _ = subsys.shutdown_requested() => break,
         }
+        // An activation changes many keys, which arrive one by one despite the aggregation. Reading all
+        // streams for each of them would slow down the activations that follow it.
+        select! {
+            _ = tokio::time::sleep(DEBOUNCE) => {},
+            _ = subsys.shutdown_requested() => break,
+        }
         while config_changes.try_recv().is_ok() {}
     }
 

@@ -173,11 +173,14 @@ impl SenderControl {
     /// Apply a new configuration to the running sender without interrupting it. Everything but the
     /// audio format and the packet time can be changed; changing those fails with
     /// [`ConfigError::RestartRequired`] and leaves the sender as it is. So does any other error.
+    ///
+    /// The update has been queued when this returns, so updates are applied in the order of the calls. The
+    /// returned future waits for the result; the sender takes a moment to pick the update up.
     pub(crate) async fn update(
         &self,
         config: SenderConfig,
         label: String,
-    ) -> SenderInternalResult<()> {
+    ) -> SenderInternalResult<impl Future<Output = SenderInternalResult<()>> + Send + use<>> {
         let (done, rx) = oneshot::channel();
         self.tx
             .send(SenderUpdateRequest {
@@ -187,7 +190,7 @@ impl SenderControl {
             })
             .await
             .map_err(|_| SenderInternalError::SenderStopped)?;
-        rx.await.map_err(|_| SenderInternalError::SenderStopped)?
+        Ok(async move { rx.await.map_err(|_| SenderInternalError::SenderStopped)? })
     }
 }
 
@@ -1597,6 +1600,8 @@ mod realtime_test {
                 control
                     .update(updated.clone(), "renamed".to_owned())
                     .await
+                    .expect("update queued")
+                    .await
                     .expect("sender updated");
 
                 api.start_write(now + 48, 48, 0);
@@ -1615,10 +1620,18 @@ mod realtime_test {
 
                 let mut ptime = updated.clone();
                 ptime.packet_time = "2".parse().expect("valid packet time");
-                let ptime = control.update(ptime, "test".to_owned()).await;
+                let ptime = control
+                    .update(ptime, "test".to_owned())
+                    .await
+                    .expect("update queued")
+                    .await;
                 let mut format = updated.clone();
                 format.audio_format.frame_format.channels = 4;
-                let format = control.update(format, "test".to_owned()).await;
+                let format = control
+                    .update(format, "test".to_owned())
+                    .await
+                    .expect("update queued")
+                    .await;
 
                 result_tx.send((before, after, stale, ptime, format)).ok();
                 s.request_global_shutdown();
