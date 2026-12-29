@@ -5,7 +5,7 @@ pkgname=snd-aes67vsc-dkms
 pkgver=0.3.0
 pkgrel=2
 # the release of aes67-vsc the source is taken from
-_release=5.0.4
+_release=6.0.0
 pkgdesc="Kernel module of the AES67 virtual sound card (DKMS)"
 arch=('any')
 url="https://github.com/babymotte/aes67-vsc"
