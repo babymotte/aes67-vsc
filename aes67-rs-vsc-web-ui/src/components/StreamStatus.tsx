@@ -315,9 +315,6 @@ export function ReceiverStatus(props: { id: string }) {
               {fixed(receiver()?.config?.linkOffset, 2, "ms")}
             </td>
           </Row>
-          <Row label="Packet delay">
-            <td>{duration(stats()?.delay)}</td>
-          </Row>
           <Row label="Network delay">
             <td>{duration(stats()?.networkDelay)}</td>
           </Row>
