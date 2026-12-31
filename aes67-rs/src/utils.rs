@@ -164,6 +164,83 @@ pub fn prevent_deep_c_state() -> miette::Result<std::fs::File> {
     Ok(f)
 }
 
+/// Keep the memory of the whole process in RAM, so that real-time threads never have to wait for a page of
+/// code or data to be read back from disk after it was evicted. This includes memory allocated later. Pages
+/// are locked once they are first used, so large buffers only take up the memory they actually need.
+///
+/// This needs an unlimited `RLIMIT_MEMLOCK` or `CAP_IPC_LOCK`. Without them nothing is locked, because
+/// allocating memory would fail once the limit was reached.
+pub fn lock_memory() {
+    let limit = raise_memlock_limit();
+    // SAFETY: only changes how the kernel manages the process' pages
+    let locked =
+        unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) } == 0;
+    if locked && may_allocate_beyond(limit) {
+        info!("Memory locked.");
+        return;
+    }
+    // SAFETY: see above
+    unsafe { libc::munlockall() };
+    warn!(
+        "Not permitted to lock memory; audio may drop out when the system runs low on memory. Grant CAP_IPC_LOCK or set the memlock limit to unlimited."
+    );
+}
+
+/// Raise the soft limit of locked memory to the hard limit. Returns the limit, `RLIM_INFINITY` if there is
+/// none.
+fn raise_memlock_limit() -> libc::rlim_t {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit that lives for the duration of the calls
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) != 0 {
+            return 0;
+        }
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_max,
+            ..limit
+        };
+        if libc::setrlimit(libc::RLIMIT_MEMLOCK, &raised) == 0 {
+            raised.rlim_cur
+        } else {
+            limit.rlim_cur
+        }
+    }
+}
+
+/// Whether memory can still be allocated beyond the limit of locked memory while all memory is being locked.
+/// Tried out rather than derived from the process' capabilities, which have no effect on the limit in a user
+/// namespace, e.g. in a container.
+fn may_allocate_beyond(limit: libc::rlim_t) -> bool {
+    if limit == libc::RLIM_INFINITY {
+        return true;
+    }
+    let Some(size) = usize::try_from(limit)
+        .ok()
+        .and_then(|limit| limit.checked_add(1))
+    else {
+        return false;
+    };
+    // SAFETY: maps new, inaccessible memory, which nothing refers to, and unmaps it again
+    unsafe {
+        let probe = libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        );
+        if probe == libc::MAP_FAILED {
+            return false;
+        }
+        libc::munmap(probe, size);
+    }
+    true
+}
+
 /// Sleep for `duration`, counted from `now`, the `CLOCK_MONOTONIC` time at which the duration was
 /// calculated (see [`crate::time::Time::system_time`]).
 pub fn sleep_precise(duration: Duration, now: SystemTimestamp) {

@@ -17,7 +17,7 @@
 
 mod logging;
 
-use aes67_rs::utils::prevent_deep_c_state;
+use aes67_rs::utils::{lock_memory, prevent_deep_c_state};
 use aes67_rs_jack_vsc::device::JackBackend;
 use aes67_rs_vsc_io::handler::MatrixIoHandler;
 use aes67_rs_vsc_management_agent::{
@@ -42,6 +42,7 @@ async fn main() -> miette::Result<()> {
     info!("Starting {} …", app_id);
 
     let _guard = prevent_deep_c_state()?;
+    lock_memory();
 
     let app_idc = app_id.clone();
 

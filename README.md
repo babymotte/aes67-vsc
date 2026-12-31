@@ -72,7 +72,7 @@ Log out and back in afterwards for the group changes to take effect, then open <
 It
 
 - installs the binary to `~/.local/bin`, the web UI to `~/.local/share/aes67-jack-vsc/html` and [`config.yaml`](config.yaml) to `~/.config/aes67-jack-vsc`,
-- grants the binary the capabilities it needs (binding to privileged ports, real-time scheduling, clock and network administration),
+- grants the binary the capabilities it needs (binding to privileged ports, real-time scheduling, clock and network administration, locking memory),
 - installs and starts the `aes67-jack-vsc` systemd user service.
 
 ### Installing ALSA mode
@@ -217,7 +217,7 @@ The management agent, the routing matrix and the web UI are the same for every b
 
 [`install-alsa.sh`](install-alsa.sh) installs everything ALSA mode needs (see [Installing ALSA mode](#installing-alsa-mode)). To run it from the repository instead, build and load the kernel module as described in [`snd-aes67vsc`](snd-aes67vsc), and give the `audio` group access to `/dev/aes67vsc` with [`udev/99-aes67vsc.rules`](udev/99-aes67vsc.rules). Then run `aes67-rs-alsa-vsc` instead of `aes67-rs-jack-vsc`, with the same arguments (see [Development](#development)). Starting the virtual sound card in the web UI creates the card with the configured channels and sample rate; stopping it removes the card.
 
-The card offers 32 bit samples (`S32_LE`), interleaved, at the configured sample rate only, with mmap support. The buffer is always the card's ring (128 ms by default); applications choose the period size, in whole ticks. The card moves on in ticks, so latency between an application and the network is set by the application's period and the tick, not by a server's period. The ticks come from a real-time thread, so give the binary the capability to use real-time scheduling (`CAP_SYS_NICE`) or an `rtprio` limit; without it, ticks may come late under load. If the process stalls for longer than the ring, running streams get an xrun and continue.
+The card offers 32 bit samples (`S32_LE`), interleaved, at the configured sample rate only, with mmap support. The buffer is always the card's ring (128 ms by default); applications choose the period size, in whole ticks. The card moves on in ticks, so latency between an application and the network is set by the application's period and the tick, not by a server's period. The ticks come from a real-time thread, so give the binary the capability to use real-time scheduling (`CAP_SYS_NICE`) or an `rtprio` limit; without it, ticks may come late under load. The process also keeps its memory from being evicted when the system runs low on it, which needs `CAP_IPC_LOCK` or an unlimited `memlock` limit; the installed service is permitted both. If the process stalls for longer than the ring, running streams get an xrun and continue.
 
 The tick (1 ms by default) and the send delay (see [Link offset](#link-offset)) are set on the **Config → VSC** page, which also shows how many ticks came late; they apply when the VSC starts. Late ticks do no harm as long as they are late by less than the send delay minus one tick. How late a machine wakes real-time threads can be measured with `cyclictest` (from `rt-tests`), e.g. `sudo cyclictest -m -p 99 -i 1000 -t -a -d 0 -D 5m -q`: choose a send delay that covers its maximum. The card's name and buffer are set in the `alsa` section of the [configuration file](#configuration-file).
 

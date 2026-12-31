@@ -35,7 +35,7 @@ cp ./config.yaml "$CONFIG_DIR" || exit $?
 cp ./systemd/aes67-jack-vsc.service "$SYSTEMD_USER_DIR" || exit $?
 
 # set permissions
-sudo setcap 'cap_net_bind_service+ep cap_sys_nice+ep cap_sys_time+ep cap_net_admin+ep' "$BIN_DIR/aes67-rs-jack-vsc" || exit $?
+sudo setcap 'cap_net_bind_service+ep cap_sys_nice+ep cap_sys_time+ep cap_net_admin+ep cap_ipc_lock+ep' "$BIN_DIR/aes67-rs-jack-vsc" || exit $?
 
 ./install-system.sh || exit $?
 
