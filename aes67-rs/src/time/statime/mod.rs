@@ -15,21 +15,26 @@
  *  along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+mod clock;
 mod statime_linux;
 use crate::{
     error::{ClockCreationError, ClockCreationResult, ClockResult},
     formats::FramesPerSecond,
-    time::{MediaClock, PtpStatus, Time, Timestamp, monotonic_time, to_media_time},
+    time::{
+        MediaClock, PtpStatus, Time, monotonic_time,
+        phc::{clock_ns, to_timestamp},
+        to_media_time,
+    },
 };
+use clock::ClockReader;
 use pnet::datalink::NetworkInterface;
-use statime::Clock;
 pub use statime_linux::*;
 use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
 pub struct StatimePtpMediaClock {
     sample_rate: FramesPerSecond,
-    statime_ptp_clock: StatimeClock,
+    statime_ptp_clock: ClockReader,
     ptp_status: watch::Receiver<PtpStatus>,
 }
 
@@ -52,7 +57,7 @@ impl StatimePtpMediaClock {
         let (statime_ptp_clock, ptp_status) = statime_linux(iface, ip);
         Ok(StatimePtpMediaClock {
             sample_rate,
-            statime_ptp_clock,
+            statime_ptp_clock: statime_ptp_clock.reader(),
             ptp_status,
         })
     }
@@ -61,11 +66,8 @@ impl StatimePtpMediaClock {
 impl MediaClock for StatimePtpMediaClock {
     fn current_time(&mut self) -> ClockResult<Time> {
         let system_time = monotonic_time()?;
-        let ptp_time = self.statime_ptp_clock.now();
-        let ptp_time = Timestamp {
-            seconds: ptp_time.secs(),
-            nanos: ptp_time.subsec_nanos(),
-        };
+        let tai_ns = clock_ns(libc::CLOCK_TAI)?;
+        let ptp_time = to_timestamp(self.statime_ptp_clock.ptp_ns(tai_ns));
         let media_time = to_media_time(ptp_time, self.sample_rate);
         Ok(Time {
             media_time,

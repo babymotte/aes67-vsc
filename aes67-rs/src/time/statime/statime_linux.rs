@@ -2,11 +2,12 @@
  * This is in large parts copied with some modifications from https://crates.io/crates/statime-linux
  */
 
+use super::clock::StatimeClock;
 use crate::time::{ClockIdentity as PtpClockIdentity, PortIdentity, PortState, PtpInfo, PtpStatus};
 use pnet::datalink::NetworkInterface;
 use rand::{SeedableRng, rngs::StdRng};
 use statime::{
-    OverlayClock, PtpInstance, PtpInstanceState, SharedClock,
+    PtpInstance, PtpInstanceState,
     config::{
         ClockIdentity, ClockQuality, InstanceConfig, PtpMinorVersion, SdoId, TimePropertiesDS,
         TimeSource,
@@ -48,8 +49,6 @@ use tokio::{
     time::Sleep,
 };
 use tracing::{error, info, trace};
-
-pub type StatimeClock = SharedClock<OverlayClock<LinuxClock>>;
 
 pin_project_lite::pin_project! {
     struct Timer {
@@ -128,7 +127,7 @@ pub fn statime_linux(
     let time_properties_ds =
         TimePropertiesDS::new_arbitrary_time(false, false, TimeSource::default());
 
-    let system_clock = SharedClock::new(OverlayClock::new(LinuxClock::CLOCK_TAI));
+    let system_clock = StatimeClock::new(LinuxClock::CLOCK_TAI);
 
     // Leak to get a static reference, the ptp instance will be around for the rest
     // of the program anyway

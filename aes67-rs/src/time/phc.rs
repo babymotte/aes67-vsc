@@ -601,14 +601,14 @@ impl Estimator {
 }
 
 /// The current model, shared between the sync task (single writer) and any number of readers on
-/// real-time threads.
+/// real-time threads. The internal PTP client publishes its clock the same way.
 ///
 /// Readers never block or spin: models are written into a ring of three slots and published by
 /// incrementing a counter, so the slot a reader reads from is only overwritten after two more models
-/// have been published (i.e. after several hundred milliseconds). Should a reader be preempted for that
+/// have been published (usually after several hundred milliseconds). Should a reader be preempted for that
 /// long, it notices and simply reads again.
 #[derive(Debug)]
-struct PublishedModel {
+pub(super) struct PublishedModel {
     published: AtomicU64,
     slots: [ModelSlot; 3],
 }
@@ -621,7 +621,7 @@ struct ModelSlot {
 }
 
 impl PublishedModel {
-    fn new(model: Model) -> Self {
+    pub(super) fn new(model: Model) -> Self {
         let it = Self {
             published: AtomicU64::new(0),
             slots: Default::default(),
@@ -638,13 +638,16 @@ impl PublishedModel {
     }
 
     /// Must only be called from one thread at a time.
-    fn store(&self, model: Model) {
+    pub(super) fn store(&self, model: Model) {
         let next = self.published.load(Ordering::Relaxed) + 1;
+        // a reader that sees any of the slot's new values must also see that the model before this one has
+        // been published, which is how it recognizes that its slot was rewritten
+        fence(Ordering::Release);
         self.write_slot(next, model);
         self.published.store(next, Ordering::Release);
     }
 
-    fn load(&self) -> Model {
+    pub(super) fn load(&self) -> Model {
         loop {
             let before = self.published.load(Ordering::Acquire);
             let slot = &self.slots[(before % 3) as usize];
@@ -683,7 +686,7 @@ fn sample(clock_id: clockid_t) -> io::Result<Sample> {
         .ok_or_else(|| io::Error::other("no PHC reads"))
 }
 
-fn clock_ns(clock_id: clockid_t) -> io::Result<u64> {
+pub(super) fn clock_ns(clock_id: clockid_t) -> io::Result<u64> {
     let mut tp = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -695,7 +698,7 @@ fn clock_ns(clock_id: clockid_t) -> io::Result<u64> {
     Ok(tp.tv_sec as u64 * NANOS_PER_SEC as u64 + tp.tv_nsec as u64)
 }
 
-fn to_timestamp(nanos: u64) -> Timestamp {
+pub(super) fn to_timestamp(nanos: u64) -> Timestamp {
     Timestamp {
         seconds: nanos / NANOS_PER_SEC as u64,
         nanos: (nanos % NANOS_PER_SEC as u64) as u32,
