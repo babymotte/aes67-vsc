@@ -35,6 +35,15 @@ use std::{
 /// The largest period (in frames) a producer can hand over at once. Longer periods are rejected.
 pub const MAX_PERIOD_FRAMES: usize = 8192;
 
+/// How many phases a sender's buffer has, see [`sender_buffer_channel`]. 14 periods can wait for the sender
+/// thread: a producer that was held up hands over all periods it missed at once, faster than they can be
+/// sent. More would hardly help, packets that late have missed their playout at the receivers.
+pub const SENDER_BUFFER_PHASES: usize = 16;
+
+/// How many periods of the maximum length a packet may be ahead of the media clock, see
+/// [`SenderBufferConsumer::max_lead_frames`].
+const MAX_LEAD_PERIODS: usize = 5;
+
 /// Create the buffer that carries audio from a real-time producer (e.g. an audio callback) to the
 /// sender thread.
 ///
@@ -77,7 +86,7 @@ pub fn sender_buffer_channel(
             buffer,
             rx,
             rejected_periods,
-            max_lead_frames: (phases * phase_frames) as Frames,
+            max_lead_frames: (MAX_LEAD_PERIODS * phase_frames) as Frames,
         },
     )
 }
@@ -307,9 +316,10 @@ impl SenderBufferProducer {
 impl SenderBufferConsumer {
     /// How far (in frames) a packet's ingress time can legitimately be ahead of the media clock.
     ///
-    /// The producer hands over audio as it is produced and the buffer only holds `phases` periods, so
-    /// packets can never be further ahead than the whole buffer. A packet with a larger lead carries a
-    /// timestamp from a time base that is no longer valid, e.g. because the media clock was stepped.
+    /// The producer hands over audio as it is produced, stamped at most a few periods ahead. A packet with a
+    /// larger lead carries a timestamp from a time base that is no longer valid, e.g. because the media clock
+    /// was stepped. This does not depend on the number of phases: the sender thread waits for packets with a
+    /// smaller lead, so a larger limit would silence the sender for longer after a step.
     pub fn max_lead_frames(&self) -> Frames {
         self.max_lead_frames
     }
@@ -542,6 +552,37 @@ mod test {
         write_period(&mut tx, ingress_time, 480).expect("period queued");
         let packets = rx.recv().expect("new period");
         assert_payloads_match_ingress_times(&rx, &packets);
+    }
+
+    #[test]
+    fn periods_missed_by_a_late_producer_are_all_queued() {
+        let (mut tx, mut rx) = sender_buffer_channel(config(), SENDER_BUFFER_PHASES);
+        // the sender thread is still sending a period
+        write_period(&mut tx, 1000, 144).expect("period queued");
+        let in_flight = rx.recv().expect("first period");
+
+        let ingress_time = |i: usize| 1144 + 144 * i as Frames;
+        let missed = SENDER_BUFFER_PHASES - 2;
+        for i in 0..missed {
+            write_period(&mut tx, ingress_time(i), 144).expect("period queued");
+        }
+
+        assert_payloads_match_ingress_times(&rx, &in_flight);
+        for i in 0..missed {
+            let packets = rx.recv().expect("queued period");
+            assert_eq!(ingress_times(&packets)[0], ingress_time(i));
+            assert_payloads_match_ingress_times(&rx, &packets);
+        }
+        assert_eq!(rx.rejected_periods(), 0);
+    }
+
+    #[test]
+    fn a_longer_queue_does_not_make_the_sender_wait_longer_after_a_clock_step() {
+        let (_tx, short) = sender_buffer_channel(config(), PHASES);
+        let (_tx, long) = sender_buffer_channel(config(), SENDER_BUFFER_PHASES);
+        assert_eq!(short.max_lead_frames(), long.max_lead_frames());
+        // less than a second
+        assert!(long.max_lead_frames() < 48_000);
     }
 
     #[test]

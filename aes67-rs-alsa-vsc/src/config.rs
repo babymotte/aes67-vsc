@@ -89,7 +89,7 @@ pub const SEND_DELAY_TICKS: &str = "sendDelayTicks";
 
 /// The shortest and the longest tick, in microseconds.
 pub const TICK_MICROS_RANGE: std::ops::RangeInclusive<u32> = 100..=10_000;
-/// The send delay can be at most this many ticks: the sender's queue holds three periods.
+/// The send delay can be at most this many ticks.
 pub const MAX_SEND_DELAY_TICKS: u32 = 3;
 
 /// How the card is timed, set on the web UI's Config page and applied when the VSC starts.

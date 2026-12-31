@@ -20,7 +20,8 @@ pub mod config;
 
 use crate::{
     buffer::sender::{
-        OutgoingPacketPointer, OutgoingPackets, SenderBufferConsumer, sender_buffer_channel,
+        OutgoingPacketPointer, OutgoingPackets, SENDER_BUFFER_PHASES, SenderBufferConsumer,
+        sender_buffer_channel,
     },
     config::Dscp,
     error::{ConfigError, SenderInternalError, SenderInternalResult, WrappedRtpPacketBuildError},
@@ -75,7 +76,7 @@ pub(crate) async fn start_sender(
     let sender_id = id.clone();
     let (api_tx, api_rx) = mpsc::channel(1024);
     let (update_tx, mut update_rx) = mpsc::channel::<SenderUpdateRequest>(16);
-    let (tx, rx) = sender_buffer_channel(config.clone(), 5);
+    let (tx, rx) = sender_buffer_channel(config.clone(), SENDER_BUFFER_PHASES);
     let rtcp_legs = if config.rtcp {
         Some(open_rtcp_legs(&config, nics.clone())?)
     } else {

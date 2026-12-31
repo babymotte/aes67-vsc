@@ -46,9 +46,14 @@ pub(crate) struct SharedBuffer<T> {
 // accessors below, whose callers accept that contract.
 unsafe impl<T: Send> Sync for SharedBuffer<T> {}
 
-impl<T: Default> SharedBuffer<T> {
+impl<T: Default + Clone> SharedBuffer<T> {
+    /// A buffer of default values. For numbers, which are zero, its pages only take up memory once they are
+    /// written to, so the parts of a generously sized buffer that are never used cost nothing.
     pub(crate) fn new(len: usize) -> Arc<Self> {
-        let data = (0..len).map(|_| UnsafeCell::new(T::default())).collect();
+        let data = Box::into_raw(vec![T::default(); len].into_boxed_slice());
+        // SAFETY: UnsafeCell<T> is #[repr(transparent)], so both slices have the same layout, and the
+        // pointer comes from a box that is not used any more
+        let data = unsafe { Box::from_raw(data as *mut [UnsafeCell<T>]) };
         Arc::new(Self { data })
     }
 }
