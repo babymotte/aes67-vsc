@@ -1,5 +1,5 @@
 #!/bin/bash
 
 cargo fmt --check &&
-    cargo clippy -- --deny warnings &&
-    cargo test
+	cargo clippy --all-targets -- --deny warnings &&
+	cargo test

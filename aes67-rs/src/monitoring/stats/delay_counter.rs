@@ -108,8 +108,9 @@ mod test {
     fn delays_are_counted_in_bins_including_their_upper_edge() {
         let mut delays = DelayCounter::new();
         // 2 ms and one frame more, at 48 kHz
-        for frames in [-1, 0, 1, 96, 96, 97, 4_800, 4_801] {
-            delays.add(frames, 48_000);
+        let frames = [-1, 0, 1, 96, 96, 97, 4_800, 4_801];
+        for delay in frames {
+            delays.add(delay, 48_000);
         }
         delays.add_unmeasured(3);
 
@@ -118,7 +119,7 @@ mod test {
         assert_eq!(histogram.early, 1);
         assert_eq!(histogram.beyond, 1);
         assert_eq!(histogram.unmeasured, 3);
-        let sum: i64 = -1 + 1 + 96 + 96 + 97 + 4_800 + 4_801;
+        let sum: i64 = frames.iter().sum();
         assert!((histogram.sum_ms - sum as f64 / 48.0).abs() < 1e-6);
     }
 
