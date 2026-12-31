@@ -992,7 +992,7 @@ mod test {
 
     /// The next monitoring event `f` picks, waiting at most two seconds.
     async fn next_event<T>(
-        rx: &mut tokio::sync::mpsc::Receiver<crate::monitoring::MonitoringEvent>,
+        rx: &mut crate::monitoring::EventReceiver<crate::monitoring::MonitoringEvent>,
         f: impl Fn(crate::monitoring::MonitoringEvent) -> Option<T>,
     ) -> T {
         tokio::time::timeout(Duration::from_secs(2), async {

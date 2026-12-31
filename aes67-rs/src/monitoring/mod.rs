@@ -17,16 +17,23 @@
 
 mod backend;
 mod health;
+mod queue;
 mod stats;
 
 pub use backend::MonitoringBackend;
+#[cfg(test)]
+pub(crate) use queue::EventReceiver;
 
 use crate::{
     buffer::AudioBufferPointer,
     error::{ChildAppError, ChildAppResult},
     formats::{Frames, FramesPerSecond, MilliSeconds},
     legs::Leg,
-    monitoring::{health::health, stats::stats},
+    monitoring::{
+        health::health,
+        queue::{EventSender, Full, event_queue},
+        stats::stats,
+    },
     receiver::config::ReceiverConfig,
     sender::config::SenderConfig,
     time::{ClockSource, MILLIS_PER_SEC_F, PhcStatus, PtpStatus, Time},
@@ -43,10 +50,7 @@ use std::{
 };
 use tokio::{
     spawn,
-    sync::{
-        broadcast,
-        mpsc::{self, error::TrySendError},
-    },
+    sync::{broadcast, mpsc},
 };
 use tosub::Subsystem;
 use tracing::debug;
@@ -470,6 +474,11 @@ pub enum PoStats {
     BufferUnderrun,
 }
 
+/// How many events of a stream can wait for the monitoring, which runs on a normal thread and may have to
+/// wait for its turn when the CPUs are busy. With the most events a stream can cause, at the smallest packet
+/// time on two legs, that is around 100 ms.
+const EVENT_QUEUE_CAPACITY: usize = 2048;
+
 #[derive(Debug, Clone)]
 struct MonitoringParent(mpsc::Sender<(MonitoringEvent, String)>);
 
@@ -481,7 +490,7 @@ impl MonitoringParent {
     }
 
     fn deferred_child(&self, id: String) -> (Monitoring, impl Future<Output = ()> + 'static) {
-        let (tx, mut rx) = mpsc::channel(1024);
+        let (tx, mut rx) = event_queue(EVENT_QUEUE_CAPACITY);
         let parent_tx = self.0.clone();
         let parent = MonitoringParent(parent_tx.clone());
         let start = async move {
@@ -495,16 +504,18 @@ impl MonitoringParent {
     }
 }
 
+/// Reports events to the monitoring. Reporting never waits for another thread, so real-time threads can do
+/// it; if the monitoring does not keep up, events are dropped.
 #[derive(Debug, Clone)]
 pub struct Monitoring {
     parent: MonitoringParent,
-    tx: mpsc::Sender<MonitoringEvent>,
+    tx: EventSender<MonitoringEvent>,
     /// Received packets whose events were dropped and that have not been reported as such yet.
     unmeasured_packets: Arc<AtomicU64>,
 }
 
 impl Monitoring {
-    fn new(parent: MonitoringParent, tx: mpsc::Sender<MonitoringEvent>) -> Self {
+    fn new(parent: MonitoringParent, tx: EventSender<MonitoringEvent>) -> Self {
         Monitoring {
             parent,
             tx,
@@ -515,15 +526,15 @@ impl Monitoring {
     /// A monitoring handle whose events go nowhere, e.g. for unit tests.
     pub fn disconnected() -> Self {
         let (parent_tx, _) = mpsc::channel(1);
-        let (tx, _) = mpsc::channel(1);
+        let (tx, _) = event_queue(2);
         Monitoring::new(MonitoringParent(parent_tx), tx)
     }
 
     /// A monitoring handle whose events can be read from the returned receiver, for unit tests.
     #[cfg(test)]
-    pub(crate) fn channel() -> (Self, mpsc::Receiver<MonitoringEvent>) {
+    pub(crate) fn channel() -> (Self, EventReceiver<MonitoringEvent>) {
         let (parent_tx, _) = mpsc::channel(1);
-        let (tx, rx) = mpsc::channel(1024);
+        let (tx, rx) = event_queue(1024);
         let monitoring = Monitoring::new(MonitoringParent(parent_tx), tx);
         (monitoring, rx)
     }
@@ -534,34 +545,30 @@ impl Monitoring {
 
     pub fn vsc_state(&self, state: VscState) {
         self.tx
-            .try_send(MonitoringEvent::State(StateEvent::Vsc(state)))
+            .send(MonitoringEvent::State(StateEvent::Vsc(state)))
             .ok();
     }
 
     pub fn sender_state(&self, state: SenderState) {
         self.tx
-            .try_send(MonitoringEvent::State(StateEvent::Sender(state)))
+            .send(MonitoringEvent::State(StateEvent::Sender(state)))
             .ok();
     }
 
     pub fn receiver_state(&self, state: ReceiverState) {
         self.tx
-            .try_send(MonitoringEvent::State(StateEvent::Receiver(state)))
+            .send(MonitoringEvent::State(StateEvent::Receiver(state)))
             .ok();
     }
 
     pub fn vsc_stats(&self, stats: VscStatsReport) {
-        if let Err(TrySendError::Full(_)) =
-            self.tx.try_send(MonitoringEvent::Stats(Stats::Vsc(stats)))
-        {
+        if let Err(Full) = self.tx.send(MonitoringEvent::Stats(Stats::Vsc(stats))) {
             debug!("Dropping virtual sound card stats, buffer is full.");
         }
     }
 
     pub fn sender_stats(&self, stats: TxStats) {
-        if let Err(TrySendError::Full(_)) =
-            self.tx.try_send(MonitoringEvent::Stats(Stats::Tx(stats)))
-        {
+        if let Err(Full) = self.tx.send(MonitoringEvent::Stats(Stats::Tx(stats))) {
             debug!("Dropping sender stats, buffer is full.");
         }
     }
@@ -569,9 +576,7 @@ impl Monitoring {
     pub fn receiver_stats(&self, stats: RxStats) {
         self.report_unmeasured_packets();
         let is_packet = matches!(stats, RxStats::PacketReceived { .. });
-        if let Err(TrySendError::Full(_)) =
-            self.tx.try_send(MonitoringEvent::Stats(Stats::Rx(stats)))
-        {
+        if let Err(Full) = self.tx.send(MonitoringEvent::Stats(Stats::Rx(stats))) {
             debug!("Dropping receiver stats, buffer is full.");
             if is_packet {
                 self.unmeasured_packets.fetch_add(1, Ordering::Relaxed);
@@ -584,22 +589,20 @@ impl Monitoring {
         if self.unmeasured_packets.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let Ok(permit) = self.tx.try_reserve() else {
-            return;
-        };
         let packets = self.unmeasured_packets.swap(0, Ordering::Relaxed);
-        if packets > 0 {
-            permit.send(MonitoringEvent::Stats(Stats::Rx(
-                RxStats::PacketsUnmeasured(packets),
-            )));
+        if packets == 0 {
+            return;
+        }
+        let event = MonitoringEvent::Stats(Stats::Rx(RxStats::PacketsUnmeasured(packets)));
+        if self.tx.send(event).is_err() {
+            // still no space, keep them for the next time
+            self.unmeasured_packets
+                .fetch_add(packets, Ordering::Relaxed);
         }
     }
 
     pub fn playout_stats(&self, stats: PoStats) {
-        if let Err(TrySendError::Full(_)) = self
-            .tx
-            .try_send(MonitoringEvent::Stats(Stats::Playout(stats)))
-        {
+        if let Err(Full) = self.tx.send(MonitoringEvent::Stats(Stats::Playout(stats))) {
             debug!("Dropping playout stats, buffer is full.");
         }
     }
@@ -662,10 +665,17 @@ fn monitoring(
 mod test {
     use super::*;
 
+    /// The queues are allocated for every stream.
+    #[test]
+    fn event_queues_stay_small() {
+        let size = size_of::<MonitoringEvent>();
+        assert!(size <= 256, "an event takes {size} bytes");
+    }
+
     #[test]
     fn dropped_packet_events_are_reported_once_there_is_space() {
         let (parent_tx, _) = mpsc::channel(1);
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = event_queue(2);
         let monitoring = Monitoring::new(MonitoringParent(parent_tx), tx);
         let packet = || RxStats::PacketReceived {
             leg: Leg::Primary,
@@ -681,21 +691,21 @@ mod test {
         }
         // only packets count
         monitoring.receiver_stats(RxStats::BufferUnderrun);
-        while rx.try_recv().is_ok() {}
+        while rx.try_recv().is_some() {}
 
         monitoring.receiver_stats(packet());
         assert!(matches!(
             rx.try_recv(),
-            Ok(MonitoringEvent::Stats(Stats::Rx(
+            Some(MonitoringEvent::Stats(Stats::Rx(
                 RxStats::PacketsUnmeasured(3)
             )))
         ));
         assert!(matches!(
             rx.try_recv(),
-            Ok(MonitoringEvent::Stats(Stats::Rx(
+            Some(MonitoringEvent::Stats(Stats::Rx(
                 RxStats::PacketReceived { .. }
             )))
         ));
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_recv().is_none());
     }
 }
