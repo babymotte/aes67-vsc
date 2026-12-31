@@ -69,7 +69,6 @@ export default function DelayChart(props: {
   id: string;
   histogram: DelayHistogram;
   linkOffset: number | undefined;
-  needed: number | undefined;
 }) {
   let plot: HTMLDivElement | undefined;
   const [width, setWidth] = createSignal(600);
@@ -208,14 +207,8 @@ export default function DelayChart(props: {
     return `M${x},${baseline}V${top + r}q0,${-r} ${r},${-r}h${w - 2 * r}q${r},0 ${r},${r}V${baseline}Z`;
   };
 
-  const markers = () => {
-    const { x, axisMs } = layout();
-    const needed = props.needed;
-    return {
-      linkOffset: props.linkOffset == null ? null : x(props.linkOffset),
-      needed: needed == null || needed > axisMs ? null : x(needed),
-    };
-  };
+  const linkOffsetX = () =>
+    props.linkOffset == null ? null : layout().x(props.linkOffset);
   const hoveredBar = () => {
     const index = hovered();
     return index == null ? undefined : layout().bars[index];
@@ -311,12 +304,7 @@ export default function DelayChart(props: {
           <For each={layout().bars.filter((it) => it.count > 0)}>
             {(bar) => <path class={`bar ${bar.level}`} d={barPath(bar)} />}
           </For>
-          <Show when={markers().needed}>
-            {(x) => (
-              <line class="needed" x1={x()} x2={x()} y1={TOP} y2={baseline} />
-            )}
-          </Show>
-          <Show when={markers().linkOffset}>
+          <Show when={linkOffsetX()}>
             {(x) => (
               <>
                 <line
@@ -363,10 +351,6 @@ export default function DelayChart(props: {
         <Labeled level="ok">in time</Labeled>
         <Labeled level="warn">close to late, or early</Labeled>
         <Labeled level="error">late</Labeled>
-        <span>
-          dashed: needed recently
-          {props.needed == null ? "" : ` (${ms(props.needed)})`}
-        </span>
       </div>
     </div>
   );

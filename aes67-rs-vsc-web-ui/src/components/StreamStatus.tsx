@@ -312,8 +312,7 @@ export function ReceiverStatus(props: { id: string }) {
           <PacketTimeRow stream={receiver()} />
           <Row label="Link offset">
             <td>
-              {fixed(stats()?.requiredLinkOffset?.millis, 2, "ms")} needed,{" "}
-              {fixed(receiver()?.config?.linkOffset, 2, "ms")} configured
+              {fixed(receiver()?.config?.linkOffset, 2, "ms")}
             </td>
           </Row>
           <Row label="Packet delay">
@@ -377,7 +376,6 @@ export function ReceiverStatus(props: { id: string }) {
               id={props.id}
               histogram={histogram()}
               linkOffset={receiver()?.config?.linkOffset}
-              needed={stats()?.requiredLinkOffset?.millis}
             />
           )}
         </Show>

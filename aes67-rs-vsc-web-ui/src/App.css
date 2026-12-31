@@ -563,7 +563,7 @@ details.card[open] summary {
 /* long messages wrap instead of taking the space of what is next to the table */
 .stream-status .status-text .icon-label {
   align-items: baseline;
-  max-width: 18em;
+  max-width: 15em;
 }
 
 /* histogram of the packet delays of a receiver, part of its status panel */
@@ -644,12 +644,6 @@ details.card[open] summary {
 .delay-chart .link-offset {
   stroke: var(--text);
   stroke-width: 2;
-}
-
-.delay-chart .needed {
-  stroke: var(--text-muted);
-  stroke-width: 2;
-  stroke-dasharray: 4 3;
 }
 
 .delay-chart .bar.ok {
