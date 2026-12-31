@@ -1,7 +1,7 @@
 #!/bin/bash
 # Assembles the AUR packages for a release in target/aur, one directory per package with everything
 # its AUR git repository contains, including checksums and .SRCINFO. Publishes nothing.
-# Usage: packaging/aur/prepare.sh [VERSION]    e.g. 7.0.0; default: the version in the PKGBUILD
+# Usage: packaging/aur/prepare.sh [VERSION]    e.g. 8.0.0; default: the version in the PKGBUILD
 #
 # The versions and checksums are written to the PKGBUILDs in this directory too. Increase pkgrel by
 # hand when only the packaging changed. Needs makepkg.

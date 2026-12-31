@@ -1,7 +1,7 @@
 # Maintainer: Michael Bachmann
 
 pkgname=aes67-alsa-vsc-bin
-pkgver=7.0.0
+pkgver=8.0.0
 pkgrel=1
 pkgdesc="AES67 virtual sound card for Linux, as an ALSA card"
 arch=('x86_64' 'aarch64')
