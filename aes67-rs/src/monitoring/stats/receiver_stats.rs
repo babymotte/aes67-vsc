@@ -20,7 +20,7 @@ use crate::{
     legs::Leg,
     monitoring::{
         Delay, ReceiverStatsReport, Report, RxStats, Skew, StatsReport,
-        stats::{Counter, REPORT_INTERVAL},
+        stats::{Counter, REPORT_INTERVAL, delay_counter::DelayCounter},
     },
     receiver::config::ReceiverConfig,
     seq_window::{Reception, SeqWindow, packet_index},
@@ -137,6 +137,8 @@ pub struct ReceiverStats {
     buffer_address: Option<crate::buffer::AudioBufferPointer>,
     /// From a packet's timestamp to its arrival.
     delay: IntervalStats,
+    /// The delays of all packets of the stream.
+    delays: DelayCounter,
     /// From the sampling of a packet's last frame to its arrival.
     network_delay: IntervalStats,
     /// The link offset each packet and each playout needed. A packet needs its delay, otherwise it counts
@@ -170,6 +172,7 @@ impl ReceiverStats {
             timestamp_offset: None,
             muted: false,
             delay: IntervalStats::default(),
+            delays: DelayCounter::new(),
             network_delay: IntervalStats::default(),
             required_link_offset: RecentMax::default(),
             failed_playouts: VecDeque::new(),
@@ -201,6 +204,7 @@ impl ReceiverStats {
                     self.legs = [LegStats::new(), LegStats::new()];
                     self.stream = SeqWindow::new();
                     self.reset_required_link_offset();
+                    self.delays = DelayCounter::new();
                 }
                 self.config = Some(config);
             }
@@ -231,6 +235,7 @@ impl ReceiverStats {
                 )
                 .await;
             }
+            RxStats::PacketsUnmeasured(packets) => self.delays.add_unmeasured(packets),
             RxStats::MalformedRtpPacket(leg, e) => {
                 debug!(
                     "{}: Received malformed rtp packet on {leg} leg: {e}",
@@ -447,6 +452,8 @@ impl ReceiverStats {
         // are ahead of the local media clock
         let delay = media_time_at_reception as i64 - ingress_time as i64;
         self.delay.add(delay);
+        self.delays
+            .add(delay, config.audio_format.sample_rate.into());
         self.required_link_offset.add(delay);
         // a packet cannot be sent before its last frame was sampled
         self.network_delay
@@ -516,6 +523,12 @@ impl ReceiverStats {
                 reports.push(ReceiverStatsReport::Delay {
                     receiver: self.id.clone(),
                     delay: Delay::from_frames(average, sample_rate),
+                });
+            }
+            if let Some(histogram) = self.delays.due() {
+                reports.push(ReceiverStatsReport::DelayHistogram {
+                    receiver: self.id.clone(),
+                    histogram,
                 });
             }
             if let Some((average, _)) = self.network_delay.due() {
@@ -646,6 +659,7 @@ impl ReceiverStats {
             // packet positions are relative to the offset, the old ones are meaningless now
             self.stream.reset();
             self.reset_required_link_offset();
+            self.delays = DelayCounter::new();
             self.timestamp_offset = Some(offset);
             self.tx
                 .send(Report::Stats(crate::monitoring::StatsReport::Receiver(
@@ -846,6 +860,43 @@ mod test {
             .await;
         assert_eq!(stats.stream_late.total, 1);
         assert_eq!(stats.required_link_offset.current.max, 200);
+    }
+
+    #[tokio::test]
+    async fn delays_are_reported_as_histogram_and_start_over_with_a_new_source() {
+        let (tx, mut rx) = mpsc::channel(1024);
+        let mut stats = ReceiverStats::new("rx".to_owned(), None, tx);
+        stats
+            .process(RxStats::Started(config(), AudioBufferPointer::new(0, 0)))
+            .await;
+        stats.process(delayed_packet(0, 48_000, 48)).await;
+        // the same packet again does not count
+        stats.process(delayed_packet(0, 48_000, 90)).await;
+        stats.process(RxStats::PacketsUnmeasured(2)).await;
+        tokio::time::sleep(REPORT_INTERVAL).await;
+        stats.process(delayed_packet(1, 48_048, 200)).await;
+
+        let mut histogram = None;
+        while let Ok(report) = rx.try_recv() {
+            if let Report::Stats(StatsReport::Receiver(ReceiverStatsReport::DelayHistogram {
+                histogram: it,
+                ..
+            })) = report
+            {
+                histogram = Some(it);
+            }
+        }
+        let histogram = histogram.expect("histogram reported");
+        assert_eq!(histogram.bins, [(9, 1), (41, 1)]);
+        assert_eq!(histogram.unmeasured, 2);
+
+        let mut other = config();
+        other.legs.primary.source = ([239, 69, 67, 2], 5004).into();
+        stats.process(RxStats::Reconfigured(other)).await;
+        stats.delays.add(48, 48_000);
+        tokio::time::sleep(REPORT_INTERVAL).await;
+        let histogram = stats.delays.due().expect("due");
+        assert_eq!(histogram.bins, [(9, 1)]);
     }
 
     #[tokio::test]

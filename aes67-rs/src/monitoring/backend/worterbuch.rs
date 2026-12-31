@@ -653,6 +653,20 @@ impl ObservabilityActor {
                 self.update_receiver_stats(receiver, |stats| stats.delay = delay)
                     .await;
             }
+            ReceiverStatsReport::DelayHistogram {
+                receiver,
+                histogram,
+            } => {
+                // as a single value, its parts must not be seen out of step
+                if self.receivers.contains_key(&receiver)
+                    && let Ok(json) = serde_json::to_value(histogram)
+                {
+                    self.wb
+                        .set_async(topic!(receiver, "delayHistogram"), json)
+                        .await
+                        .ok();
+                }
+            }
             ReceiverStatsReport::NetworkDelay { receiver, delay } => {
                 self.update_receiver_stats(receiver, |stats| stats.network_delay = delay)
                     .await;

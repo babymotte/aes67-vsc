@@ -560,6 +560,107 @@ details.card[open] summary {
   }
 }
 
+/* histogram of the packet delays of a receiver */
+
+.delay-chart header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4em 1.5em;
+}
+
+.delay-chart h3 {
+  margin: 0;
+  font-size: 1em;
+}
+
+.delay-chart header button {
+  margin-left: auto;
+}
+
+.delay-chart .figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2em 1.5em;
+  margin: 0.6em 0;
+}
+
+.delay-chart .figures span,
+.delay-chart .legend {
+  color: var(--text-muted);
+}
+
+/* the chart follows the width of the card, but does not determine it */
+.delay-chart .plot {
+  position: relative;
+  width: 0;
+  min-width: 100%;
+}
+
+.delay-chart svg {
+  display: block;
+}
+
+.delay-chart text {
+  fill: var(--text-muted);
+  font-size: 12px;
+}
+
+.delay-chart .grid {
+  stroke: var(--border);
+}
+
+.delay-chart .link-offset {
+  stroke: var(--text);
+  stroke-width: 2;
+}
+
+.delay-chart .needed {
+  stroke: var(--text-muted);
+  stroke-width: 2;
+  stroke-dasharray: 4 3;
+}
+
+.delay-chart .bar.ok {
+  fill: var(--ok);
+}
+
+.delay-chart .bar.warn {
+  fill: var(--warn);
+}
+
+.delay-chart .bar.error {
+  fill: var(--error);
+}
+
+.delay-chart .hit {
+  fill: transparent;
+}
+
+.delay-chart .hit:hover {
+  fill: var(--text);
+  fill-opacity: 0.08;
+}
+
+.delay-chart .tooltip {
+  position: absolute;
+  top: 1.6em;
+  transform: translateX(-50%);
+  padding: 0.2em 0.6em;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background-color: var(--bg);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.delay-chart .legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2em 1.5em;
+  font-size: 0.9em;
+}
+
 /* stream pages: the editor with the status card below it, both as wide as the wider of them */
 
 .stream-page {

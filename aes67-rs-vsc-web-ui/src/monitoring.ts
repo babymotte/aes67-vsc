@@ -79,6 +79,22 @@ export type ReceiverStats = {
   legSkew?: Duration;
 };
 
+/** How many packets arrived with which delay (from timestamp to arrival) since `started`. */
+export type DelayHistogram = {
+  /** Changes when the counting starts over (ms since the epoch). */
+  started: number;
+  binMs: number;
+  /** Index and packet count; bin `i` holds the delays up to and including `(i + 1) * binMs`. */
+  bins: [number, number][];
+  /** Packets that arrived before their timestamps. */
+  early: number;
+  /** Packets with a delay beyond the last bin. */
+  beyond: number;
+  /** Packets that were received, but not measured. */
+  unmeasured: number;
+  sumMs: number;
+};
+
 /** Another sender on the network that announces the multicast address a sender sends to. */
 export type AddressConflict = {
   address: string;
@@ -99,6 +115,8 @@ export type Stream<S> = {
     rtcp?: boolean;
     [key: string]: unknown;
   };
+  /** Receivers only; missing until packets have been received. */
+  delayHistogram?: DelayHistogram;
   /** Senders only: the receivers that send RTCP reports, by leg and SSRC (hex). */
   rtcp?: Legs<Record<string, RtcpReceiver>>;
   /** Senders only; missing while there are none. */

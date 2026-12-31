@@ -33,7 +33,14 @@ use crate::{
 };
 use rtp_rs::Seq;
 use serde::Serialize;
-use std::{net::IpAddr, time::SystemTime};
+use std::{
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::SystemTime,
+};
 use tokio::{
     spawn,
     sync::{
@@ -241,6 +248,29 @@ pub struct TransmitDelay {
     pub max_ms: f32,
 }
 
+/// How many packets of a stream arrived with which delay since `started`: the time from a packet's
+/// timestamp to its arrival. Of redundant streams, the copy that arrives first counts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelayHistogram {
+    /// Changes when counting starts over, e.g. for a different source.
+    #[serde(with = "serde_millis")]
+    pub started: SystemTime,
+    /// The width of a bin in ms. Bin `i` holds the delays above `i * bin_ms`, up to and including
+    /// `(i + 1) * bin_ms`; the first one also those of 0.
+    pub bin_ms: f64,
+    /// Index and packet count of the bins that are not empty.
+    pub bins: Vec<(usize, u64)>,
+    /// Packets that arrived before their timestamps.
+    pub early: u64,
+    /// Packets with a delay beyond the last bin.
+    pub beyond: u64,
+    /// Packets that were received, but could not be measured because monitoring was overloaded.
+    pub unmeasured: u64,
+    /// The sum of all delays, for the average.
+    pub sum_ms: f64,
+}
+
 #[derive(Debug, Clone)]
 pub enum ReceiverStatsReport {
     /// The packets received are of a different size than before, e.g. those of the first packet.
@@ -259,6 +289,11 @@ pub enum ReceiverStatsReport {
     Delay {
         receiver: String,
         delay: Delay,
+    },
+    /// The delays of all packets so far.
+    DelayHistogram {
+        receiver: String,
+        histogram: DelayHistogram,
     },
     /// The average delay minus the packet time: the time from when the last frame of a packet was
     /// sampled to its arrival, over the last reporting interval. Includes the sender's latency.
@@ -398,6 +433,8 @@ pub enum RxStats {
         playout_time: Frames,
         media_time_at_reception: Frames,
     },
+    /// This many received packets were not reported, because the event buffer was full.
+    PacketsUnmeasured(u64),
     MalformedRtpPacket(Leg, String),
     TimeTravellingPacket {
         leg: Leg,
@@ -454,7 +491,7 @@ impl MonitoringParent {
                 }
             }
         };
-        (Monitoring { parent, tx }, start)
+        (Monitoring::new(parent, tx), start)
     }
 }
 
@@ -462,17 +499,24 @@ impl MonitoringParent {
 pub struct Monitoring {
     parent: MonitoringParent,
     tx: mpsc::Sender<MonitoringEvent>,
+    /// Received packets whose events were dropped and that have not been reported as such yet.
+    unmeasured_packets: Arc<AtomicU64>,
 }
 
 impl Monitoring {
+    fn new(parent: MonitoringParent, tx: mpsc::Sender<MonitoringEvent>) -> Self {
+        Monitoring {
+            parent,
+            tx,
+            unmeasured_packets: Arc::default(),
+        }
+    }
+
     /// A monitoring handle whose events go nowhere, e.g. for unit tests.
     pub fn disconnected() -> Self {
         let (parent_tx, _) = mpsc::channel(1);
         let (tx, _) = mpsc::channel(1);
-        Monitoring {
-            parent: MonitoringParent(parent_tx),
-            tx,
-        }
+        Monitoring::new(MonitoringParent(parent_tx), tx)
     }
 
     /// A monitoring handle whose events can be read from the returned receiver, for unit tests.
@@ -480,10 +524,7 @@ impl Monitoring {
     pub(crate) fn channel() -> (Self, mpsc::Receiver<MonitoringEvent>) {
         let (parent_tx, _) = mpsc::channel(1);
         let (tx, rx) = mpsc::channel(1024);
-        let monitoring = Monitoring {
-            parent: MonitoringParent(parent_tx),
-            tx,
-        };
+        let monitoring = Monitoring::new(MonitoringParent(parent_tx), tx);
         (monitoring, rx)
     }
 
@@ -526,10 +567,31 @@ impl Monitoring {
     }
 
     pub fn receiver_stats(&self, stats: RxStats) {
+        self.report_unmeasured_packets();
+        let is_packet = matches!(stats, RxStats::PacketReceived { .. });
         if let Err(TrySendError::Full(_)) =
             self.tx.try_send(MonitoringEvent::Stats(Stats::Rx(stats)))
         {
             debug!("Dropping receiver stats, buffer is full.");
+            if is_packet {
+                self.unmeasured_packets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Catch up on reporting dropped packet events, once there is space in the buffer again.
+    fn report_unmeasured_packets(&self) {
+        if self.unmeasured_packets.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Ok(permit) = self.tx.try_reserve() else {
+            return;
+        };
+        let packets = self.unmeasured_packets.swap(0, Ordering::Relaxed);
+        if packets > 0 {
+            permit.send(MonitoringEvent::Stats(Stats::Rx(
+                RxStats::PacketsUnmeasured(packets),
+            )));
         }
     }
 
@@ -594,4 +656,46 @@ fn monitoring(
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn dropped_packet_events_are_reported_once_there_is_space() {
+        let (parent_tx, _) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(2);
+        let monitoring = Monitoring::new(MonitoringParent(parent_tx), tx);
+        let packet = || RxStats::PacketReceived {
+            leg: Leg::Primary,
+            seq: 0.into(),
+            payload_len: 288,
+            packet_size: 300,
+            ingress_time: 0,
+            playout_time: 192,
+            media_time_at_reception: 50,
+        };
+        for _ in 0..5 {
+            monitoring.receiver_stats(packet());
+        }
+        // only packets count
+        monitoring.receiver_stats(RxStats::BufferUnderrun);
+        while rx.try_recv().is_ok() {}
+
+        monitoring.receiver_stats(packet());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MonitoringEvent::Stats(Stats::Rx(
+                RxStats::PacketsUnmeasured(3)
+            )))
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(MonitoringEvent::Stats(Stats::Rx(
+                RxStats::PacketReceived { .. }
+            )))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
 }

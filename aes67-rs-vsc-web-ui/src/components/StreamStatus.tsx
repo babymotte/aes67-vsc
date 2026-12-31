@@ -26,6 +26,7 @@ import {
   Row,
   StatusRow,
 } from "./DetailsTable";
+import DelayChart from "./DelayChart";
 import { Counter, formatCount } from "./Status";
 
 const duration = (value: Duration | undefined) =>
@@ -288,6 +289,7 @@ export function ReceiverStatus(props: { id: string }) {
   const legs = () => legsOf(stats()?.legs);
   const leg = (l: "primary" | "secondary") => stats()?.legs?.[l];
   return (
+    <>
     <Panel
       running={receiver()?.running}
       stream={
@@ -370,6 +372,17 @@ export function ReceiverStatus(props: { id: string }) {
         </Show>
       }
     />
+      <Show when={receiver()?.running && receiver()?.delayHistogram}>
+        {(histogram) => (
+          <DelayChart
+            id={props.id}
+            histogram={histogram()}
+            linkOffset={receiver()?.config?.linkOffset}
+            needed={stats()?.requiredLinkOffset?.millis}
+          />
+        )}
+      </Show>
+    </>
   );
 }
 

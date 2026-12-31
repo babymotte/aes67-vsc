@@ -309,6 +309,7 @@ fn receiver_stats(receivers: &mut HashMap<String, ReceiverLog>, stats: ReceiverS
         ReceiverStatsReport::Delay { receiver, delay } => early_packets(receivers, receiver, delay),
         ReceiverStatsReport::MediaClockOffsetChanged { .. }
         | ReceiverStatsReport::NetworkDelay { .. }
+        | ReceiverStatsReport::DelayHistogram { .. }
         | ReceiverStatsReport::LegSkew { .. }
         | ReceiverStatsReport::RtcpSender { .. } => {}
     }
