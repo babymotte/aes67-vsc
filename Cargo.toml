@@ -15,13 +15,13 @@ resolver = "3"
 
 [workspace.dependencies]
 # Workspace-internal crates
-aes67-rs = { version = "6.0.1", path = "aes67-rs" }
-aes67-rs-discovery = { version = "6.0.1", path = "aes67-rs-discovery" }
-aes67-rs-sdp = { version = "6.0.1", path = "aes67-rs-sdp" }
-aes67-rs-nmos = { version = "6.0.1", path = "aes67-rs-nmos" }
-aes67-rs-license-info = { version = "6.0.1", path = "aes67-rs-license-info" }
-aes67-rs-vsc-management-agent = { version = "6.0.1", path = "aes67-rs-vsc-management-agent" }
-aes67-rs-vsc-io = { version = "6.0.1", path = "aes67-rs-vsc-io" }
+aes67-rs = { version = "7.0.0", path = "aes67-rs" }
+aes67-rs-discovery = { version = "7.0.0", path = "aes67-rs-discovery" }
+aes67-rs-sdp = { version = "7.0.0", path = "aes67-rs-sdp" }
+aes67-rs-nmos = { version = "7.0.0", path = "aes67-rs-nmos" }
+aes67-rs-license-info = { version = "7.0.0", path = "aes67-rs-license-info" }
+aes67-rs-vsc-management-agent = { version = "7.0.0", path = "aes67-rs-vsc-management-agent" }
+aes67-rs-vsc-io = { version = "7.0.0", path = "aes67-rs-vsc-io" }
 
 # External dependencies
 axum = { version = "0.8", features = ["http2", "ws", "macros"] }
