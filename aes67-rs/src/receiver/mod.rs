@@ -42,7 +42,7 @@ use crate::{
         wait_readable,
     },
     time::{Clock, MediaClock},
-    utils::{RepeatedErrorLog, U32_WRAP, set_realtime_priority},
+    utils::{LogLimiter, RepeatedErrorLog, U32_WRAP, set_realtime_priority},
 };
 use pnet::datalink::NetworkInterface;
 use rtp_rs::{RtpReader, Seq};
@@ -461,6 +461,9 @@ fn timestamp_consistent(
 /// again.
 const WRITTEN_WINDOW: usize = 1024;
 
+/// How often packets with inconsistent timestamps are logged at most, per leg. The stats count all of them.
+const INCONSISTENT_TIMESTAMP_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
 /// The state of one leg of a receiver: its socket and the sequence tracking of its copy of the stream.
 struct ReceiverLegState {
     leg: Leg,
@@ -482,6 +485,7 @@ struct ReceiverLegState {
     last_valid_data: Option<Instant>,
     up: bool,
     socket_errors: RepeatedErrorLog,
+    inconsistent_timestamps: LogLimiter,
     /// The reception of the stream's source on this leg, for RTCP.
     source: SourceTracker,
 }
@@ -518,6 +522,7 @@ impl ReceiverLegState {
             last_valid_data: None,
             up: false,
             socket_errors: RepeatedErrorLog::default(),
+            inconsistent_timestamps: LogLimiter::new(INCONSISTENT_TIMESTAMP_LOG_INTERVAL),
             source: SourceTracker::new(Default::default()),
         })
     }
@@ -870,11 +875,14 @@ impl Receiver {
                         "Timestamp of out-of-order packet is consistent with sequence id, queuing it for playout"
                     );
                 } else {
-                    warn!(
-                        "Timestamp of out-of-order packet {} on {} leg is not consistent with sequence id, discarding it",
-                        u16::from(rtp.sequence_number()),
-                        leg.leg
-                    );
+                    if let Some(suppressed) = leg.inconsistent_timestamps.due(Instant::now()) {
+                        warn!(
+                            "Timestamp of out-of-order packet {} on {} leg of receiver '{}' is not consistent with sequence id, discarding it ({suppressed} more since the last warning)",
+                            u16::from(seq),
+                            leg.leg,
+                            self.id
+                        );
+                    }
                     self.report_inconsistent_timestamp(leg.leg);
                     return Ok(());
                 }

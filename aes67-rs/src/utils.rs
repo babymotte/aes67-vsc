@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{
     any::Any,
     fmt::Debug,
@@ -262,6 +262,40 @@ pub fn sleep_precise(duration: Duration, now: SystemTimestamp) {
     }
 }
 
+/// Limits how often a message is logged that may be due for every packet. Unlike [`RepeatedErrorLog`] this
+/// also works when the cause comes and goes from one packet to the next.
+#[derive(Debug)]
+pub struct LogLimiter {
+    interval: Duration,
+    last: Option<Instant>,
+    suppressed: usize,
+}
+
+impl LogLimiter {
+    /// Allow one message per `interval`.
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Call when a message is due at `now`. If it may be logged, returns how many were suppressed since the
+    /// last one that was.
+    pub fn due(&mut self, now: Instant) -> Option<usize> {
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < self.interval)
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
 /// Logs a recurring error only when it first occurs and when it stops occurring, with the number of
 /// occurrences in between. Used by loops that should keep running on errors without flooding the log.
 #[derive(Debug, Default)]
@@ -284,5 +318,24 @@ impl RepeatedErrorLog {
             info!("{context}: recovered after {} errors.", self.count);
             self.count = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn messages_are_logged_once_per_interval() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut limiter = LogLimiter::new(Duration::from_secs(1));
+        assert_eq!(limiter.due(at(0)), Some(0));
+        assert_eq!(limiter.due(at(1)), None);
+        assert_eq!(limiter.due(at(999)), None);
+        assert_eq!(limiter.due(at(1000)), Some(2));
+        assert_eq!(limiter.due(at(1001)), None);
+        assert_eq!(limiter.due(at(5000)), Some(1));
+        assert_eq!(limiter.due(at(9000)), Some(0));
     }
 }
