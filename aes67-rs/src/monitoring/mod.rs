@@ -266,8 +266,8 @@ pub enum ReceiverStatsReport {
         receiver: String,
         delay: Delay,
     },
-    /// The smallest link offset that would have been enough for every playout over the last
-    /// reporting interval.
+    /// The smallest link offset that would recently (over the last ten reporting intervals) have been
+    /// enough for every playout, and for no packet to count as late.
     RequiredLinkOffset {
         receiver: String,
         link_offset: Delay,
@@ -405,6 +405,8 @@ pub enum RxStats {
         ingress_time: Frames,
         media_time_at_reception: Frames,
     },
+    /// Frames were read for playout, or some of them were missing: then the latest received frame is
+    /// before the last one requested.
     Playout {
         ingress_time: Frames,
         buffer_size: usize,

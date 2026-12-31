@@ -28,6 +28,7 @@ use crate::{
 };
 use rtp_rs::Seq;
 use std::{
+    collections::VecDeque,
     net::IpAddr,
     time::{Instant, SystemTime},
 };
@@ -41,6 +42,12 @@ const LEG_WINDOW: usize = 64;
 /// counted as lost although they arrived in time: 1024 packets are 128 ms at the smallest packet time
 /// of 125 µs.
 const STREAM_WINDOW: usize = 1024;
+/// How many report intervals the required link offset looks back: single packets that are delayed more
+/// than the others are rare, but the link offset has to cover them too.
+const REQUIRED_LINK_OFFSET_INTERVALS: usize = 10;
+/// The most playouts without data that wait for the missing packet to arrive.
+const MAX_FAILED_PLAYOUTS: usize = 64;
+
 struct LegStats {
     window: SeqWindow<LEG_WINDOW>,
     lost: Counter,
@@ -92,6 +99,35 @@ impl IntervalStats {
     }
 }
 
+/// The maximum over the last [`REQUIRED_LINK_OFFSET_INTERVALS`] report intervals.
+#[derive(Default)]
+struct RecentMax {
+    current: IntervalStats,
+    previous: VecDeque<i64>,
+}
+
+impl RecentMax {
+    fn add(&mut self, value: i64) {
+        self.current.add(value);
+    }
+
+    /// The maximum, once per report interval.
+    fn due(&mut self) -> Option<i64> {
+        let (_, max) = self.current.due()?;
+        if self.previous.len() == REQUIRED_LINK_OFFSET_INTERVALS {
+            self.previous.pop_front();
+        }
+        self.previous.push_back(max);
+        self.previous.iter().max().copied()
+    }
+}
+
+/// A playout that did not find all its data.
+struct FailedPlayout {
+    last_read_frame: Frames,
+    required_link_offset: i64,
+}
+
 pub struct ReceiverStats {
     id: String,
     tx: mpsc::Sender<Report>,
@@ -103,8 +139,11 @@ pub struct ReceiverStats {
     delay: IntervalStats,
     /// From the sampling of a packet's last frame to its arrival.
     network_delay: IntervalStats,
-    /// The link offset each playout needed.
-    required_link_offset: IntervalStats,
+    /// The link offset each packet and each playout needed. A packet needs its delay, otherwise it counts
+    /// as late. A playout may need more, if it reads its data ahead of the playout time.
+    required_link_offset: RecentMax,
+    /// Playouts whose missing data has not arrived (yet), oldest first.
+    failed_playouts: VecDeque<FailedPlayout>,
     ptime_frames: Frames,
     packet_size: usize,
     /// Per-leg statistics, indexed by [`Leg::index`].
@@ -132,7 +171,8 @@ impl ReceiverStats {
             muted: false,
             delay: IntervalStats::default(),
             network_delay: IntervalStats::default(),
-            required_link_offset: IntervalStats::default(),
+            required_link_offset: RecentMax::default(),
+            failed_playouts: VecDeque::new(),
             ptime_frames: 0,
             packet_size: 0,
             legs: [LegStats::new(), LegStats::new()],
@@ -160,6 +200,7 @@ impl ReceiverStats {
                     self.timestamp_offset = None;
                     self.legs = [LegStats::new(), LegStats::new()];
                     self.stream = SeqWindow::new();
+                    self.reset_required_link_offset();
                 }
                 self.config = Some(config);
             }
@@ -380,6 +421,7 @@ impl ReceiverStats {
                 }
                 // delays are those of the copy that is actually played out
                 self.update_delays(payload_len, ingress_time, media_time_at_reception);
+                self.resolve_failed_playouts(payload_len, ingress_time);
             }
             Reception::Duplicate((first_leg, first_arrival)) if first_leg != leg => {
                 let secondary_later = media_time_at_reception as i64 - first_arrival as i64;
@@ -405,6 +447,7 @@ impl ReceiverStats {
         // are ahead of the local media clock
         let delay = media_time_at_reception as i64 - ingress_time as i64;
         self.delay.add(delay);
+        self.required_link_offset.add(delay);
         // a packet cannot be sent before its last frame was sampled
         self.network_delay
             .add(delay - config.frames_in_buffer(payload_len) as i64);
@@ -481,7 +524,7 @@ impl ReceiverStats {
                     delay: Delay::from_frames(average, sample_rate),
                 });
             }
-            if let Some((_, max)) = self.required_link_offset.due() {
+            if let Some(max) = self.required_link_offset.due() {
                 let link_offset = Delay::from_frames(max.max(0), sample_rate);
                 debug!(
                     "{}: Required link offset: {} frames / {:.2} ms (configured {:.2} ms)",
@@ -527,8 +570,15 @@ impl ReceiverStats {
             .ok();
     }
 
+    /// Forget the link offset required so far, it says nothing about the packets to come.
+    fn reset_required_link_offset(&mut self) {
+        self.required_link_offset = RecentMax::default();
+        self.failed_playouts.clear();
+    }
+
     /// How much of the link offset a playout did not need: the frames received beyond the last one it
-    /// read. With a link offset smaller by that, the playout would still have found all its data.
+    /// read. With a link offset smaller by that, the playout would still have found all its data. If
+    /// frames were missing, the link offset would have had to be larger by that many.
     fn process_playout(
         &mut self,
         ingress_time: Frames,
@@ -540,8 +590,37 @@ impl ReceiverStats {
         };
         let last_read_frame = ingress_time + buffer_size as Frames - 1;
         let spare = latest_received_frame as i64 - last_read_frame as i64;
-        self.required_link_offset
-            .add(config.frames_in_link_offset() as i64 - spare);
+        let required_link_offset = config.frames_in_link_offset() as i64 - spare;
+        if spare >= 0 {
+            self.required_link_offset.add(required_link_offset);
+        } else if latest_received_frame > 0 {
+            // whether a larger link offset would have helped is only known once the data arrives: during
+            // an outage it never does
+            if self.failed_playouts.len() == MAX_FAILED_PLAYOUTS {
+                self.failed_playouts.pop_front();
+            }
+            self.failed_playouts.push_back(FailedPlayout {
+                last_read_frame,
+                required_link_offset,
+            });
+        }
+    }
+
+    /// Account for the playouts that were waiting for the packet that has just arrived. Those waiting for
+    /// earlier data are dropped: it was lost, no link offset would have helped.
+    fn resolve_failed_playouts(&mut self, payload_len: usize, ingress_time: Frames) {
+        let Some(config) = &self.config else {
+            return;
+        };
+        let packet_end = ingress_time + config.frames_in_buffer(payload_len);
+        while let Some(playout) = self
+            .failed_playouts
+            .pop_front_if(|it| it.last_read_frame < packet_end)
+        {
+            if playout.last_read_frame >= ingress_time {
+                self.required_link_offset.add(playout.required_link_offset);
+            }
+        }
     }
 
     async fn process_media_clock_offset_change(&mut self, offset: u64, rtp_timestamp: u32) {
@@ -566,6 +645,7 @@ impl ReceiverStats {
         if needs_update {
             // packet positions are relative to the offset, the old ones are meaningless now
             self.stream.reset();
+            self.reset_required_link_offset();
             self.timestamp_offset = Some(offset);
             self.tx
                 .send(Report::Stats(crate::monitoring::StatsReport::Receiver(
@@ -718,7 +798,7 @@ mod test {
         stats.process(playout(10_000, 10_000 + 95 + 100)).await;
         // just enough
         stats.process(playout(10_096, 10_096 + 95)).await;
-        assert_eq!(stats.required_link_offset.max, configured);
+        assert_eq!(stats.required_link_offset.current.max, configured);
 
         // received data ahead of the media clock: less is needed than configured
         let mut stats = ReceiverStats::new("rx".to_owned(), None, mpsc::channel(1).0);
@@ -726,7 +806,89 @@ mod test {
             .process(RxStats::Started(config(), AudioBufferPointer::new(0, 0)))
             .await;
         stats.process(playout(10_000, 10_000 + 95 + 100)).await;
-        assert_eq!(stats.required_link_offset.max, configured - 100);
+        assert_eq!(stats.required_link_offset.current.max, configured - 100);
+    }
+
+    async fn started() -> ReceiverStats {
+        let mut stats = ReceiverStats::new("rx".to_owned(), None, mpsc::channel(1024).0);
+        stats
+            .process(RxStats::Started(config(), AudioBufferPointer::new(0, 0)))
+            .await;
+        stats
+    }
+
+    /// A packet of 48 frames that arrives `delay` frames after its timestamp.
+    fn delayed_packet(seq: u16, ingress_time: Frames, delay: Frames) -> RxStats {
+        RxStats::PacketReceived {
+            leg: Leg::Primary,
+            seq: seq.into(),
+            payload_len: 48 * 6,
+            packet_size: 12 + 48 * 6,
+            ingress_time,
+            playout_time: ingress_time + 192,
+            media_time_at_reception: ingress_time + delay,
+        }
+    }
+
+    #[tokio::test]
+    async fn required_link_offset_covers_late_packets_no_playout_missed() {
+        let mut stats = started().await;
+        stats.process(delayed_packet(0, 48_000, 50)).await;
+        stats.process(delayed_packet(1, 48_048, 200)).await;
+        stats.process(delayed_packet(2, 48_096, 160)).await;
+        // the playout found all its data and 100 frames more
+        stats
+            .process(RxStats::Playout {
+                ingress_time: 47_900,
+                buffer_size: 144,
+                latest_received_frame: 48_143,
+            })
+            .await;
+        assert_eq!(stats.stream_late.total, 1);
+        assert_eq!(stats.required_link_offset.current.max, 200);
+    }
+
+    #[tokio::test]
+    async fn failed_playouts_count_once_their_data_arrives() {
+        let failed = |last_read_frame: Frames, latest_received_frame: Frames| RxStats::Playout {
+            ingress_time: last_read_frame - 95,
+            buffer_size: 96,
+            latest_received_frame,
+        };
+
+        let mut stats = started().await;
+        stats.process(delayed_packet(0, 48_000, 50)).await;
+        // 40 frames are missing
+        stats.process(failed(48_087, 48_047)).await;
+        assert_eq!(stats.required_link_offset.current.max, 50);
+        stats.process(delayed_packet(1, 48_048, 50)).await;
+        assert_eq!(stats.required_link_offset.current.max, 192 + 40);
+
+        // an outage: the missing data never arrives
+        let mut stats = started().await;
+        stats.process(delayed_packet(0, 48_000, 50)).await;
+        for i in 1..=200 {
+            stats.process(failed(48_047 + i * 96, 48_047)).await;
+        }
+        assert_eq!(stats.failed_playouts.len(), MAX_FAILED_PLAYOUTS);
+        stats.process(delayed_packet(1, 96_000, 50)).await;
+        assert!(stats.failed_playouts.is_empty());
+        assert_eq!(stats.required_link_offset.current.max, 50);
+    }
+
+    #[test]
+    fn required_link_offset_is_held_for_some_intervals() {
+        let mut required = RecentMax::default();
+        let mut interval = |value| {
+            required.add(value);
+            required.current.since = Instant::now().checked_sub(REPORT_INTERVAL);
+            required.due()
+        };
+        assert_eq!(interval(200), Some(200));
+        for _ in 1..REQUIRED_LINK_OFFSET_INTERVALS {
+            assert_eq!(interval(50), Some(200));
+        }
+        assert_eq!(interval(50), Some(50));
     }
 
     #[tokio::test]

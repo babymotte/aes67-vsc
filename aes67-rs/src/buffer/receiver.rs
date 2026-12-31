@@ -204,7 +204,7 @@ impl ReceiverBufferConsumer {
     }
 
     /// Check whether `frames` frames starting at `ingress_time` are in the buffer. Returns the last
-    /// received frame if they are.
+    /// received frame if they are. Missing frames are reported to the monitoring.
     fn available(&self, ingress_time: Frames, frames: usize) -> Result<Frames, ReadResult> {
         let latest_received_frame = self.latest_received_frame.load(Ordering::Acquire);
         let last_requested_frame = ingress_time + frames as Frames - 1;
@@ -213,6 +213,7 @@ impl ReceiverBufferConsumer {
 
         if latest_received_frame < last_requested_frame {
             let missing = last_requested_frame - latest_received_frame;
+            self.report_playout(ingress_time, frames, latest_received_frame);
             return Err(ReadResult::NotReady(missing as usize));
         }
 
@@ -314,7 +315,7 @@ mod monitoring {
 
     impl ReceiverBufferConsumer {
         pub(crate) fn report_playout(
-            &mut self,
+            &self,
             ingress_time: Frames,
             buffer_size: usize,
             latest_received_frame: Frames,
