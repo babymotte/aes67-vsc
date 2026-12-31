@@ -289,7 +289,6 @@ export function ReceiverStatus(props: { id: string }) {
   const legs = () => legsOf(stats()?.legs);
   const leg = (l: "primary" | "secondary") => stats()?.legs?.[l];
   return (
-    <>
     <Panel
       running={receiver()?.running}
       stream={
@@ -371,18 +370,19 @@ export function ReceiverStatus(props: { id: string }) {
           </table>
         </Show>
       }
+      extra={
+        <Show when={receiver()?.delayHistogram}>
+          {(histogram) => (
+            <DelayChart
+              id={props.id}
+              histogram={histogram()}
+              linkOffset={receiver()?.config?.linkOffset}
+              needed={stats()?.requiredLinkOffset?.millis}
+            />
+          )}
+        </Show>
+      }
     />
-      <Show when={receiver()?.running && receiver()?.delayHistogram}>
-        {(histogram) => (
-          <DelayChart
-            id={props.id}
-            histogram={histogram()}
-            linkOffset={receiver()?.config?.linkOffset}
-            needed={stats()?.requiredLinkOffset?.millis}
-          />
-        )}
-      </Show>
-    </>
   );
 }
 

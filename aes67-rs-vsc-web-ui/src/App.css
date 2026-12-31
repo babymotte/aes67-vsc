@@ -560,7 +560,38 @@ details.card[open] summary {
   }
 }
 
-/* histogram of the packet delays of a receiver */
+/* long messages wrap instead of taking the space of what is next to the table */
+.stream-status .status-text .icon-label {
+  align-items: baseline;
+  max-width: 18em;
+}
+
+/* histogram of the packet delays of a receiver, part of its status panel */
+
+.delay-chart {
+  align-self: stretch;
+  min-width: 18em;
+}
+
+/* the chart follows the width of the panel, but does not determine it */
+.delay-chart > * {
+  box-sizing: border-box;
+  width: 0;
+  min-width: 100%;
+}
+
+@media (orientation: landscape) {
+  /* next to the tables, or below them if there is not enough space */
+  .stream-status:has(.delay-chart) {
+    flex-wrap: wrap;
+    gap: 1em 2em;
+  }
+
+  .delay-chart {
+    flex: 1 1 20em;
+    width: 20em;
+  }
+}
 
 .delay-chart header {
   display: flex;
@@ -571,18 +602,20 @@ details.card[open] summary {
 
 .delay-chart h3 {
   margin: 0;
-  font-size: 1em;
+  font-weight: 500;
+  color: var(--text);
 }
 
 .delay-chart header button {
   margin-left: auto;
+  padding: 0.1em 0.7em;
 }
 
 .delay-chart .figures {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.2em 1.5em;
-  margin: 0.6em 0;
+  gap: 0 1.5em;
+  margin: 0.3em 0;
 }
 
 .delay-chart .figures span,
@@ -590,15 +623,13 @@ details.card[open] summary {
   color: var(--text-muted);
 }
 
-/* the chart follows the width of the card, but does not determine it */
 .delay-chart .plot {
   position: relative;
-  width: 0;
-  min-width: 100%;
 }
 
 .delay-chart svg {
   display: block;
+  max-width: 100%;
 }
 
 .delay-chart text {

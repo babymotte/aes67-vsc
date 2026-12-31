@@ -9,7 +9,7 @@ import type { Level } from "../status";
 import { Labeled } from "./DetailsTable";
 import { formatAgo, formatCount } from "./Status";
 
-const HEIGHT = 200;
+const HEIGHT = 180;
 const TOP = 20;
 const BOTTOM = 36;
 const LEFT = 48;
@@ -222,7 +222,7 @@ export default function DelayChart(props: {
   };
 
   return (
-    <div class="card delay-chart">
+    <div class="delay-chart">
       <header>
         <h3>Packet delay</h3>
         <span class="level-neutral">
@@ -361,10 +361,10 @@ export default function DelayChart(props: {
       </div>
       <div class="legend">
         <Labeled level="ok">in time</Labeled>
-        <Labeled level="warn">close to the link offset, or early</Labeled>
+        <Labeled level="warn">close to late, or early</Labeled>
         <Labeled level="error">late</Labeled>
         <span>
-          Dashed line: link offset needed recently
+          dashed: needed recently
           {props.needed == null ? "" : ` (${ms(props.needed)})`}
         </span>
       </div>

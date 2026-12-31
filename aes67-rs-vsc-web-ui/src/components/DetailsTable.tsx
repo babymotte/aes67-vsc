@@ -75,7 +75,7 @@ export function Labeled(props: {
 export function StatusRow(props: { status: Assessment }) {
   return (
     <Row label="Status">
-      <td>
+      <td class="status-text">
         <Labeled level={props.status.level}>
           <Show when={props.status.reasons.length > 0} fallback="ok">
             {props.status.reasons.map((it) => it.text).join(", ")}
