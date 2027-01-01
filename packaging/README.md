@@ -28,7 +28,7 @@ sudo systemctl disable --now 'ptp4l@<interface>.service'   # for each interface;
 The release workflow builds them with [`deb/build.sh`](deb/build.sh) from the release archives, tests them in containers with [`deb/test.sh`](deb/test.sh) and attaches them to the release. Run the workflow by hand on GitHub (**Actions → Release → Run workflow**) to build and test everything without publishing. To build and test them locally:
 
 ```sh
-packaging/deb/build.sh <unpacked aes67-rs-alsa-vsc archive> 8.0.0 target/deb
+packaging/deb/build.sh <unpacked aes67-rs-alsa-vsc archive> 8.0.1 target/deb
 docker run --rm -v "$PWD:/repo:ro" debian:stable /repo/packaging/deb/test.sh /repo/target/deb
 ```
 
@@ -59,7 +59,7 @@ The module's version must be increased whenever its source changes: the reposito
 Once the release's archives are on GitHub:
 
 ```sh
-packaging/aur/prepare.sh 8.0.0
+packaging/aur/prepare.sh 8.0.1
 ```
 
 This updates the versions and checksums in the `PKGBUILD`s and puts the complete packages into `target/aur`. Test them with `makepkg -si` there, the module first, then copy the files, including `.SRCINFO`, to the packages' AUR repositories, commit and push.
