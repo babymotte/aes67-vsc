@@ -720,7 +720,7 @@ fn port_config(ip: IpAddr) -> PortConfig {
     let delay_asymmetry = 0;
     let delay_mechanism = DelayType::E2E;
     let delay_interval = 1;
-    let minor_ptp_version = PtpMinorVersion::One;
+    let minor_ptp_version = PtpMinorVersion::Zero;
 
     PortConfig {
         interface,
