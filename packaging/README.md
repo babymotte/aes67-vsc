@@ -52,7 +52,7 @@ Setting it up, once:
 3. Keep the file as a backup somewhere safe and offline, and delete it here. Without it, no update can be signed any more, and every user has to add a new key by hand.
 4. On GitHub, choose **Settings → Pages → Source: GitHub Actions**.
 
-The module's version must be increased whenever its source changes: the repository keeps the first package of each version.
+The module's version must be increased whenever its source changes: the repository keeps the first package of each version. If only its packaging changed, increase `MODULE_REVISION` in [`deb/build.sh`](deb/build.sh) instead.
 
 ## Releasing to the AUR
 

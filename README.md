@@ -126,6 +126,15 @@ New versions are installed by `sudo apt upgrade`. That does not interrupt audio:
 Unattended-Upgrade::Origins-Pattern { "origin=aes67-vsc"; };
 ```
 
+The kernel module is built for every kernel whose headers are installed. On Raspberry Pi OS (64-bit), the package recommends the headers of all its kernels, including the real-time kernel, so switching kernels needs no further steps. For other kernels, e.g. the real-time kernels of Debian, install the matching headers package as well. If the service does not start and its log says `Module snd-aes67vsc not found`, the headers of the running kernel are probably missing; installing them also builds the module:
+
+```sh
+sudo apt install linux-headers-$(uname -r)
+sudo systemctl restart aes67-alsa-vsc
+```
+
+That package only fits this kernel version. To also get the headers of kernel updates, install the one without a version, e.g. `linux-headers-rpi-v8-rt` for the real-time kernel of Raspberry Pi OS or `linux-headers-rt-arm64` for that of Debian.
+
 Without the repository, download `snd-aes67vsc-dkms_…_all.deb` and the `aes67-alsa-vsc_….deb` for your architecture from the [releases](https://github.com/babymotte/aes67-vsc/releases) and install both with `sudo apt install ./*.deb`.
 
 Installing the packages starts nothing by itself. If ALSA mode was installed with `install-alsa.sh` before, [remove that first](packaging/README.md#switching-from-install-alsash). `sudo apt remove aes67-alsa-vsc snd-aes67vsc-dkms` removes the packages again; `apt purge` also deletes the configuration and data.

@@ -2,7 +2,8 @@
 # Builds the Debian packages aes67-alsa-vsc and snd-aes67vsc-dkms from a release archive.
 # Usage: build.sh ARCHIVE_DIR VERSION OUT_DIR
 #   ARCHIVE_DIR  an unpacked aes67-rs-alsa-vsc release archive; its binary decides the architecture
-#   VERSION      the version of the application's package; the module's package has the module's
+#   VERSION      the version of the application's package; the module's package has the module's, with
+#                MODULE_REVISION
 
 set -e
 
@@ -17,6 +18,9 @@ HERE="$(dirname "$(readlink -f "$0")")"
 MAINTAINER="Michael Bachmann <mbachmann@bbmsoft.net>"
 URL="https://github.com/babymotte/aes67-vsc"
 MODULE_VERSION=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "$ARCHIVE/snd-aes67vsc/dkms.conf")
+# Increase this when only the packaging of the module changes, and set it back to 1 with a new
+# MODULE_VERSION; otherwise the change reaches neither the apt repository nor existing installations.
+MODULE_REVISION=1
 
 BIN="$ARCHIVE/aes67-rs-alsa-vsc"
 case "$(LC_ALL=C readelf -h "$BIN" | sed -n 's/^ *Machine: *//p')" in
@@ -50,21 +54,24 @@ for script in postinst prerm; do
 	sed "s/@MODULE_VERSION@/$MODULE_VERSION/" "$HERE/module.$script" >"$root/DEBIAN/$script"
 	chmod 755 "$root/DEBIAN/$script"
 done
+# The headers cannot depend on the running kernel, so all of Raspberry Pi OS's kernels are recommended:
+# one entry each, because an alternative is satisfied by the headers of any other kernel. apt skips
+# those that the distribution does not have.
 cat >"$root/DEBIAN/control" <<CONTROL
 Package: snd-aes67vsc-dkms
-Version: $MODULE_VERSION
+Version: $MODULE_VERSION-$MODULE_REVISION
 Architecture: all
 Maintainer: $MAINTAINER
 Section: kernel
 Priority: optional
 Depends: dkms
-Recommends: linux-headers-generic | linux-headers-amd64 | linux-headers-arm64
+Recommends: linux-headers-rpi-v8 | linux-headers-generic | linux-headers-amd64 | linux-headers-arm64, linux-headers-rpi-2712, linux-headers-rpi-v8-rt
 Homepage: $URL
 Description: AES67 virtual sound card - kernel module source
  The ALSA card of the AES67 virtual sound card. DKMS builds the module for the
  installed kernels, which needs their headers, and again after kernel updates.
 CONTROL
-finish "$root" snd-aes67vsc-dkms "$MODULE_VERSION" all
+finish "$root" snd-aes67vsc-dkms "$MODULE_VERSION-$MODULE_REVISION" all
 
 # application
 root="$tmp/app"

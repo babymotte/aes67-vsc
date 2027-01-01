@@ -4,4 +4,16 @@ set -e
 if [ "$1" = configure ]; then
 	# adds the module and builds it for the running and the newest kernel
 	/usr/lib/dkms/common.postinst snd-aes67vsc @MODULE_VERSION@ "" "" "$2"
+
+	kernel=$(uname -r)
+	if [ ! -e "/lib/modules/$kernel/build" ]; then
+		cat >&2 <<-WARNING
+			WARNING: The headers of the running kernel $kernel are missing, so the
+			snd-aes67vsc module could not be built for it and the virtual sound card will not start.
+			Install them, which also builds the module:
+			    apt install linux-headers-$kernel
+			For a kernel you built yourself, /lib/modules/$kernel/build must point to its
+			build tree; then run: dkms autoinstall -k $kernel
+		WARNING
+	fi
 fi
